@@ -80,6 +80,10 @@ try:
     import thinksmart_ota as _ts_ota
 except Exception:
     _ts_ota = None
+try:
+    import thinksmart_wakeword as _ts_wk
+except Exception:
+    _ts_wk = None
 
 logging.basicConfig(level=logging.INFO, format='%(levelname)s admin: %(message)s')
 log = logging.getLogger('admin')
@@ -1509,8 +1513,8 @@ TUTOR_MODEL_PRESETS = (
 )
 WAKE_PRESETS = (
     {'raw': 'n ǐ h ǎo x iǎo zh ì @你好小智', 'label': '你好小智（默认推荐）'},
-    {'raw': 'x iǎo m ài x iǎo m ài @小麦小麦', 'label': '小麦小麦'},
-    {'raw': 'x iǎo m ài t óng x ué @小麦同学', 'label': '小麦同学'},
+    {'raw': 'x iǎo ài t óng x ué @小爱同学', 'label': '小爱同学'},
+    {'raw': 'n ǐ h ǎo d òu b āo @你好豆包', 'label': '你好豆包'},
 )
 WAKE_PRESET_MAP = {w['raw']: w['label'] for w in WAKE_PRESETS}
 WAKE_SOUND_IDS = ('zai', 'chime', 'off')
@@ -2443,26 +2447,37 @@ def write_client_cfg_patch(patch: dict) -> None:
     CLIENT_CFG.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     if CLIENT_CFG.is_symlink():
         raise ApiError('拒绝写入符号链接配置文件', 409)
-    data = read_json(CLIENT_CFG, {})
-    if not isinstance(data, dict):
-        data = {}
-    data.update(patch)
-    tmp = CLIENT_CFG.with_name(f'.config.{secrets.token_hex(4)}.tmp')
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o644)
+    lock_path = CLIENT_CFG.with_name('.config.lock')
+    if lock_path.is_symlink():
+        raise ApiError('拒绝写入符号链接配置文件', 409)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            os.fchmod(f.fileno(), 0o644)
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.write('\n')
-            f.flush()
-            os.fsync(f.fileno())
-        if CLIENT_CFG.is_symlink():
-            raise ApiError('拒绝写入符号链接配置文件', 409)
-        os.replace(tmp, CLIENT_CFG)
-    except BaseException:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        data = read_json(CLIENT_CFG, {})
+        if not isinstance(data, dict):
+            data = {}
+        data.update(patch)
+        tmp = CLIENT_CFG.with_name(f'.config.{secrets.token_hex(4)}.tmp')
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o644)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                os.fchmod(f.fileno(), 0o644)
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.write('\n')
+                f.flush()
+                os.fsync(f.fileno())
+            if CLIENT_CFG.is_symlink():
+                raise ApiError('拒绝写入符号链接配置文件', 409)
+            os.replace(tmp, CLIENT_CFG)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+    finally:
         with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(lock_fd)
 
 
 def _split_alias_tokens(raw_val) -> list[str]:
@@ -4502,6 +4517,15 @@ class Admin:
 
             raw_ww = ccfg.get('wake_words') if isinstance(ccfg.get('wake_words'), list) else [WAKE_PRESETS[0]['raw']]
             wake_words = [str(w).strip() for w in raw_ww if str(w).strip()] or [WAKE_PRESETS[0]['raw']]
+            raw_cww = ccfg.get('custom_wake_words') if isinstance(ccfg.get('custom_wake_words'), list) else []
+            custom_wake_words = []
+            for cw in raw_cww:
+                cs = str(cw or '').strip()
+                if cs and cs not in WAKE_PRESET_MAP and cs not in custom_wake_words:
+                    custom_wake_words.append(cs)
+            for cw in wake_words:
+                if cw not in WAKE_PRESET_MAP and cw not in custom_wake_words:
+                    custom_wake_words.append(cw)
             try:
                 kws_thr = round(max(0.10, min(0.60, float(ccfg.get('kws_threshold', 0.25)))), 2)
             except (TypeError, ValueError):
@@ -4677,8 +4701,25 @@ class Admin:
                     'system_error_response': sys_err_rep,
                 },
                 'wakeup': {
-                    'presets': list(WAKE_PRESETS),
+                    'presets': [
+                        {
+                            'raw': p['raw'],
+                            'label': p['label'],
+                            'pinyin': _ts_wk.format_raw_pinyin(p['raw']) if _ts_wk is not None else '',
+                        }
+                        for p in WAKE_PRESETS
+                    ],
                     'wake_words': wake_words,
+                    'custom_wake_words': [
+                        {
+                            'raw': cw,
+                            'label': _ts_wk.label_of(cw) if _ts_wk is not None else (cw.split('@', 1)[1] if '@' in cw else cw),
+                            'pinyin': _ts_wk.format_raw_pinyin(cw) if _ts_wk is not None else '',
+                        }
+                        for cw in custom_wake_words
+                    ],
+                    'max_active': _ts_wk.MAX_ACTIVE_WAKE_WORDS if _ts_wk is not None else 2,
+                    'max_custom': _ts_wk.MAX_CUSTOM_WAKE_WORDS if _ts_wk is not None else 5,
                     'kws_threshold': kws_thr,
                     'kws_score': kws_score,
                     'kws_paths': kws_paths,
@@ -6253,13 +6294,20 @@ class Admin:
             if isinstance(raw_ww, list):
                 existing_cc = read_json(CLIENT_CFG, {})
                 existing_ww = set(existing_cc.get('wake_words') or []) if isinstance(existing_cc, dict) else set()
+                existing_cw = set(existing_cc.get('custom_wake_words') or []) if isinstance(existing_cc, dict) else set()
                 clean_ww = []
-                for item in raw_ww[:6]:
-                    s = str(item or '').strip()
-                    if (s in WAKE_PRESET_MAP or s in existing_ww) and s not in clean_ww:
+                for item in raw_ww[:10]:
+                    s = item.strip() if isinstance(item, str) else ''
+                    valid_custom = _ts_wk is not None and _ts_wk.is_valid_raw_keyword(s)[0]
+                    if not s or (s not in WAKE_PRESET_MAP and s not in existing_ww and s not in existing_cw and not valid_custom):
+                        raise ApiError('唤醒词格式无效或不在列表中')
+                    if s not in clean_ww:
                         clean_ww.append(s)
                 if not clean_ww:
                     raise ApiError('请至少保留一个唤醒词')
+                max_act = _ts_wk.MAX_ACTIVE_WAKE_WORDS if _ts_wk is not None else 2
+                if len(clean_ww) > max_act:
+                    raise ApiError(f'最多同时启用 {max_act} 个唤醒词，请先取消一个')
             else:
                 clean_ww = None
             raw_kg = wk_in.get('kws_gain_db', 10)
@@ -6289,16 +6337,16 @@ class Admin:
                 wk_patch['wake_sound'] = ws_val
             if clean_ww is not None:
                 wk_patch['wake_words'] = clean_ww
-                # 同步机身唤醒词中文词面到小智 wakeup_words，使静默唤醒与秒级预缓存应答对「小麦小麦」等真正生效
+                # 同步机身唤醒词中文词面到小智 wakeup_words，使静默唤醒与秒级预缓存应答对「小爱同学」「你好豆包」等真正生效
                 ww_sync = []
                 for w_item in clean_ww:
                     lbl = re.sub(r'[^\w\u4e00-\u9fff]+', '', w_item.split('@', 1)[1]) if '@' in w_item else ''
                     if lbl and lbl not in ww_sync:
                         ww_sync.append(lbl)
-                for keep_w in ('你好小智', '小麦小麦', '哈喽小麦', '小麦同学', '嘿你好呀'):
+                for keep_w in ('你好小智', '小爱同学', '你好豆包', '小麦小麦', '小麦同学', '嘿你好呀'):
                     if keep_w not in ww_sync:
                         ww_sync.append(keep_w)
-                ops.append({'op': 'set', 'path': ['wakeup_words'], 'value': ww_sync})
+                ops.append({'op': 'set', 'path': ['wakeup_words'], 'value': ww_sync[:12]})
 
         study_num_payload = None
         wk_changed = False
@@ -6416,13 +6464,111 @@ class Admin:
                     async with self.sess.post(
                         CLIENT_API + '/api/settings',
                         json={'part': 'assistant', 'values': hot_vals},
-                        headers={'Origin': CLIENT_API},
+                        headers={'Origin': CLIENT_API, 'X-TS-Skip-Hub-Sync': '1'},
                         timeout=aiohttp.ClientTimeout(total=12),
                     ) as resp:
                         rj = json.loads((await read_resp_bounded(resp, 32768)).decode('utf-8'))
                         hot_ok = (resp.status == 200 and isinstance(rj, dict) and rj.get('ok') is True)
             note += '（机身离线唤醒词与灵敏度已实时热生效）' if hot_ok else '（机身离线唤醒词与灵敏度已写入，重启设备后生效）'
         log.info('settings/voice updated: tts=%s asr=%s wk_changed=%s', tts_sel, asr_sel, wk_changed)
+        return jok(note=note, **(await self._full_settings()))
+
+    async def preview_wake_word(self, request):
+        if _ts_wk is None:
+            raise ApiError('自定义唤醒词模块未安装', 500)
+        d = await json_body(request, 8192)
+        res = _ts_wk.analyze_wake_word(d.get('text', ''), d.get('readings'))
+        return web.json_response(res, headers=NO_STORE)
+
+    async def mutate_wake_word(self, request):
+        if _ts_wk is None:
+            raise ApiError('自定义唤醒词模块未安装', 500)
+        d = await json_body(request, 8192)
+        act = str(d.get('action') or '').strip().lower()
+        text = str(d.get('text') or '').strip()
+        readings = d.get('readings')
+        raw_target = str(d.get('raw') or '').strip()
+        want_activate = d.get('activate', True) is not False
+
+        note = ''
+        hot_vals = {}
+        def _apply_custom():
+            nonlocal note, hot_vals
+            with self.cfg_lock:
+                cur_cc = read_json(CLIENT_CFG, {})
+                if not isinstance(cur_cc, dict):
+                    cur_cc = {}
+                cur_active = [str(w).strip() for w in (cur_cc.get('wake_words') or [WAKE_PRESETS[0]['raw']]) if str(w).strip()]
+                cur_custom = []
+                for cw in (cur_cc.get('custom_wake_words') or []):
+                    cs = str(cw or '').strip()
+                    if cs and cs not in WAKE_PRESET_MAP and cs not in cur_custom:
+                        cur_custom.append(cs)
+                for cw in cur_active:
+                    if cw not in WAKE_PRESET_MAP and cw not in cur_custom:
+                        cur_custom.append(cw)
+
+                if act == 'add':
+                    info = _ts_wk.analyze_wake_word(text, readings)
+                    if not info.get('ok'):
+                        raise ApiError(str(info.get('error') or '自定义唤醒词不符合规则'), 400)
+                    new_raw = str(info['raw'])
+                    new_lbl = str(info['label'])
+                    known_lbls = {_ts_wk.label_of(x) for x in (*WAKE_PRESET_MAP.keys(), *cur_custom, *cur_active)}
+                    if new_raw in WAKE_PRESET_MAP or new_raw in cur_custom or new_lbl in known_lbls:
+                        raise ApiError(f'列表中已有「{new_lbl}」，无需重复添加', 400)
+                    if len(cur_custom) >= _ts_wk.MAX_CUSTOM_WAKE_WORDS:
+                        raise ApiError(f'自定义唤醒词最多保存 {_ts_wk.MAX_CUSTOM_WAKE_WORDS} 个，请先删除不用的', 400)
+                    next_custom = cur_custom + [new_raw]
+                    next_active = list(cur_active)
+                    if want_activate and len(next_active) < _ts_wk.MAX_ACTIVE_WAKE_WORDS:
+                        next_active.append(new_raw)
+                        note = f'已添加并启用唤醒词「{new_lbl}」'
+                    elif want_activate:
+                        note = f'已保存「{new_lbl}」；当前已启用 {_ts_wk.MAX_ACTIVE_WAKE_WORDS} 个唤醒词，取消一个即可勾选启用'
+                    else:
+                        note = f'已添加自定义唤醒词「{new_lbl}」'
+                elif act == 'delete':
+                    if not raw_target:
+                        raise ApiError('缺少要删除的唤醒词', 400)
+                    if raw_target in WAKE_PRESET_MAP:
+                        raise ApiError('官方预设唤醒词不能删除', 400)
+                    if raw_target not in cur_custom and raw_target not in cur_active:
+                        raise ApiError('未找到该自定义唤醒词', 400)
+                    lbl = _ts_wk.label_of(raw_target)
+                    next_custom = [x for x in cur_custom if x != raw_target]
+                    next_active = [x for x in cur_active if x != raw_target] or [WAKE_PRESETS[0]['raw']]
+                    note = f'已删除自定义唤醒词「{lbl}」'
+                else:
+                    raise ApiError('不支持的唤醒词操作', 400)
+
+                patch = {'custom_wake_words': next_custom, 'wake_words': next_active}
+                write_client_cfg_patch(patch)
+                hot_vals = dict(patch)
+                ww_sync = []
+                for w_item in next_active:
+                    lbl_w = re.sub(r'[^\w\u4e00-\u9fff]+', '', _ts_wk.label_of(w_item))
+                    if lbl_w and lbl_w not in ww_sync:
+                        ww_sync.append(lbl_w)
+                for keep_w in ('你好小智', '小爱同学', '你好豆包', '小麦小麦', '小麦同学', '嘿你好呀'):
+                    if keep_w not in ww_sync:
+                        ww_sync.append(keep_w)
+                mutate_hub_yaml([{'op': 'set', 'path': ['wakeup_words'], 'value': ww_sync[:12]}], self.cfg_lock)
+
+        await asyncio.get_running_loop().run_in_executor(None, _apply_custom)
+        reload_note = await self._notify_hub_reload([])
+        hot_ok = False
+        if hot_vals:
+            with contextlib.suppress(Exception):
+                async with self.sess.post(
+                    CLIENT_API + '/api/settings',
+                    json={'part': 'assistant', 'values': hot_vals},
+                    headers={'Origin': CLIENT_API, 'X-TS-Skip-Hub-Sync': '1'},
+                    timeout=aiohttp.ClientTimeout(total=12),
+                ) as resp:
+                    rj = json.loads((await read_resp_bounded(resp, 32768)).decode('utf-8'))
+                    hot_ok = (resp.status == 200 and isinstance(rj, dict) and rj.get('ok') is True)
+        note += '（已实时热生效）' if hot_ok else (' · ' + reload_note)
         return jok(note=note, **(await self._full_settings()))
 
     async def save_settings_apis(self, request):
@@ -9456,16 +9602,16 @@ async def _backup_import_ep(self, request):
             cc = read_json(CLIENT_CFG, {})
             if isinstance(cc, dict):
                 hot_vals = {}
-                for k in ('wake_words', 'wake_sound', 'kws_threshold', 'kws_score', 'kws_gain_db', 'kws_paths', 'follow_up_seconds'):
+                for k in ('custom_wake_words', 'wake_words', 'wake_sound', 'kws_threshold', 'kws_score', 'kws_gain_db', 'kws_paths', 'follow_up_seconds'):
                     if k in cc:
-                        hot_vals[k] = cc[k]
+                        hot_vals[k] = list(cc[k])[:2] if (k == 'wake_words' and isinstance(cc[k], list)) else cc[k]
                 if 'wake_verify' in cc:
                     hot_vals['wake_verify'] = str(cc.get('wake_verify') or '').strip() == 'hub'
                 if hot_vals:
                     async with self.sess.post(
                         CLIENT_API + '/api/settings',
                         json={'part': 'assistant', 'values': hot_vals},
-                        headers={'Origin': CLIENT_API},
+                        headers={'Origin': CLIENT_API, 'X-TS-Skip-Hub-Sync': '1'},
                         timeout=aiohttp.ClientTimeout(total=12),
                     ) as resp:
                         await resp.read()
@@ -9702,6 +9848,8 @@ def make_app(admin: Admin) -> web.Application:
     r.add_post('/admin/api/settings/llm', admin.save_settings_llm)
     r.add_post('/admin/api/settings/memory', admin.save_settings_memory)
     r.add_post('/admin/api/settings/voice', admin.save_settings_voice)
+    r.add_post('/admin/api/wake/preview', admin.preview_wake_word)
+    r.add_post('/admin/api/wake/custom', admin.mutate_wake_word)
     r.add_post('/admin/api/settings/apis', admin.save_settings_apis)
     r.add_post('/admin/api/settings/study', admin.save_settings_study)
     r.add_post('/admin/api/settings/extra', admin.save_settings_extra)

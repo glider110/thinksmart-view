@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import gzip
 import hashlib
 import json
 import os
@@ -174,6 +175,7 @@ def _save_state(**updates) -> dict:
     st.update(updates)
     st['logs'] = logs
     st['updated_at'] = int(time.time())
+    st['boot_id'] = ota._boot_id()
     ota.atomic_write_json(ota.ota_state_dir() / 'state.json', st, mode=0o644)
     return st
 
@@ -242,7 +244,7 @@ class _GitHubRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _download_bytes(url: str, cfg: dict, *, max_bytes: int, headers: dict[str, str] | None = None, dest_file: Path | None = None, timeout: int = 20, total_timeout: int | None = None) -> tuple[bytes, int]:
+def _download_bytes(url: str, cfg: dict, *, max_bytes: int, headers: dict[str, str] | None = None, dest_file: Path | None = None, timeout: int = 20, total_timeout: int | None = None, progress_cb=None) -> tuple[bytes, int]:
     """Download from GitHub with TLS verification and bounded body reads."""
     if not _is_github_url(url):
         raise RuntimeError('更新地址不属于 GitHub')
@@ -251,10 +253,15 @@ def _download_bytes(url: str, cfg: dict, *, max_bytes: int, headers: dict[str, s
     if headers:
         hdrs.update(headers)
     last_exc: Exception | None = None
-    last_http_code: int | None = None
-    overall_budget = total_timeout if total_timeout is not None else timeout
+    rate_limited = False
+    overall_budget = total_timeout if total_timeout is not None else max(timeout * 2, 16)
+    deadline = time.monotonic() + overall_budget
 
     for proxy_url, target_url in _build_routes(url, cfg):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            last_exc = TimeoutError('网络请求超过总时限')
+            break
         handlers = [urllib.request.HTTPSHandler(context=ctx), _GitHubRedirect()]
         if proxy_url:
             handlers.insert(0, urllib.request.ProxyHandler({'https': proxy_url, 'http': proxy_url}))
@@ -263,47 +270,73 @@ def _download_bytes(url: str, cfg: dict, *, max_bytes: int, headers: dict[str, s
         opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(target_url, headers=hdrs, method='GET')
         try:
-            deadline = time.monotonic() + overall_budget
-            with opener.open(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=min(timeout, remaining)) as resp:
                 code = getattr(resp, 'status', 200) or 200
+                if code != 200:
+                    raise RuntimeError(f'更新源返回了意外的 HTTP {code}')
+                try:
+                    content_len = int(resp.headers.get('Content-Length') or 0)
+                except (TypeError, ValueError):
+                    content_len = 0
+                if content_len > max_bytes:
+                    raise RuntimeError('更新响应体积超出限制')
                 read_chunk = getattr(resp, 'read1', resp.read)
                 total = 0
+                last_cb_t = time.monotonic()
                 if dest_file is not None:
                     with open(dest_file, 'wb') as out_f:
                         while True:
                             chunk = read_chunk(65536)
+                            now_t = time.monotonic()
+                            if now_t > deadline:
+                                raise RuntimeError('下载更新包超时')
                             if not chunk:
                                 break
-                            if time.monotonic() > deadline:
-                                raise RuntimeError('下载更新包超时')
                             total += len(chunk)
                             if total > max_bytes:
                                 raise RuntimeError(f'下载体积超出限制 ({max_bytes // (1024 * 1024)} MB)')
                             out_f.write(chunk)
+                            if progress_cb is not None and (now_t - last_cb_t) >= 2.5:
+                                last_cb_t = now_t
+                                with contextlib.suppress(Exception):
+                                    progress_cb(total, content_len)
+                    if not total or (content_len > 0 and total != content_len):
+                        raise RuntimeError('更新包下载不完整')
+                    if progress_cb is not None:
+                        with contextlib.suppress(Exception):
+                            progress_cb(total, content_len)
                     return b'', code
                 buf = bytearray()
                 while True:
                     chunk = read_chunk(16384)
-                    if not chunk:
-                        break
                     if time.monotonic() > deadline:
                         raise RuntimeError('读取发布信息超时')
+                    if not chunk:
+                        break
                     total += len(chunk)
                     if total > max_bytes:
                         raise RuntimeError('接口响应体积超出限制')
                     buf.extend(chunk)
+                if not total or (content_len > 0 and total != content_len):
+                    raise RuntimeError('发布信息响应不完整')
                 return bytes(buf), code
         except urllib.error.HTTPError as he:
             last_exc = he
-            last_http_code = he.code
-            if he.code == 404 and proxy_url is None and target_url == url:
+            if he.code in (403, 429):
+                rem = ''
+                if getattr(he, 'headers', None) is not None:
+                    rem = str(he.headers.get('X-RateLimit-Remaining') or '').strip()
+                if he.code == 429 or rem == '0':
+                    rate_limited = True
+            he.close()
+            if he.code == 404 and proxy_url is None:
                 raise
         except Exception as exc:
             last_exc = exc
             continue
 
-    if last_http_code == 404:
-        raise urllib.error.HTTPError(url, 404, 'Not Found', {}, None)
+    if rate_limited:
+        raise RuntimeError('GitHub API 请求频率受限，请稍后再试或切换代理节点')
     raise RuntimeError(f'网络请求失败: {last_exc}')
 
 
@@ -409,7 +442,8 @@ def _check_remote(cfg: dict) -> dict:
     rel_name = str(rel.get('name') or tag).strip()[:160]
     notes = str(rel.get('body') or '').strip()[:1200]
     pub_at = str(rel.get('published_at') or '')
-    cur_version = _version_key(cur_ver.split('+', 1)[0].removesuffix('-self'))
+    cur_ver_base = re.sub(r'-self$', '', cur_ver.strip().split('+', 1)[0], flags=re.I)
+    cur_version = _version_key(cur_ver_base)
     sha = ''
     dl_url = ''
     message = f'发现新版本：{tag} — {rel_name}'
@@ -465,11 +499,27 @@ def _check_remote(cfg: dict) -> dict:
     }
 
 
+class _FirmwareGzip(gzip.GzipFile):
+    def __init__(self, archive: Path):
+        super().__init__(filename=archive, mode='rb')
+        self._unpacked_bytes = 0
+
+    def read(self, size: int = -1) -> bytes:
+        # The allowance covers tar headers, metadata and alignment padding.
+        budget = MAX_UNPACK_BYTES + 16 * 1024 * 1024
+        remaining = budget - self._unpacked_bytes
+        chunk = super().read(remaining + 1 if size < 0 else min(size, remaining + 1))
+        self._unpacked_bytes += len(chunk)
+        if self._unpacked_bytes > budget:
+            raise RuntimeError('更新包解压体积超出安全上限')
+        return chunk
+
+
 def _safe_extract_tar(tar_path: Path, extract_root: Path) -> Path:
     """Safely extract GitHub tarball rejecting traversal, symlinks, special files, and zip bombs."""
     total_size = 0
     seen = set()
-    with tarfile.open(tar_path, 'r|gz') as tf:
+    with _FirmwareGzip(tar_path) as source, tarfile.open(fileobj=source, mode='r|') as tf:
         for count, m in enumerate(tf, 1):
             if count > MAX_TAR_MEMBERS:
                 raise RuntimeError('更新包文件数量超出安全上限')
@@ -499,6 +549,9 @@ def _safe_extract_tar(tar_path: Path, extract_root: Path) -> Path:
                     continue
                 with src_f, target.open('xb') as dst_f:
                     shutil.copyfileobj(src_f, dst_f)
+        # Tar parsing stops at its end marker. Read the gzip trailer to validate the entire download.
+        while source.read(65536):
+            pass
 
     # Locate repo/device directory
     if (extract_root / 'device' / 'home' / 'thinksmart-home.py').is_file():
@@ -523,7 +576,9 @@ def _preflight_validate_tree(dev_dir: Path) -> None:
     bash_bin = shutil.which('bash')
     script_dirs = {dev_dir / 'system/bin', dev_dir / 'system/sbin', dev_dir / 'kiosk'}
     for p in sorted(dev_dir.rglob('*')):
-        if not p.is_file() or {'.venv', '__pycache__'} & set(p.parts):
+        if not p.is_file() or p.name == '.DS_Store' or p.name.startswith('._') or {'.venv', '__pycache__'} & set(p.parts):
+            continue
+        if p.name.endswith(('.example', '.example.conf', '.example.yaml', '.example.json')):
             continue
         suffix = p.suffix
         if not suffix and p.parent in script_dirs:
@@ -630,6 +685,7 @@ def _clean_pycache(root_prefix: str) -> None:
         '/usr/local/sbin/__pycache__',
         '/usr/local/bin/__pycache__',
         '/opt/thinksmart/client/1.0.0-self/thinksmart_client/__pycache__',
+        '/usr/local/lib/thinksmart-aec-bridge/__pycache__',
     ):
         d = ota.resolve_disk_path(rp, root_prefix)
         if d.is_dir() and not d.is_symlink():
@@ -722,9 +778,13 @@ _SHARED_LIB_MODS = {
     '/usr/local/bin/thinksmart_subsonic.py': {'qqmusic'},
     '/usr/local/bin/thinksmart_ota.py': {'client', 'admin'},
     '/usr/local/bin/thinksmart_plugins.py': {'home', 'client', 'intercom', 'admin', 'tutor'},
-    '/usr/local/bin/thinksmart_display.py': {'client'},
+    '/usr/local/bin/thinksmart_display.py': {'client', 'home', 'study', 'monitor'},
+    '/usr/local/bin/thinksmart_wakeword.py': {'client', 'admin'},
+    '/usr/local/bin/thinksmart_wakeword_pinyin.txt': {'client', 'admin'},
     '/usr/local/bin/thinksmart_http.py': {'home', 'client', 'intercom', 'admin', 'qqmusic', 'monitor', 'study', 'tutor'},
 }
+_UNIT_MOD['thinksmart-admin.socket'] = 'admin'
+_UNIT_MOD['thinksmart-tutor.socket'] = 'tutor'
 
 
 def _restart_modules(touched_mods: set[str], touched_paths: list[str], root_prefix: str, *, is_rollback: bool = False) -> set[str]:
@@ -744,6 +804,10 @@ def _restart_modules(touched_mods: set[str], touched_paths: list[str], root_pref
                 'thinksmart-plugin-ctl.socket',
                 'thinksmart-ota-ctl.socket',
                 'thinksmart-storage-maint.socket',
+                'thinksmart-admin-secret.service',
+                'thinksmart-storage-maint.timer',
+                'thinksmart-oom-protect.service',
+                'thinksmart-oom-protect.timer',
             ):
                 if f'/etc/systemd/system/{sock_u}' in touched_paths:
                     _run_cmd(['systemctl', 'enable', '--now', sock_u], timeout=10)
@@ -751,6 +815,7 @@ def _restart_modules(touched_mods: set[str], touched_paths: list[str], root_pref
         checked(_run_user_systemctl(['daemon-reload'], timeout=15), '用户单元重载')
     if any(p.startswith('/etc/udev/rules.d/') for p in touched_paths):
         _run_cmd(['udevadm', 'control', '--reload'], timeout=10)
+        _run_cmd(['udevadm', 'trigger', '--subsystem-match=iio'], timeout=10)
 
     extra_mods = set()
     for p in touched_paths:
@@ -760,6 +825,8 @@ def _restart_modules(touched_mods: set[str], touched_paths: list[str], root_pref
             extra_mods.update({'home', 'client', 'intercom', 'admin'})
     changed_units = {_unit_of_path(p) for p in touched_paths} - {''}
     extra_mods.update(_UNIT_MOD[u] for u in changed_units if u in _UNIT_MOD)
+    if 'thinksmart-admin-secret.service' in changed_units:
+        extra_mods.update({'admin', 'intercom'})
     want_set = set(touched_mods) | extra_mods
     ordered = [m for m in MOD_ORDER if m in want_set] + sorted(want_set - set(MOD_ORDER))
     intercom_busy = os.path.exists('/run/user/1000/intercom-call-active')
@@ -814,6 +881,8 @@ def _restart_modules(touched_mods: set[str], touched_paths: list[str], root_pref
             if rc_k == 0:
                 checked(_run_cmd(['systemctl', 'restart', 'thinksmart-kiosk.service'], timeout=15), '触控屏')
     _restart_aux(touched_paths, intercom_busy, is_rollback=is_rollback)
+    if restarted_mods and os.access('/usr/local/sbin/thinksmart-oom-protect', os.X_OK):
+        _run_cmd(['/usr/local/sbin/thinksmart-oom-protect'], timeout=10)
     return restarted_mods
 
 
@@ -882,13 +951,29 @@ def _post_update_health_check(touched_mods: set[str], baseline: dict | None = No
     return True, f'diagnose-wake 无新增问题（{len(cur["fails"])} 错误 / {len(cur["warns"])} 警告）'
 
 
+class _InvalidRecoveryData(RuntimeError):
+    pass
+
+
+def _read_recovery_record(path: Path, label: str) -> dict:
+    if path.is_symlink():
+        raise _InvalidRecoveryData(f'{label}指向无效文件')
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (FileNotFoundError, ValueError) as exc:
+        raise _InvalidRecoveryData(f'{label}缺失或格式损坏') from exc
+    if not isinstance(data, dict):
+        raise _InvalidRecoveryData(f'{label}格式无效')
+    return data
+
+
 def _backup_metadata(backup_dir: Path) -> dict:
     meta_p = backup_dir / 'meta.json'
     if not meta_p.is_file() or meta_p.is_symlink():
-        raise RuntimeError(f'回滚备份元数据不存在: {meta_p}')
-    meta = json.loads(meta_p.read_text(encoding='utf-8'))
-    if not isinstance(meta, dict) or not isinstance(meta.get('items'), list):
-        raise RuntimeError('回滚快照文件清单无效')
+        raise _InvalidRecoveryData('回滚备份元数据不存在')
+    meta = _read_recovery_record(meta_p, '快照元数据')
+    if not isinstance(meta.get('items'), list):
+        raise _InvalidRecoveryData('回滚快照文件清单无效')
     return meta
 
 
@@ -898,9 +983,9 @@ def _restore_backup(backup_dir: Path, root_prefix: str, *, restart: bool = True,
     for backup in (backup_dir, *older):
         meta = _backup_metadata(backup)
         for item in meta['items']:
-            rp = str(item['remote_path'])
-            if not rp.startswith('/') or '..' in PurePosixPath(rp).parts or str(PurePosixPath(rp)) != rp:
-                raise RuntimeError('回滚快照路径无效')
+            rp = item.get('remote_path') if isinstance(item, dict) else None
+            if not isinstance(rp, str) or not rp.startswith('/') or '..' in PurePosixPath(rp).parts or str(PurePosixPath(rp)) != rp:
+                raise _InvalidRecoveryData('回滚快照路径无效')
             if ota.is_protected_user_path(rp):
                 raise RuntimeError(f'安全保护阻止回滚修改用户配置路径: {rp}')
             restore_items[rp] = (backup / 'files' / rp.lstrip('/'), item)
@@ -912,7 +997,7 @@ def _restore_backup(backup_dir: Path, root_prefix: str, *, restart: bool = True,
         if it.get('existed'):
             _validate_install_path(src)
             if not src.is_file():
-                raise RuntimeError(f'回滚快照文件缺失: {src}')
+                raise _InvalidRecoveryData(f'回滚快照文件缺失: {src}')
 
     for rp, (src, it) in restore_items.items():
         dp = ota.resolve_disk_path(rp, root_prefix)
@@ -924,6 +1009,23 @@ def _restore_backup(backup_dir: Path, root_prefix: str, *, restart: bool = True,
             if dp.is_file() and not dp.is_symlink():
                 dp.unlink()
                 ota.sync_directory(dp.parent)
+                stop_roots = {
+                    str(ota.resolve_disk_path(base, root_prefix))
+                    for base in (
+                        '/usr/local/bin', '/usr/local/sbin', '/usr/local/share',
+                        '/opt/thinksmart/client/1.0.0-self', '/etc/systemd/system',
+                        '/home/ubuntu/xiaozhi-hub-server', '/home/ubuntu/.config',
+                    )
+                }
+                cur_d = dp.parent
+                for _ in range(3):
+                    if str(cur_d) in stop_roots or cur_d.parent == cur_d or cur_d.is_symlink():
+                        break
+                    try:
+                        cur_d.rmdir()
+                    except OSError:
+                        break
+                    cur_d = cur_d.parent
 
     _clean_pycache(root_prefix)
     if 'hub' in touched_mods:
@@ -958,19 +1060,31 @@ def _select_rollback_backups(name: str = '') -> list[Path]:
 
 def _recover_pending(root_prefix: str, *, restart: bool = True) -> bool:
     path = _pending_path()
-    if not path.is_file():
+    if not path.is_file() and not path.is_symlink():
         return False
-    data = json.loads(path.read_text(encoding='utf-8'))
-    names = data.get('backups', [data.get('backup')])
-    if (not isinstance(names, list) or not 1 <= len(names) <= 5 or
-            not all(isinstance(name, str) and ota._BACKUP_NAME_RE.fullmatch(name) for name in names)):
-        raise RuntimeError('未完成的更新快照名称无效')
-    root = ota.ota_backups_dir()
-    backups = [root / name for name in names]
-    if any(backup.is_symlink() or not backup.is_dir() for backup in backups):
-        raise RuntimeError('未完成的更新快照不可用')
-    _restore_backup(backups[0], root_prefix, restart=restart, older=backups[1:])
-    _consume_backups(backups, 'interrupted')
+    try:
+        data = _read_recovery_record(path, '更新恢复记录')
+        names = data.get('backups', [data.get('backup')])
+        if (not isinstance(names, list) or not 1 <= len(names) <= 5 or
+                not all(isinstance(name, str) and ota._BACKUP_NAME_RE.fullmatch(name) for name in names)):
+            raise _InvalidRecoveryData('未完成的更新快照名称无效')
+        root = ota.ota_backups_dir()
+        backups = [root / name for name in names]
+        if any(backup.is_symlink() or not backup.is_dir() for backup in backups):
+            raise _InvalidRecoveryData('未完成的更新快照不可用')
+        _restore_backup(backups[0], root_prefix, restart=restart, older=backups[1:])
+        _consume_backups(backups, 'interrupted')
+    except _InvalidRecoveryData as exc:
+        err_s = str(exc)[:220]
+        os.replace(path, path.with_name('pending.corrupt.json'))
+        ota.sync_directory(path.parent)
+        _save_state(
+            busy=False, state='error', progress=0, rolled_back=False,
+            last_error=f'中断快照损坏，已隔离以免阻塞系统: {err_s}',
+            message='中断快照已隔离，请重新检查更新',
+            check=None, append_log=f'隔离损坏的恢复记录: {err_s}',
+        )
+        return False
     _save_state(
         busy=False, state='error', progress=0, rolled_back=True,
         last_error='更新中断，已恢复到更新前的版本',
@@ -994,8 +1108,14 @@ def apply_from_dev_dir(dev_dir: Path, target_meta: dict, root_prefix: str = '', 
         dp = Path(it['disk_path'])
         _validate_install_path(dp)
         if dp.is_file():
+            st_info = dp.stat()
             cur_sha = hashlib.sha256(dp.read_bytes()).hexdigest()
-            if cur_sha == it['sha256'] and stat.S_IMODE(dp.stat().st_mode) == it['mode']:
+            expected_ids = _ubuntu_ids() if it['owner'] == 'ubuntu' else (0, 0)
+            owner_ok = (
+                os.name == 'nt' or os.geteuid() != 0 or _no_systemd() or expected_ids is None
+                or (st_info.st_uid, st_info.st_gid) == expected_ids
+            )
+            if cur_sha == it['sha256'] and stat.S_IMODE(st_info.st_mode) == it['mode'] and owner_ok:
                 continue
         changed.append(it)
 
@@ -1121,11 +1241,25 @@ def apply_from_dev_dir(dev_dir: Path, target_meta: dict, root_prefix: str = '', 
     )
 
 
-def _run_apply_job(*, automatic: bool = False) -> int:
+def _staging_root() -> Path | None:
+    st_dir = ota.ota_state_dir() / '.staging'
+    try:
+        st_dir.mkdir(parents=True, exist_ok=True)
+        for old in st_dir.glob('ts-ota-*'):
+            if old.is_dir() and not old.is_symlink():
+                shutil.rmtree(old, ignore_errors=True)
+        return st_dir
+    except OSError:
+        return None
+
+
+def _run_apply_job(*, automatic: bool = False, expected_commit: str = '') -> int:
     fd = None
     try:
         fd = _acquire_lock(wait_seconds=12 if not automatic else 0)
     except RuntimeError:
+        if not automatic and ota.load_ota_state().get('state') == 'starting' and not _is_job_unit_active():
+            _save_state(busy=False, state='error', progress=0, last_error='等待更新锁超时，请重试', message='更新等待超时')
         return 1
 
     try:
@@ -1145,17 +1279,31 @@ def _run_apply_job(*, automatic: bool = False) -> int:
             msg = str(chk.get('message') or '当前暂无可安装版本')
             _save_state(busy=False, state='idle', progress=0, message=msg, append_log=msg)
             return 0
+        if expected_commit and chk.get('commit') != expected_commit:
+            msg = '可安装的稳定版已变更，请确认页面显示的新版本后再更新'
+            _save_state(busy=False, state='idle', progress=0, last_error=msg, message=msg, append_log=msg)
+            return 0
         if automatic and _is_skipped_release(chk.get('commit'), chk.get('version')):
             msg = f'凌晨更新跳过了之前回滚过的 {chk.get("version") or "版本"}（可在设置里手动更新）'
             _save_state(busy=False, state='idle', progress=0, message=msg, append_log=msg)
             return 0
         dl_url = str(chk['download_url'])
 
+        stage_parent = _staging_root()
+        _check_free_space(stage_parent or Path('/tmp'))
+        _check_free_space(ota.resolve_disk_path('/usr/local', _root_prefix()))
+        _check_free_space(ota.ota_backups_dir())
+
+        def _on_dl_progress(dl_bytes: int, total_bytes: int) -> None:
+            pct = 25 + min(11, int(round(11 * dl_bytes / total_bytes))) if total_bytes > 0 else 28
+            mb_txt = f'{dl_bytes / (1024 * 1024):.1f} MB'
+            _save_state(busy=True, state='downloading', progress=pct, message=f'正在下载 {chk["version"]}（{mb_txt}）…')
+
         _save_state(busy=True, state='downloading', progress=25, message=f'正在下载 {chk["version"]}…', append_log=f'下载更新包: {dl_url}')
-        with tempfile.TemporaryDirectory(prefix='ts-ota-') as td:
+        with tempfile.TemporaryDirectory(prefix='ts-ota-', dir=str(stage_parent) if stage_parent else None) as td:
             td_p = Path(td)
             tar_p = td_p / 'release.tar.gz'
-            _download_bytes(dl_url, cfg, max_bytes=MAX_TAR_BYTES, dest_file=tar_p, timeout=25, total_timeout=180)
+            _download_bytes(dl_url, cfg, max_bytes=MAX_TAR_BYTES, dest_file=tar_p, timeout=25, total_timeout=180, progress_cb=_on_dl_progress)
             _save_state(busy=True, state='validating', progress=38, message='正在校验更新包与代码语法…', append_log='正在解压与安全预检…')
             extract_p = td_p / 'extract'
             extract_p.mkdir()
@@ -1178,6 +1326,8 @@ def _run_rollback_job(backup_name: str = '') -> int:
     try:
         fd = _acquire_lock(wait_seconds=12)
     except RuntimeError:
+        if ota.load_ota_state().get('state') == 'starting' and not _is_job_unit_active():
+            _save_state(busy=False, state='error', progress=0, last_error='等待回滚锁超时，请重试', message='回滚等待超时')
         return 1
 
     try:
@@ -1222,7 +1372,7 @@ def _read_local(port: int, path: str, headers: dict | None = None) -> dict:
 
 
 def _voice_status() -> dict:
-    with _open_local(8090, '/events?brief=1&nolevel=1') as response:
+    with _open_local(8090, '/events?brief=1&nolevel=1&once=1') as response:
         for _ in range(16):
             line = response.readline(262144)
             if line.startswith(b'data:'):
@@ -1248,21 +1398,23 @@ def _device_is_idle_for_auto() -> tuple[bool, str]:
         vp = voice['status']
         if vp.get('state') not in ('idle', 'sleeping', 'stopped') or vp.get('uploading') or vp.get('recognising'):
             return False, '语音正在交互'
+        if vp.get('wake_busy'):
+            return False, '正在检测唤醒词'
         alarms = voice.get('alarms') or {}
         if alarms.get('ringing') or any(
-            isinstance(alarm.get('at'), (float, int)) and 0 <= alarm['at'] - time.time() <= 180
+            isinstance(alarm.get('at'), (float, int)) and -15 <= alarm['at'] - time.time() <= 420
             for alarm in alarms.get('items', [])
         ):
             return False, '闹钟正在响铃或即将响铃'
         step = '音乐'
         music = _read_local(8091, '/api/music/status?lite=1')
         if (music.get('playing') and not music.get('paused')) or any(
-            music.get(key) for key in ('ambient', 'sleep_session', 'sleep_preview', 'sleep_wake', 'alarm_ringing')
+            music.get(key) for key in ('ambient', 'sleep', 'sleep_session', 'sleep_preview', 'sleep_wake', 'alarm_ringing')
         ):
             return False, '音乐或助眠正在运行'
         step = '计时器'
         timer = _read_local(8095, '/api/home/timer').get('timer') or {}
-        if timer.get('phase') in ('running', 'paused'):
+        if timer.get('phase') in ('running', 'paused', 'done'):
             return False, '计时器正在运行'
         if flags.get('study', True):
             step = '学习陪伴'
@@ -1275,8 +1427,11 @@ def _device_is_idle_for_auto() -> tuple[bool, str]:
             if rc == 0:
                 tutor = _read_local(8096, '/api/tutor/state')
                 session = tutor.get('active_session') or {}
-                if tutor.get('recording') or (tutor.get('cowrite') or {}).get('enabled') or session.get('status') in ('thinking', 'streaming', 'running'):
-                    return False, '讲题或录音正在运行'
+                dict_phase = (tutor.get('dictation') or {}).get('phase')
+                if (tutor.get('recording') or (tutor.get('cowrite') or {}).get('enabled')
+                        or (dict_phase not in (None, '', 'idle'))
+                        or session.get('status') in ('thinking', 'streaming', 'running')):
+                    return False, '讲题、听写或录音正在运行'
         if flags.get('intercom', True):
             step = '可视对讲'
             call = _read_local(18091, '/api/intercom/status', {'X-Intercom-Msg': '1'})
@@ -1309,12 +1464,16 @@ def _device_can_manual_maintain(*, is_rollback: bool = False) -> tuple[bool, str
     return True, 'manual-apply'
 
 
-def _is_job_unit_active() -> bool:
-    rc, out, _ = _run_cmd(['systemctl', 'show', '-p', 'ActiveState', '--value', 'thinksmart-ota-job.service'], timeout=4)
-    return rc == 0 and out in ('active', 'activating', 'deactivating', 'reloading')
+def _is_job_unit_active(*, include_auto: bool = True) -> bool:
+    units = ('thinksmart-ota-job.service', 'thinksmart-ota-auto.service') if include_auto else ('thinksmart-ota-job.service',)
+    for unit in units:
+        rc, out, _ = _run_cmd(['systemctl', 'show', '-p', 'ActiveState', '--value', unit], timeout=4)
+        if rc == 0 and out in ('active', 'activating', 'deactivating', 'reloading'):
+            return True
+    return False
 
 
-def _clear_stale_busy_if_dead() -> None:
+def _clear_stale_busy_if_dead(*, include_auto: bool = True) -> None:
     """Recover from stale busy=True state if the detached systemd OTA unit crashed or power was lost."""
     if _no_systemd():
         return
@@ -1326,7 +1485,11 @@ def _clear_stale_busy_if_dead() -> None:
         return
     try:
         state = ota.load_ota_state()
-        if state.get('busy') and time.time() - float(state.get('updated_at') or 0) > 15 and not _is_job_unit_active():
+        cur_boot = ota._boot_id()
+        st_boot = str(state.get('boot_id') or '')
+        rebooted = bool(cur_boot and st_boot and cur_boot != st_boot)
+        age_stale = abs(time.time() - float(state.get('updated_at') or 0)) > 15
+        if state.get('busy') and (rebooted or age_stale) and not _is_job_unit_active(include_auto=include_auto):
             pending = _pending_path().is_file()
             msg = '上次更新中断，仍有待处理的恢复快照' if pending else '上次更新意外中断（已自动解锁）'
             _save_state(busy=False, state='error', progress=0, last_error=msg, message=msg)
@@ -1337,7 +1500,7 @@ def _clear_stale_busy_if_dead() -> None:
 def _spawn_detached_job(subcmd: str, arg: str = '') -> dict:
     if _no_systemd():
         if subcmd == 'run-apply':
-            rc = _run_apply_job()
+            rc = _run_apply_job(expected_commit=arg)
         else:
             rc = _run_rollback_job(arg)
         res = ota.build_local_status()
@@ -1390,9 +1553,13 @@ def handle_request(req: object) -> dict:
         return ota.build_local_status()
 
     if action == 'auto-tick':
+        # This entry point itself runs as thinksmart-ota-auto.service (activating).
+        _clear_stale_busy_if_dead(include_auto=False)
         cfg = ota.load_ota_config()
         if not cfg.get('auto_update'):
             return {'ok': True, 'skipped': True, 'reason': 'auto_update_disabled'}
+        if ota.load_ota_state().get('busy') or _is_job_unit_active(include_auto=False):
+            return {'ok': True, 'skipped': True, 'reason': 'ota_busy'}
         idle_ok, reason = _device_is_idle_for_auto()
         if not idle_ok:
             return {'ok': True, 'skipped': True, 'reason': reason}
@@ -1405,7 +1572,7 @@ def handle_request(req: object) -> dict:
     if error or payload is None:
         return {'ok': False, 'error': error or '无效操作'}
     if action == 'apply':
-        return _spawn_detached_job('run-apply')
+        return _spawn_detached_job('run-apply', payload.get('expected_commit', ''))
     if action == 'rollback':
         return _spawn_detached_job('run-rollback', payload.get('backup', ''))
 
@@ -1448,7 +1615,7 @@ def handle_request(req: object) -> dict:
 
 
 def _serve_sock() -> int:
-    raw = sys.stdin.buffer.read(16385)
+    raw = sys.stdin.buffer.readline(16385)
     if len(raw) > 16384:
         resp = {'ok': False, 'error': '请求体积过大'}
     else:
@@ -1473,15 +1640,18 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == 'serve-sock':
         return _serve_sock()
     if cmd == 'run-apply':
-        return 2 if len(args) > 1 else _run_apply_job()
+        if len(args) > 2 or (len(args) == 2 and not _SHA_RE.fullmatch(args[1])):
+            return 2
+        return _run_apply_job(expected_commit=args[1] if len(args) == 2 else '')
     if cmd == 'run-rollback':
         return _run_rollback_job(args[1] if len(args) > 1 else '')
     if cmd in ('recover', 'recover-boot'):
-        if not _pending_path().is_file():
-            return 0
         fd = _acquire_lock(wait_seconds=5)
         try:
-            _recover_pending(_root_prefix(), restart=cmd == 'recover')
+            if _pending_path().is_file():
+                _recover_pending(_root_prefix(), restart=cmd == 'recover')
+            elif ota.load_ota_state().get('busy') and (cmd == 'recover-boot' or not _is_job_unit_active()):
+                _save_state(busy=False, state='error', progress=0, last_error='上次更新意外中断（已自动解锁）', message='上次更新意外中断（已自动解锁）')
         finally:
             _release_lock(fd)
         return 0
@@ -1490,7 +1660,10 @@ def main(argv: list[str] | None = None) -> int:
     elif cmd == 'check':
         res = handle_request({'action': 'check'})
     elif cmd == 'apply':
-        res = handle_request({'action': 'apply', **({'ref': args[1]} if len(args) > 1 else {})})
+        if len(args) > 2:
+            res = {'ok': False, 'error': '用法: thinksmart-ota-ctl apply [expected_commit]'}
+        else:
+            res = handle_request({'action': 'apply', **({'expected_commit': args[1]} if len(args) == 2 else {})})
     elif cmd == 'rollback':
         res = handle_request({'action': 'rollback', **({'backup': args[1]} if len(args) > 1 else {})})
     elif cmd == 'auto-tick':

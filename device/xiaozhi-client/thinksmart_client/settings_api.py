@@ -10,6 +10,8 @@ import copy
 import hashlib
 import json
 import os
+import re
+import secrets
 import shutil
 import time
 from urllib.parse import urlencode
@@ -261,22 +263,34 @@ def register(app, client, origin_ok):
 
     _saved_voice_snap = None
 
-    async def set_assistant(values):
+    async def _sync_hub_wakeup_words(labels: list[str]):
+        base = ('你好小智', '小爱同学', '你好豆包', '小麦小麦', '小麦同学', '嘿你好呀')
+        dedup = []
+        for x in (*labels, *base):
+            s = x.strip() if isinstance(x, str) else ''
+            if s and s not in dedup:
+                dedup.append(s)
+        st_w, data_w = await hub({'values': {'wakeup_words': dedup[:12]}})
+        if st_w == 200 and isinstance(data_w, dict) and data_w.get('ok') and 'tts' in data_w:
+            return {k: v for k, v in data_w.items() if k not in ('ok', 'changed', 'note')}
+        return None
+
+    async def set_assistant(values, skip_hub_sync=False):
         nonlocal _saved_voice_snap
         _saved_voice_snap = None
-        own = {k: v for k, v in values.items() if k in assistant.LIMITS or k in ('wake_words', 'wake_verify', 'wake_sound')}
+        own = {k: v for k, v in values.items() if k in assistant.LIMITS or k in ('wake_words', 'custom_wake_words', 'wake_verify', 'wake_sound')}
         rest = {k: v for k, v in values.items() if k not in own}
         if own:
             try:
                 await client.set_assistant(own)
             except ValueError as e:
                 raise Failed(str(e), 400) from None
-            if 'wake_words' in own:
+            if 'wake_words' in own and not skip_hub_sync:
                 # the gateway answers these words with its own greeting: keep its list in step
                 labels = [assistant.label_of(w) for w in client.cfg['wake_words']]
-                st_w, data_w = await hub({'values': {'wakeup_words': labels + [x for x in ('你好小智', '小麦小麦', '哈喽小麦', '小麦同学', '嘿你好呀') if x not in labels]}})
-                if st_w == 200 and isinstance(data_w, dict) and data_w.get('ok') and 'tts' in data_w:
-                    _saved_voice_snap = {k: v for k, v in data_w.items() if k not in ('ok', 'changed', 'note')}
+                snap = await _sync_hub_wakeup_words(labels)
+                if snap is not None:
+                    _saved_voice_snap = snap
         if rest:
             st, data = await hub({'values': rest}, timeout=20.0)
             if st != 200 or not (data or {}).get('ok'):
@@ -389,7 +403,10 @@ def register(app, client, origin_ok):
             return web.json_response({'ok': False, 'error': '没有这一栏'}, status=404)
         try:
             async with lock:
-                note = await writers[part](values)
+                if part == 'assistant':
+                    note = await set_assistant(values, skip_hub_sync=(request.headers.get('X-TS-Skip-Hub-Sync') == '1'))
+                else:
+                    note = await writers[part](values)
         except Failed as e:
             if part == 'assistant' and e.status >= 502:
                 snap = {'assistant': assistant.view(client.cfg)}
@@ -451,7 +468,107 @@ def register(app, client, origin_ok):
             out.update(await read_music())
         return web.json_response(out, headers={'Cache-Control': 'no-store'})
 
+    async def wake_preview(request):
+        if not origin_ok(request):
+            return web.json_response({'ok': False, 'error': '仅限本机界面操作'}, status=403)
+        try:
+            raw = await request.content.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:
+                return web.json_response({'ok': False, 'error': '内容太长'}, status=400)
+            body = json.loads(raw.decode('utf-8'), parse_constant=_reject_json_const)
+            if not isinstance(body, dict):
+                raise ValueError('not dict')
+        except Exception:
+            return web.json_response({'ok': False, 'error': '请求内容无法解析'}, status=400)
+        res = assistant.preview_custom_wake_word(body.get('text', ''), body.get('readings'))
+        return web.json_response(res, headers={'Cache-Control': 'no-store'})
+
+    async def wake_custom(request):
+        if not origin_ok(request):
+            return web.json_response({'ok': False, 'error': '仅限本机界面操作'}, status=403)
+        try:
+            raw = await request.content.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:
+                return web.json_response({'ok': False, 'error': '内容太长'}, status=400)
+            body = json.loads(raw.decode('utf-8'), parse_constant=_reject_json_const)
+            if not isinstance(body, dict):
+                raise ValueError('not dict')
+        except Exception:
+            return web.json_response({'ok': False, 'error': '请求内容无法解析'}, status=400)
+        async with lock:
+            try:
+                mut = assistant.build_custom_mutation(
+                    client.cfg,
+                    body.get('action'),
+                    text=body.get('text', ''),
+                    readings=body.get('readings'),
+                    raw=body.get('raw', ''),
+                    activate=body.get('activate', True) is not False,
+                )
+                await client.set_assistant(mut['patch'])
+            except ValueError as e:
+                return web.json_response({'ok': False, 'error': str(e), 'assistant': assistant.view(client.cfg)},
+                                         status=400, headers={'Cache-Control': 'no-store'})
+            labels = [assistant.label_of(w) for w in client.cfg.get('wake_words') or []]
+            await _sync_hub_wakeup_words(labels)
+            return web.json_response({
+                'ok': True,
+                'note': mut['note'],
+                'activated': mut['activated'],
+                'item': mut['item'],
+                'assistant': assistant.view(client.cfg),
+            }, headers={'Cache-Control': 'no-store'})
+
+    async def wake_test(request):
+        if not origin_ok(request):
+            return web.json_response({'ok': False, 'error': '仅限本机界面操作'}, status=403)
+        if request.content_length and request.content_length > MAX_BODY:
+            return web.json_response({'ok': False, 'error': '内容太长'}, status=413)
+        try:
+            raw = await request.content.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:
+                return web.json_response({'ok': False, 'error': '内容太长'}, status=413)
+            body = json.loads(raw.decode('utf-8'), parse_constant=_reject_json_const) if raw else {}
+            if not isinstance(body, dict):
+                raise ValueError('not dict')
+        except Exception:
+            return web.json_response({'ok': False, 'error': '请求内容无法解析'}, status=400)
+        act = str(body.get('action') or 'start').strip().lower()
+        if act not in ('start', 'stop'):
+            return web.json_response({'ok': False, 'error': '不支持的试喊检测操作'},
+                                     status=400, headers={'Cache-Control': 'no-store'})
+        test_id = body.get('test_id')
+        if 'test_id' in body and (not isinstance(test_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', test_id)):
+            return web.json_response({'ok': False, 'error': '无效的试喊编号'},
+                                     status=400, headers={'Cache-Control': 'no-store'})
+        if act == 'stop':
+            stopped = bool(client.stop_wake_test(test_id=test_id)) if hasattr(client, 'stop_wake_test') else False
+            return web.json_response({'ok': True, 'active': False, 'stopped': stopped},
+                                     headers={'Cache-Control': 'no-store'})
+        if client.state != 'idle' or client.ring:
+            return web.json_response({'ok': False, 'error': '当前正在通话或响铃，请稍后再试'},
+                                     status=409, headers={'Cache-Control': 'no-store'})
+        if callable(getattr(client, '_intercom_active', None)) and client._intercom_active():
+            return web.json_response({'ok': False, 'error': '当前正在可视对讲中，请稍后再试'},
+                                     status=409, headers={'Cache-Control': 'no-store'})
+        if getattr(getattr(client, 'assistant_lock', None), 'locked', lambda: False)():
+            return web.json_response({'ok': False, 'error': '正在切换唤醒词，请 2 秒后再试喊检测'},
+                                     status=409, headers={'Cache-Control': 'no-store'})
+        if getattr(getattr(client, 'keys', None), 'mic_on', True) is False:
+            return web.json_response({'ok': False, 'error': '机身顶部麦克风开关已关闭，请先拨开麦克风开关再试喊检测'},
+                                     status=409, headers={'Cache-Control': 'no-store'})
+        test_id = test_id or secrets.token_hex(16)
+        dur = client.start_wake_test(18.0, test_id=test_id) if hasattr(client, 'start_wake_test') else 18.0
+        if not dur:
+            return web.json_response({'ok': False, 'error': '本次试喊已取消，请重新开始'},
+                                     status=409, headers={'Cache-Control': 'no-store'})
+        return web.json_response({'ok': True, 'active': True, 'seconds': int(dur), 'test_id': test_id},
+                                 headers={'Cache-Control': 'no-store'})
+
     app.router.add_get('/api/settings', get)
     app.router.add_post('/api/settings', post)
     app.router.add_get('/api/settings/cities', cities_search)
     app.router.add_post('/api/settings/music/subsonic', music_subsonic)
+    app.router.add_post('/api/settings/wake/preview', wake_preview)
+    app.router.add_post('/api/settings/wake/custom', wake_custom)
+    app.router.add_post('/api/settings/wake/test', wake_test)

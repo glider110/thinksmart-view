@@ -450,15 +450,15 @@ class AdminHandler:
         content = getattr(request, "content", None)
         pcm = await content.read(max_in_bytes + 1) if (content is not None and hasattr(content, "read")) else await request.read()
         if len(pcm) < 2 or len(pcm) > max_in_bytes:
-            return self._error("要 10 秒以内的单声道 16 位 PCM", 400)
+            return self._error("要 30 秒以内的单声道 16 位 PCM", 400)
         if len(pcm) % 2 == 1:
             pcm = pcm[:-1]
         if in_rate == 16000 and (len(pcm) < 2 or len(pcm) > KIOSK_ASR_MAX_BYTES):
-            return self._error("要 10 秒以内的 16kHz 单声道 16 位 PCM", 400)
+            return self._error("要 30 秒以内的 16kHz 单声道 16 位 PCM", 400)
         if in_rate != 16000:
             est_out_bytes = int(round((len(pcm) // 2) * 16000.0 / in_rate)) * 2
             if est_out_bytes < 2 or est_out_bytes > KIOSK_ASR_MAX_BYTES:
-                return self._error("要 10 秒以内的 16kHz 单声道 16 位 PCM", 400)
+                return self._error("要 30 秒以内的 16kHz 单声道 16 位 PCM", 400)
         started = time.monotonic()
 
         def _run_kiosk_asr(raw_pcm: bytes, rate_hz: int):
@@ -473,7 +473,7 @@ class AdminHandler:
             self.logger.bind(tag=TAG).warning(f"/kiosk/asr 识别失败: {e}")
             return self._error("语音识别服务暂时不可用", 502)
         if text is None:
-            return self._error("要 10 秒以内的 16kHz 单声道 16 位 PCM", 400)
+            return self._error("要 30 秒以内的 16kHz 单声道 16 位 PCM", 400)
         return self._json({"ok": True, "text": text, "ms": round((time.monotonic() - started) * 1000)})
 
     async def handle_kiosk_tts(self, request: web.Request):
@@ -732,7 +732,7 @@ class AdminHandler:
         return self._json({"ok": True, "results": await self._kiosk_reload(body.get("sections") or [], body)})
 
     async def _kiosk_reload(self, raw_secs, body) -> dict:
-        sections = [s for s in raw_secs if s in ("LLM", "TTS", "ASR", "Intent")]
+        sections = [s for s in (raw_secs if isinstance(raw_secs, (list, tuple)) else ()) if s in ("LLM", "TTS", "ASR", "Intent")]
         prev_prompt = self.config.get("prompt")
         prev_weather_city = self.config.get("weather_city")
         old_ws_llm = getattr(self.ws_server, "_llm", None) if self.ws_server is not None else None
