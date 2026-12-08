@@ -73,7 +73,7 @@ def load_index():
             _index.update(at=d.get("at", 0), files=d.get("files", []))
         except Exception:
             pass
-    if time.time() - _index["at"] > 900:
+    if time.time() - _index["at"] > 21600:
         threading.Thread(target=build_index, daemon=True).start()
 
 
@@ -91,13 +91,31 @@ def ensure_cached(path):
             return dest
         tmp = dest.with_suffix(dest.suffix + ".part")
         out = subprocess.run(["rclone", "copyto", f"{REMOTE}:{path}", str(tmp),
-                              "--retries", "3", "--low-level-retries", "5"],
+                              "--retries", "3", "--low-level-retries", "5",
+                              "--multi-thread-streams", "4", "--multi-thread-cutoff", "8M"],
                              capture_output=True, text=True, timeout=3600)
         if out.returncode != 0 or not tmp.exists():
             tmp.unlink(missing_ok=True)
             raise RuntimeError((out.stderr or "download failed")[-400:])
         tmp.replace(dest)
     return dest
+
+
+_bg_lock = threading.Lock()
+_bg_active = set()
+
+def _bg_cache(path):
+    with _bg_lock:
+        if path in _bg_active:
+            return
+        _bg_active.add(path)
+    try:
+        ensure_cached(path)
+    except Exception:
+        pass
+    finally:
+        with _bg_lock:
+            _bg_active.discard(path)
 
 
 def epub_chapters(path):
@@ -284,6 +302,7 @@ async function loadIndex(){
   const d=await api('/api/index');allFiles=d.files||[];
   $('sync').textContent=d.building?'正在同步目录…':(d.at?'共 '+allFiles.length+' 个文件':'');
   render();
+  if(d.building)setTimeout(loadIndex,3000);
 }
 function render(){
   const q=$('search').value.trim().toLowerCase();
@@ -305,13 +324,28 @@ async function renderFolder(q){
   if(q)items=items.filter(f=>f.name.toLowerCase().includes(q));
   draw(items,true);
 }
-function draw(items,inFolder){
-  curList=items;
-  if(!items.length){$('list').innerHTML='<div id="msg">这里没有可阅读或播放的文件</div>';return}
-  $('list').innerHTML=items.map((f,i)=>'<div class="row" onclick="openItem('+i+')"><div class="ic">'+
+let shown=0,inFolderCur=false;
+function rowHtml(f,i){
+  return '<div class="row" onclick="openItem('+i+')"><div class="ic">'+
     ICON[f.dir?'dir':f.kind]+'</div><div><div class="nm">'+esc(f.name)+'</div><div class="mt">'+
-    (inFolder?'':esc(dirOf(f.path))+' · ')+fmtSize(f.size)+' '+fmtDate(f.mtime)+'</div></div></div>').join('');
+    (inFolderCur?'':esc(dirOf(f.path))+' · ')+fmtSize(f.size)+' '+fmtDate(f.mtime)+(f.cached?' · 已缓存':'')+'</div></div></div>';
 }
+function draw(items,inFolder){
+  curList=items;inFolderCur=!!inFolder;shown=0;
+  if(!items.length){$('list').innerHTML='<div id="msg">这里没有可阅读或播放的文件</div>';return}
+  $('list').innerHTML='';$('list').scrollTop=0;moreRows();
+}
+function moreRows(){
+  const next=curList.slice(shown,shown+50);
+  if(!next.length)return;
+  const html=next.map((f,j)=>rowHtml(f,shown+j)).join('');
+  shown+=next.length;
+  const old=$('more');if(old)old.remove();
+  $('list').insertAdjacentHTML('beforeend',html+
+    (shown<curList.length?'<div id="more" class="row" style="justify-content:center;color:#8fa1ba" onclick="moreRows()">加载更多（'+shown+'/'+curList.length+'）</div>':''));
+}
+$('list').onscroll=()=>{const el=$('list');
+  if(el.scrollTop+el.clientHeight>el.scrollHeight-400)moreRows()};
 const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const dirOf=p=>p.includes('/')?p.slice(0,p.lastIndexOf('/')):'根目录';
 function openItem(i){
@@ -331,11 +365,9 @@ $('search').oninput=render;
 // ---- audio ----
 const au=$('au');
 async function playAudio(f){
-  $('player').style.display='block';$('ptitle').textContent='⏳ '+f.name;
-  const d=await api('/api/prepare?path='+encodeURIComponent(f.path));
-  if(!d.ok){$('ptitle').textContent='下载失败：'+(d.error||'');return}
-  $('ptitle').textContent=f.name;
-  au.src='/api/file?path='+encodeURIComponent(f.path);
+  $('player').style.display='block';$('ptitle').textContent=(f.cached?'':'⏳ 正在连接云盘… ')+f.name;
+  au.oncanplay=()=>{$('ptitle').textContent=f.name};
+  au.src='/api/stream?size='+f.size+'&path='+encodeURIComponent(f.path);
   const p=await api('/api/progress?path='+encodeURIComponent(f.path));
   au.onloadedmetadata=()=>{if(p.pos&&p.pos<au.duration-5)au.currentTime=p.pos};
   au.play();report(true);
@@ -362,11 +394,9 @@ setInterval(async()=>{try{const s=await api('/api/state');const m=s.focus.mode;
 }catch(e){}},800);
 // ---- pdf / text ----
 async function openPdf(f){
-  showViewer(f.name);$('vbody').innerHTML='<div id="msg">正在下载 PDF，第一次打开需要等一会儿…</div>';
-  const d=await api('/api/prepare?path='+encodeURIComponent(f.path));
-  if(!d.ok){$('vbody').innerHTML='<div id="msg">下载失败：'+esc(d.error||'')+'</div>';return}
+  showViewer(f.name);$('vbody').innerHTML='<div id="msg">正在打开 PDF…</div>';
   pdfjsLib.GlobalWorkerOptions.workerSrc='/pdf.worker.min.js';
-  pdfDoc=await pdfjsLib.getDocument('/api/file?path='+encodeURIComponent(f.path)).promise;
+  pdfDoc=await pdfjsLib.getDocument({url:'/api/stream?size='+f.size+'&path='+encodeURIComponent(f.path),rangeChunkSize:262144}).promise;
   const p=await api('/api/progress?path='+encodeURIComponent(f.path));
   pdfPage=Math.min(Math.max(1,p.pos||1),pdfDoc.numPages);renderPage();
   loadPdfOutline();
@@ -472,8 +502,11 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(data)
             elif u.path == "/api/index":
                 load_index()
+                cached = {f.name.split("_", 1)[0] for f in CACHE.iterdir() if f.is_file()}
+                files = [dict(f, cached=hashlib.sha1(f["path"].encode()).hexdigest()[:16] in cached)
+                         for f in _index["files"]]
                 self.send_json({"ok": True, "at": _index["at"], "building": _index["building"],
-                                "error": _index["error"], "files": _index["files"]})
+                                "error": _index["error"], "files": files})
             elif u.path == "/api/list":
                 now = time.time()
                 hit = _list_cache.get(path)
@@ -506,6 +539,9 @@ class H(BaseHTTPRequestHandler):
                     self.send_json({"ok": True, "text": text[:2000000]})
             elif u.path == "/api/file":
                 self.serve_file(ensure_cached(path))
+            elif u.path == "/api/stream":
+                size = int((q.get("size") or ["0"])[0] or 0)
+                self.serve_stream(path, size)
             elif u.path == "/api/state":
                 self.send_json({"ok": True, "focus": _state["focus"], "playing": _state["playing"]})
             elif u.path == "/api/progress":
@@ -548,6 +584,52 @@ class H(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 left -= len(chunk)
+
+    def serve_stream(self, path, size):
+        dest = cache_path(path)
+        if dest.exists() and dest.stat().st_size > 0:
+            return self.serve_file(dest)
+        if not size:
+            for f in _index["files"]:
+                if f["path"] == path:
+                    size = f["size"]; break
+        if not size:
+            return self.serve_file(ensure_cached(path))
+        # background full download so next open is instant
+        threading.Thread(target=lambda: _bg_cache(path), daemon=True).start()
+        ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        rng = self.headers.get("Range", "")
+        m = re.match(r"bytes=(\d*)-(\d*)", rng)
+        start, end = 0, size - 1
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            end = min(end, size - 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.end_headers()
+        proc = subprocess.Popen(
+            ["rclone", "cat", f"{REMOTE}:{path}", "--offset", str(start),
+             "--count", str(end - start + 1), "--retries", "3"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            while True:
+                chunk = proc.stdout.read(262144)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            proc.kill()
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
