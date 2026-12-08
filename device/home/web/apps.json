@@ -76,6 +76,17 @@
       }
     },
     {
+      "id": "drive",
+      "group": "app",
+      "title": "云盘",
+      "icon": "book",
+      "color": "#4aa8ff",
+      "action": {
+        "type": "navigate",
+        "url": "http://127.0.0.1:8099/"
+      }
+    },
+    {
       "id": "settings",
       "group": "app",
       "title": "设置",

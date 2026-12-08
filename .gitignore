@@ -19,3 +19,10 @@ device/xiaozhi-hub/main/xiaozhi-server/tmp/
 device/xiaozhi-hub/main/xiaozhi-server/models/
 device/xiaozhi-hub/main/xiaozhi-server/music/
 /dist/
+
+# Godfery local runtime data
+device/drive/cache/
+device/drive/index.json
+device/drive/progress.json
+device/podcast/progress.json
+device/podcast/subscriptions.json

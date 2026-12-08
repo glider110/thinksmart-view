@@ -1,0 +1,26 @@
+[Unit]
+Description=ThinkSmart Drive Touchscreen Service (Port 8099)
+After=network-online.target user@1000.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+Group=ubuntu
+Environment=HOME=/home/ubuntu XDG_RUNTIME_DIR=/run/user/1000 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryHigh=160M
+MemoryMax=256M
+TasksMax=64
+ExecStart=/usr/bin/python3 /home/ubuntu/thinksmart-view/device/drive/thinksmart-drive.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -37,7 +37,7 @@
   function okSubUrl(u) {
     try {
       const p = new URL(u);
-      return p.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(p.hostname) && ['8091', '8092', '8096'].includes(p.port)
+      return p.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(p.hostname) && ['8091', '8092', '8096', '8098', '8099'].includes(p.port)
         && p.pathname === '/' && !p.username && !p.password && !p.search && !p.hash;
     } catch (e) { return false; }
   }
@@ -998,7 +998,7 @@
     }
     if (!entry) {
       const f = document.createElement('iframe');
-      const title = u.port === '8091' ? 'QQ音乐' : (u.port === '8096' ? 'AI讲题' : '服务器监控');
+      const title = u.port === '8091' ? 'QQ音乐' : (u.port === '8096' ? 'AI讲题' : (u.port === '8098' ? '播客' : (u.port === '8099' ? '云盘' : '服务器监控')));
       const winName = u.port === '8091' ? 'ts-prewarm' : (u.port === '8096' ? 'ts-tutor-prewarm' : 'ts-monitor-prewarm');
       f.title = title;
       f.dataset.port = u.port;
@@ -1033,7 +1033,7 @@
     }
     syncSubOpaque(false);
     subLayer.classList.remove('ready', 'warm');
-    subLabelEl.textContent = u.port === '8091' ? '正在打开 QQ音乐' : (u.port === '8096' ? '正在打开 AI讲题' : '正在连接服务器');
+    subLabelEl.textContent = u.port === '8091' ? '正在打开 QQ音乐' : (u.port === '8096' ? '正在打开 AI讲题' : (u.port === '8098' ? '正在打开播客' : (u.port === '8099' ? '正在打开云盘' : '正在连接服务器')));
     root.classList.add('ts-sub');
     apply();
     if (!entry.loading) {
@@ -1398,6 +1398,8 @@
     else if (p === 'radio') openSub('http://127.0.0.1:8091/', 'openRadio');
     else if (p === 'server') openSub('http://127.0.0.1:8092/', 'overview');
     else if (p === 'tutor') openSub('http://127.0.0.1:8096/');
+    else if (p === 'podcast') openSub('http://127.0.0.1:8098/');
+    else if (p === 'drive') openSub('http://127.0.0.1:8099/');
     else if (p === 'calculator') {
       if (subOpen && activeSub && activeSub.port === '8096') {
         try { activeSub.frame.contentWindow?.postMessage({ ts: 'sub', cmd: 'openCalculator' }, activeSub.origin); } catch (e) {}
@@ -1516,6 +1518,7 @@
       }
       if (subOpen && activeSub === matchedSub) {
         if (d?.type === 'CLOSE_QQMUSIC_OVERLAY' || (d?.ts === 'sub' && d.cmd === 'close')) { closeSub(true); return; }
+        if (d?.ts === 'sub' && d.cmd === 'navigate' && okSubUrl(d.url)) { openSub(d.url); return; }
         if (d?.ts === 'sub' && d.cmd === 'brightness') { openUnifiedSettings(typeof d.section === 'string' && d.section ? d.section : true); return; }
       }
       return;

@@ -500,6 +500,29 @@ MUSIC_TOOLS = [
             'required': ['action'],
         },
     },
+    {
+        'name': 'self.podcast.play',
+        'description': '播放播客节目（小宇宙订阅与本地播客）：当用户说「播放播客」「听播客」「播放无人知晓」「播放无人知晓最新一期」「听袁璐的播客」「播放袁璐日本式衰退」等要求听播客节目或某一期时调用。query 填节目名或单集关键词，如 无人知晓、袁璐；只说听播客/最新一期时 query 填空字符串或 最新。注意：播放歌曲/电台/故事用 self.music.play，不要用本工具。',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'query': {'type': 'string', 'description': '节目名或单集关键词，如 无人知晓、袁璐；空或 最新 表示最新一集'},
+            },
+            'required': ['query'],
+        },
+    },
+    {
+        'name': 'self.podcast.control',
+        'description': '控制播客播放：暂停(pause)、继续(resume)、停止(stop)、下一集(next)、上一集(prev)、倍速(speed)、打开播客界面(open_ui)。当用户在听播客时说暂停/继续/下一集/上一集/倍速播放，或说「打开播客」时调用。',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'action': {'type': 'string', 'enum': ['pause', 'resume', 'stop', 'next', 'prev', 'speed', 'open_ui']},
+                'speed': {'type': 'number', 'description': '可选倍速，如 1.25、1.5、2；不填则循环切换'},
+            },
+            'required': ['action'],
+        },
+    },
     # round 109 + Step 5 unified music/sleep timer
     {
         'name': 'self.music.sleep_timer',
@@ -746,7 +769,7 @@ _MY_TOOLS = (
     'self.music.play', 'self.music.control', 'self.music.sleep_timer', 'self.study.focus',
     'self.music.ambient', 'self.home.timer', 'self.home.message', 'self.home.reminder',
     'self.home.countdown', 'self.server.status', 'self.tutor.explain',
-    'self.tutor.dictation', 'self.study.summary',
+    'self.tutor.dictation', 'self.study.summary', 'self.podcast.play', 'self.podcast.control',
 )
 
 
@@ -1568,9 +1591,34 @@ def _call_music_sleep_unified(args_: dict) -> str:
     return _call_qqmusic_api('/api/music/sleep', _sleep_body(args_))
 
 
+def _call_podcast_api(path: str, body: dict) -> str:
+    req = urllib.request.Request(
+        f'http://127.0.0.1:8098{path}',
+        data=json.dumps(body).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    try:
+        with _NO_PROXY_OPENER.open(req, timeout=25) as r:
+            return r.read(65536).decode('utf-8', errors='replace')
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read(4096).decode('utf-8', errors='replace').strip()
+        finally:
+            e.close()
+        raise RuntimeError(detail or str(e)) from None
+
+
 async def dispatch_ecosystem_tool(name: str, args_: dict) -> str:
     """Native async dispatcher for the 11 ThinkSmart ecosystem MCP tools."""
     loop = asyncio.get_running_loop()
+    if name == 'self.podcast.play':
+        return await loop.run_in_executor(None, _call_podcast_api, '/api/voice/play',
+                                          {'query': str(args_.get('query') or '')[:120]})
+    if name == 'self.podcast.control':
+        return await loop.run_in_executor(None, _call_podcast_api, '/api/voice/control',
+                                          {'action': str(args_.get('action') or 'pause')[:32],
+                                           'speed': args_.get('speed')})
     if name == 'self.music.play':
         return await loop.run_in_executor(None, _call_music_play_unified, args_)
     if name == 'self.music.sleep_timer':
