@@ -16,7 +16,7 @@ TEXT_EXT = {".txt", ".md", ".markdown", ".log"}
 DOC_EXT = {".pdf", ".epub"} | TEXT_EXT
 SHOW_EXT = DOC_EXT | AUDIO_EXT
 
-_state = {"focus": {"mode": "none", "reason": ""}, "playing": False, "title": ""}
+_state = {"focus": {"mode": "none", "reason": ""}, "playing": False, "title": "", "pos": 0, "dur": 0, "at": 0}
 _index = {"at": 0, "files": [], "building": False, "error": ""}
 _list_cache = {}
 _dl_lock = threading.Lock()
@@ -233,13 +233,20 @@ PAGE = r"""<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <title>云盘</title><script src="/pdf.min.js"></script>
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:#10141c;color:#e8edf5;height:100vh;display:flex;flex-direction:column}
-header{display:flex;align-items:center;gap:12px;padding:14px 18px;background:#171d29}
+header{display:flex;align-items:center;gap:12px;padding:14px 18px;background:linear-gradient(180deg,#1a2233,#151c29)}
 h1{font-size:26px;margin:0}button{background:#232c3d;color:#e8edf5;border:0;border-radius:12px;padding:10px 16px;font-size:17px}
 button.on{background:#2f6fed}.tabs{display:flex;gap:8px;padding:10px 18px;background:#141a26;flex-wrap:wrap}
 #search{flex:1;min-width:160px;background:#232c3d;border:0;border-radius:12px;color:#fff;padding:10px 14px;font-size:17px}
 #crumb{padding:8px 18px;color:#9fb0c7;font-size:16px}
-#list{flex:1;overflow:auto;padding:6px 14px 120px}
-.row{display:flex;align-items:center;gap:14px;padding:14px 10px;border-bottom:1px solid #232c3d;cursor:pointer}
+#listwrap{flex:1;display:flex;min-height:0;position:relative}
+#list{flex:1;overflow-y:auto;padding:6px 10px 120px 14px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+#list::-webkit-scrollbar{display:none}
+#sbar{width:34px;flex:none;position:relative;background:#141a26;border-left:1px solid #232c3d;touch-action:none}
+#sthumb{position:absolute;left:5px;right:5px;background:#3d5a8a;border-radius:12px;min-height:56px;box-shadow:0 2px 8px rgba(0,0,0,.4)}
+#sthumb:active{background:#2f6fed}
+#spos{position:absolute;right:42px;top:50%;transform:translateY(-50%);background:#232c3d;color:#cfe0f5;
+  padding:6px 12px;border-radius:10px;font-size:15px;display:none;white-space:nowrap;z-index:3}
+.row{display:flex;align-items:center;gap:14px;padding:15px 12px;margin:4px 0;background:#161d2a;border:1px solid #212b3d;border-radius:14px;cursor:pointer}
 .row:active{background:#1c2536}.ic{font-size:30px;width:42px;text-align:center}
 .nm{font-size:19px;word-break:break-all}.mt{color:#8fa1ba;font-size:14px;margin-top:3px}
 #viewer{position:fixed;inset:0;background:#0b0e14;display:none;flex-direction:column;z-index:5}
@@ -253,7 +260,7 @@ button.on{background:#2f6fed}.tabs{display:flex;gap:8px;padding:10px 18px;backgr
 #vbody{flex:1;overflow:auto;display:flex;justify-content:center;padding:12px;min-width:0}
 #vtext{max-width:900px;width:100%;white-space:pre-wrap;font-size:21px;line-height:1.75}
 canvas{background:#fff;max-width:100%}
-#player{position:fixed;left:0;right:0;bottom:0;background:#1a2231;padding:12px 18px;display:none;z-index:6}
+#player{position:fixed;left:12px;right:12px;bottom:12px;background:#1d2739;border:1px solid #2c3a54;border-radius:18px;padding:14px 18px;display:none;z-index:6;box-shadow:0 8px 30px rgba(0,0,0,.5)}
 #ptitle{font-size:18px;margin-bottom:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #prow{display:flex;align-items:center;gap:12px}#seek{flex:1}
 #msg{padding:18px;color:#9fb0c7;font-size:17px}
@@ -265,7 +272,7 @@ canvas{background:#fff;max-width:100%}
 <button data-t="pdf">PDF</button><button data-t="audio">音频</button><button data-t="text">笔记</button>
 <input id="search" placeholder="搜索文件名">
 </div>
-<div id="crumb"></div><div id="list"><div id="msg">正在读取云盘…</div></div>
+<div id="crumb"></div><div id="listwrap"><div id="list"><div id="msg">正在读取云盘…</div></div><div id="sbar"><div id="sthumb"></div><div id="spos"></div></div></div>
 <div id="viewer"><div id="vbar"><button onclick="closeViewer()">‹ 返回</button>
 <button id="tocBtn" onclick="toggleToc()">目录</button><div id="vtitle"></div>
 <button id="prev" onclick="pageGo(-1)">上一页</button><span id="pinfo"></span>
@@ -279,7 +286,7 @@ canvas{background:#fff;max-width:100%}
 <audio id="au"></audio>
 <script>
 const $=id=>document.getElementById(id);
-let tab='recent',folder='',allFiles=[],curList=[],pdfDoc=null,pdfPage=1,pdfScale=1.4,textSize=21,curPath='',focusPaused=false,tocItems=[];
+let tab='recent',folder='',allFiles=[],curList=[],pdfDoc=null,pdfPage=1,pdfScale=1.4,textSize=21,curPath='',curTitle='',focusPaused=false,tocItems=[];
 function toggleToc(){$('toc').classList.toggle('open')}
 function setToc(items){
   tocItems=items;
@@ -333,7 +340,7 @@ function rowHtml(f,i){
 function draw(items,inFolder){
   curList=items;inFolderCur=!!inFolder;shown=0;
   if(!items.length){$('list').innerHTML='<div id="msg">这里没有可阅读或播放的文件</div>';return}
-  $('list').innerHTML='';$('list').scrollTop=0;moreRows();
+  $('list').innerHTML='';$('list').scrollTop=0;moreRows();syncThumb();
 }
 function moreRows(){
   const next=curList.slice(shown,shown+50);
@@ -343,15 +350,42 @@ function moreRows(){
   const old=$('more');if(old)old.remove();
   $('list').insertAdjacentHTML('beforeend',html+
     (shown<curList.length?'<div id="more" class="row" style="justify-content:center;color:#8fa1ba" onclick="moreRows()">加载更多（'+shown+'/'+curList.length+'）</div>':''));
+  syncThumb();
 }
-$('list').onscroll=()=>{const el=$('list');
+function syncThumb(){
+  const el=$('list'),bar=$('sbar'),th=$('sthumb');
+  const ratio=el.clientHeight/Math.max(1,el.scrollHeight);
+  const h=Math.max(56,bar.clientHeight*ratio);
+  const maxTop=bar.clientHeight-h;
+  const frac=el.scrollHeight>el.clientHeight?el.scrollTop/(el.scrollHeight-el.clientHeight):0;
+  th.style.height=h+'px';th.style.top=(frac*maxTop)+'px';
+  th.style.display=ratio>=1?'none':'block';
+}
+$('list').onscroll=()=>{const el=$('list');syncThumb();
   if(el.scrollTop+el.clientHeight>el.scrollHeight-400)moreRows()};
+(function(){
+  const bar=$('sbar'),el=$('list'),pos=$('spos');let drag=false;
+  function jump(e){
+    const r=bar.getBoundingClientRect();
+    const frac=Math.min(1,Math.max(0,(e.clientY-r.top)/r.height));
+    el.scrollTop=frac*(el.scrollHeight-el.clientHeight);
+    // ensure rows rendered up to there
+    while(shown<curList.length&&el.scrollTop+el.clientHeight>el.scrollHeight-800)moreRows();
+    el.scrollTop=frac*(el.scrollHeight-el.clientHeight);
+    pos.style.display='block';
+    pos.textContent=Math.round(frac*100)+'% · '+curList.length+' 个';
+    syncThumb();
+  }
+  bar.addEventListener('pointerdown',e=>{drag=true;bar.setPointerCapture(e.pointerId);jump(e)});
+  bar.addEventListener('pointermove',e=>{if(drag)jump(e)});
+  bar.addEventListener('pointerup',()=>{drag=false;setTimeout(()=>pos.style.display='none',600)});
+})();
 const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const dirOf=p=>p.includes('/')?p.slice(0,p.lastIndexOf('/')):'根目录';
 function openItem(i){
   const f=curList[i];
   if(f.dir){folder=f.path;render();return}
-  curPath=f.path;
+  curPath=f.path;curTitle=f.name;
   if(f.kind==='audio')playAudio(f);
   else if(f.kind==='pdf')openPdf(f);
   else openText(f);
@@ -373,7 +407,7 @@ async function playAudio(f){
   au.play();report(true);
 }
 function report(started){fetch('/api/report',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({started:!!started,playing:!au.paused,title:$('ptitle').textContent})})}
+  body:JSON.stringify({started:!!started,playing:!au.paused,title:curTitle,pos:au.currentTime||0,dur:au.duration||0})})}
 function togglePlay(){au.paused?au.play():au.pause();report(!au.paused)}
 function stopAudio(){au.pause();au.removeAttribute('src');au.load();$('player').style.display='none';report(false)}
 let speeds=[1,1.25,1.5,2,0.75],sp=0;
@@ -381,7 +415,7 @@ function speedGo(){sp=(sp+1)%speeds.length;au.playbackRate=speeds[sp];$('spd').t
 const fmtT=s=>isNaN(s)?'0:00':Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
 au.ontimeupdate=()=>{$('cur').textContent=fmtT(au.currentTime);$('dur').textContent=fmtT(au.duration);
   if(au.duration)$('seek').value=au.currentTime/au.duration*1000;
-  if(Math.floor(au.currentTime)%5===0)saveProgress(curPath,au.currentTime)};
+  if(Math.floor(au.currentTime)%5===0){saveProgress(curPath,au.currentTime);report(false)}};
 au.onplay=()=>{$('playBtn').textContent='⏸'};au.onpause=()=>{$('playBtn').textContent='▶'};
 $('seek').oninput=e=>{if(au.duration)au.currentTime=e.target.value/1000*au.duration};
 function saveProgress(path,pos){fetch('/api/progress',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -543,7 +577,8 @@ class H(BaseHTTPRequestHandler):
                 size = int((q.get("size") or ["0"])[0] or 0)
                 self.serve_stream(path, size)
             elif u.path == "/api/state":
-                self.send_json({"ok": True, "focus": _state["focus"], "playing": _state["playing"]})
+                self.send_json({"ok": True, "focus": _state["focus"], "playing": _state["playing"],
+                                "title": _state["title"], "pos": _state["pos"], "dur": _state["dur"]})
             elif u.path == "/api/progress":
                 prog = {}
                 if _progress_path.exists():
@@ -654,6 +689,9 @@ class H(BaseHTTPRequestHandler):
         elif u.path == "/api/report":
             _state["playing"] = bool(body.get("playing"))
             _state["title"] = body.get("title", "")
+            _state["pos"] = body.get("pos", 0) or 0
+            _state["dur"] = body.get("dur", 0) or 0
+            _state["at"] = time.time()
             if body.get("started"):
                 _post("http://127.0.0.1:8091/api/music/control", {"action": "pause"})
                 _post("http://127.0.0.1:8098/api/voice/control", {"action": "pause"})

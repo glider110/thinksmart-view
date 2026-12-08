@@ -4538,6 +4538,8 @@ def make_app(inbox=None, countdowns=None):
                 coros = []
                 if qq_en:
                     coros.append(_get_json(session, f'{MUSIC}/status?lite=1', 1.5, etag_box=local_music_box))
+                coros.append(_get_json(session, 'http://127.0.0.1:8099/api/state', 0.8))
+                coros.append(_get_json(session, 'http://127.0.0.1:8098/api/state', 0.8))
                 if st_en and not study_cached:
                     coros.append(_get_json(session, f'{STUDY}/api/study', 1.5, etag_box=local_study_box))
                 if need_alarms:
@@ -4548,6 +4550,8 @@ def make_app(inbox=None, countdowns=None):
                     music = res_list[idx]; idx += 1
                 else:
                     music = {'playing': False, 'paused': False, 'disabled': True}
+                drive_st = res_list[idx]; idx += 1
+                podcast_st = res_list[idx]; idx += 1
                 if not st_en:
                     study = {'enabled': False, 'disabled': True}
                 elif study_cached:
@@ -4578,6 +4582,29 @@ def make_app(inbox=None, countdowns=None):
                 else:
                     m_val = _music_public(music)
                     music_pub_memo.update(source=music, sr=sr_now, val=m_val)
+                # 云盘/播客播放时同步到主页音乐卡片 (Godfery 2026-12-08)
+                if not (m_val and m_val.get('playing')):
+                    ext = None
+                    if isinstance(drive_st, dict) and drive_st.get('playing') and drive_st.get('title'):
+                        ext = {'title': str(drive_st['title'])[:300], 'artist': '云盘',
+                               'elapsed': drive_st.get('pos') or 0, 'duration': drive_st.get('dur') or 0}
+                    elif isinstance(podcast_st, dict) and podcast_st.get('playing'):
+                        ep = podcast_st.get('episode') if isinstance(podcast_st.get('episode'), dict) else {}
+                        if ep.get('title'):
+                            ext = {'title': str(ep['title'])[:300],
+                                   'artist': str(podcast_st.get('sub_name') or '播客')[:100],
+                                   'elapsed': 0, 'duration': 0}
+                    if ext:
+                        m_val = {'playing': True, 'paused': False,
+                                 'elapsed': ext['elapsed'], 'duration': ext['duration'],
+                                 'volume': 55, 'play_mode': 'loop', 'lyrics_seq': 0,
+                                 'ambient': None, 'sleep': None, 'sleep_session': None,
+                                 'sleep_preview': None, 'sunrise_wake': sr_now,
+                                 'boot_id': None, 'open_ui_seq': 0, 'open_ui_fresh': False,
+                                 'open_ui_tab': '',
+                                 'track': {'title': ext['title'], 'artist': ext['artist'],
+                                           'mid': '', 'radio_id': '', 'desc': '',
+                                           'cover': '', 'is_live': False, 'missing': False}}
                 if study is not None and study_pub_memo['source'] is study:
                     s_val = study_pub_memo['val']
                 else:
