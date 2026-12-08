@@ -86,7 +86,7 @@ def _make_dev_tarball(tar_path: Path, dev_override: dict[str, bytes] | None = No
 
 class TestR32OtaUpdater(unittest.TestCase):
     def test_scheme_a_defaults_and_ssrf_validation(self):
-        self.assertEqual(ota.DEFAULT_CONFIG['repo'], 'fubin0478/thinksmart-view')
+        self.assertEqual(ota.DEFAULT_CONFIG['repo'], 'glider110/thinksmart-view')
         self.assertEqual(ota.DEFAULT_CONFIG['channel'], 'release')
         self.assertNotIn('branch', ota.DEFAULT_CONFIG)
         self.assertFalse(ota.DEFAULT_CONFIG['auto_update'])

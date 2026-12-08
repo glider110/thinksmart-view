@@ -28,8 +28,12 @@ git push origin main
 
 ## 部署到设备
 
-设备 OTA 目前指向 `fubin0478/thinksmart-view`。切到本仓库后，
-OTA 会拉本仓库的 release；发布新版本时打 tag 并发 release。
+设备 OTA 已指向本仓库 `glider110/thinksmart-view`
+（`device/system/bin/thinksmart_ota.py` 的 DEFAULT_CONFIG），
+播客/云盘目录也在 OTA 清单里，升级不会再覆盖掉。
+发布新版本：打 `vX.Y.Z` 形式的 tag 并发 GitHub Release
+（OTA 只认纯三段版本号，当前首个自有版本是 v1.0.3，
+基于上游 v1.0.2；合并上游新版后版本号继续往上加）。
 手动部署单个服务：把 `device/podcast/`、`device/drive/` 同步到设备
 `~/thinksmart-view/device/`，systemd unit 在
 `device/configs/systemd-system/`，装到 `/etc/systemd/system/` 后

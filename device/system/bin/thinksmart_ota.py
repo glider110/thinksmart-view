@@ -28,7 +28,7 @@ DEFAULT_OTA_SOCK = '/run/thinksmart-ota-ctl.sock'
 OTA_CTL_SCRIPT = '/usr/local/sbin/thinksmart-ota-ctl'
 
 DEFAULT_CONFIG: dict[str, object] = {
-    'repo': 'fubin0478/thinksmart-view',
+    'repo': 'glider110/thinksmart-view',
     'channel': 'release',
     'auto_update': False,
     'auto_window': '03:30',
@@ -453,6 +453,22 @@ def collect_device_manifest(dev_dir: Path, root_prefix: str = '') -> list[dict[s
 
     add_file('tutor', dev_dir / 'tutor/thinksmart-tutor.py', '/usr/local/bin/thinksmart-tutor.py', 'root', 0o755)
     add_tree('tutor', dev_dir / 'tutor/web', '/usr/local/share/thinksmart-tutor', 'root')
+
+    add_tree(
+        'podcast',
+        dev_dir / 'podcast',
+        '/home/ubuntu/thinksmart-view/device/podcast',
+        owner='ubuntu',
+        skip_rel=('progress.json', 'subscriptions.json'),
+    )
+    add_tree(
+        'drive',
+        dev_dir / 'drive',
+        '/home/ubuntu/thinksmart-view/device/drive',
+        owner='ubuntu',
+        skip_rel=('index.json', 'progress.json'),
+        skip_prefixes=('cache/',),
+    )
 
     add_file('admin', dev_dir / 'admin/thinksmart-admin.py', '/usr/local/bin/thinksmart-admin.py', 'root', 0o755)
     add_tree('admin', dev_dir / 'admin/web', '/usr/local/share/thinksmart-admin', 'root')
