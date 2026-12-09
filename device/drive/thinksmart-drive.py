@@ -323,8 +323,9 @@ function render(){
   $('crumb').textContent=q?'搜索：'+q:'';
   draw(items);
 }
+function upFolder(){folder=folder.includes('/')?folder.slice(0,folder.lastIndexOf('/')):'';render()}
 async function renderFolder(q){
-  $('crumb').textContent='云盘'+(folder?' / '+folder:'');
+  $('crumb').innerHTML='云盘'+(folder?' / '+esc(folder)+' <button style="padding:4px 12px;font-size:15px" onclick="upFolder()">‹ 上一级</button>':'');
   $('list').innerHTML='<div id="msg">读取中…</div>';
   const d=await api('/api/list?path='+encodeURIComponent(folder));
   let items=d.items||[];
@@ -554,7 +555,8 @@ class H(BaseHTTPRequestHandler):
                         is_dir = bool(it.get("IsDir"))
                         if not is_dir and Path(name).suffix.lower() not in SHOW_EXT:
                             continue
-                        items.append({"name": name, "path": it.get("Path", name),
+                        full = f"{path}/{name}" if path else name
+                        items.append({"name": name, "path": full,
                                       "size": it.get("Size", 0), "mtime": it.get("ModTime", ""),
                                       "kind": kind_of(name), "dir": is_dir})
                     items.sort(key=lambda f: (not f["dir"], f["name"]))
