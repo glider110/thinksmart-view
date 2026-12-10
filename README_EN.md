@@ -1,144 +1,266 @@
 <div align="center">
 
-# ThinkSmart View (`CD-18781Y`)
+# ThinkSmart View
 
-### All-in-One Open-Source AI Voice Desktop Hub · Lossless NAS Music · Interactive AI Blackboard · Modular Full-Stack System
+**Turn a spare Lenovo ThinkSmart View (CD-18781Y) into a standalone home AI voice desktop display**
 
-[![Latest Release](https://img.shields.io/github/v/release/fubin0478/thinksmart-view?display_name=tag&color=0b7470)](https://github.com/fubin0478/thinksmart-view/releases/latest)
-[![Hardware](https://img.shields.io/badge/Hardware-Lenovo%20CD--18781Y%20(APQ8053)-2a2d31)](https://github.com/fubin0478/thinksmart-view)
-[![OS](https://img.shields.io/badge/OS-Ubuntu%2024.04%20ARM64-E95420)](https://github.com/justhalfbit/thinksmart-ubuntu-image)
+AI voice assistant · Lossless NAS music · AI blackboard tutor · Touch network settings · Plugin center
+
+[![Release](https://img.shields.io/github/v/release/fubin0478/thinksmart-view?display_name=tag&color=0b7470)](https://github.com/fubin0478/thinksmart-view/releases/latest)
+[![Hardware](https://img.shields.io/badge/Hardware-CD--18781Y-2a2d31)](https://github.com/fubin0478/thinksmart-view)
+[![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20ARM64-E95420)](https://github.com/justhalfbit/thinksmart-ubuntu-image)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
-**[🇨🇳 简体中文](README.md)** | **[🇺🇸 English](README_EN.md)** · **[📘 Post-Install Setup & LLM Guide](docs/USER_GUIDE_EN.md)** · **[🚀 Install](#-brand-new-machine-complete-installation-guide)** · **[🔄 OTA Updates](#-release-history--one-click-ota-updates)** · **[❓ FAQ](#-faq)**
-
-<p>
-Turn a Lenovo <b>ThinkSmart View (<code>CD-18781Y</code>: APQ8053 / 2GB RAM / 8GB eMMC / 8" <code>1280×800</code> IPS Touch Display / TAS5782M Hi-Fi Amp / Dual DMIC / Front Camera / Accelerometer)</b> into an <b>Ubuntu 24.04 + Wayland (Weston) + PipeWire</b> unified voice desktop hub, lossless NAS/QQ music station, interactive AI blackboard tutor, and web admin console—with an optional <b>Apple Silicon Mac (<code>MLX</code> / <code>llama.cpp</code>)</b> companion.
-</p>
+[简体中文](README.md) · **English** · [Quick start](#quick-start) · [Installation](#installation) · [Setup guide](docs/USER_GUIDE_EN.md) · [FAQ](#faq)
 
 </div>
 
-| Unified Home (8-Tile Dock · Sunrise Arc · Med Reminders) | Custom 4–5 Char Chinese Wake Words · Polyphone Switcher · Trial Test |
-| :---: | :---: |
-| ![Unified Home Light](docs/images/v103-home-light.png) | ![Custom Wake Words and Trial Test](docs/images/v103-custom-wakeword.png) |
-| **NAS Lossless Library (OpenSubsonic / Navidrome) · r28 Typography** | **10-Section Settings · 15-Toggle Plugin Center with Live RAM Stats** |
-| ![NAS Lossless Music Library](docs/images/v103-nas-music.png) | ![Plugin Center Toggles](docs/images/v103-plugins-center.png) |
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <b>Unified Home</b><br/>
+      <img src="docs/images/v103-home-light.png" alt="Unified Home" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>NAS Lossless Music</b><br/>
+      <img src="docs/images/v105-nas-music.png" alt="NAS Lossless Music" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <b>Dynamic Capsule + Rich Cards</b><br/>
+      <img src="docs/images/fusion-voice-capsule.png" alt="Dynamic Capsule + Rich Cards" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>Landscape Dynamic Blackboard</b><br/>
+      <img src="docs/images/tutor-landscape-blackboard.png" alt="Landscape Dynamic Blackboard" width="100%" />
+    </td>
+  </tr>
+</table>
 
----
+## Overview
 
-## Core Capabilities (`v1.0.3`)
+A standalone **Ubuntu 24.04 + Wayland (Weston) + PipeWire** system that turns the unit into a voice desktop hub, a lossless NAS / QQ music station, an interactive AI blackboard tutor and a web admin console.
 
-| Pillar | Highlights |
-| --- | --- |
-| **🎙️ Native XiaoZhi Voice & Custom Wake Words** | • **3 Official Presets**: `你好小智`, `小爱同学`, `你好豆包` (undeletable fallback)<br/>• **Custom 4–5 Char Chinese Wake Words**: Built-in `6,764`-character GB2312 toned-pinyin table mapped to Sherpa-ONNX `kws-zh` tokens; tap blue polyphone chips to toggle tones, blocks single-char/homophone repeats and common daily phrases to stop false wakes, up to `2` simultaneously active words with instant hot-reload (zero restart)<br/>• **18s Isolated Trial Wake Test**: Test your wake word live without triggering an LLM turn or stopping a ringing alarm<br/>• **Top Dynamic Capsule + 11 Rich Cards**: Floats interactive cards (Weather, Music, Alarms, Timer, Countdowns, Messages, News, Server Probes, AI Tutor, Brightness, Volume) over any screen with soft music ducking (`listen_duck`) and `11` built-in `self.*` MCP device tools |
-| **🎵 Lossless NAS Music, QQ Music & Radio** | • **OpenSubsonic / Navidrome NAS Music**: Stream bit-perfect `FLAC / WAV` from Synology/Navidrome with HTTP `206` seeking, random discovery, album wall sorting, two-way favorites sync, and lyric cleanup<br/>• **Unified Local Library Tab**: Switch seamlessly across NAS Music, local lossless tracks, and USB drives<br/>• **QQ Music + 76 HD Radio/Audiobook Streams + Dual-Layer Sleep Soundscapes** |
-| **📐 AI Blackboard Tutor & 4-in-1 Toolbox** | • **AI Blackboard Tutor (Portrait `800×1280` Recommended)**: Dynamic vector blackboard, Socratic 4-step hints, Ebbinghaus mistake book; phone QR upload prioritizes real physical LAN IPs (filtering TUN/stale interfaces); USB Doc-Cam silent co-write & dictation<br/>• **4-in-1 Desktop Toolbox**: **Scientific Calculator** (exact radical/fraction simplification + tape), **English Dictionary** (with **48-IPA audio board** + 132 irregular verbs + vocab book), **Dual-Child Big-Font Timetable**, and **31-Currency Live FX Converter**<br/>• **Large-Font Medication Reminders**: Integrated into Home Message Board & Alarms with pre/post-meal spoken schedules |
-| **📹 AEC3 Video Intercom & Nezha Monitor** | • **Full-Duplex Video Intercom (`:18091`)**: `15fps` front-camera calling with zero idle CPU usage, `CAP_SETUID` call-start fix, and **WebRTC AEC3 acoustic echo cancellation**<br/>• **Nezha v1 Auto-Discovery Dashboard**: Point Admin at your Nezha v1 dashboard URL to automatically list all public servers, 3-carrier minute latencies, and billing/renewal alerts parsed from `public_note` |
-| **🎛️ 10-Section Settings & Plugin Center** | • **10 Touch Settings Sections**: `Display / Sound / Network / XiaoZhi / Chat / Weather / Music / Study / Plugins / System` with on-screen Wi-Fi picker, Pinyin/Chinese city search (up to 8 cities), AirPlay mirroring, and Bluetooth speaker toggle<br/>• **Plugin Center**: Toggle `15` background services and toolbox modules on/off with live RAM usage tracking<br/>• **r28 Typography & Contrast Overhaul**: Unified integer-px `>=15px` fonts, larger touch targets, and light/dark high-contrast palettes |
-| **🔄 One-Click OTA Updates & Unified Admin** | • **GitHub Stable Release OTA**: One-click upgrade from **Settings → System** or Admin, optional `03:30` idle auto-update (skips active playback, calls, or focus timers), and automatic health-check rollback<br/>• **Code-Level User Data Guard**: Preserves `admin` password, Wi-Fi, API keys, wake words, `chat.db`, alarms, sessions, and `.venv` across upgrades & rollbacks<br/>• **Unified Web Admin (`:18091/admin/`)**: Default **`admin/admin`**, **`WAN: OFF`** by default (HTTP `403`), `20` live diagnostics, and sanitized/full system backup & restore |
+- **Standalone**: offline Chinese keyword spotting (`Sherpa-ONNX`), local ASR and 14 free EdgeTTS voices run directly on the Lenovo unit
+- **Free to start**: add just one cloud LLM API key (for example Zhipu's free `glm-4-flash`, DeepSeek or Qwen) to unlock every core feature
+- **Mac optional**: the Apple Silicon Mac companion is only for local voice cloning and local vision inference
 
----
+**Hardware**: Lenovo ThinkSmart View `CD-18781Y` (APQ8053 · 2GB RAM · 8GB eMMC · 8" 1280×800 IPS touch display · TAS5782M Hi-Fi amp · dual DMIC · front camera · accelerometer)
 
-## 🔄 Release History & One-Click OTA Updates
+## Quick start
 
-| Version | Highlights | Upgrade Path |
-| --- | --- | --- |
-| **`v1.0.3`** | Custom 4–5 char Chinese wake words (polyphone tones, anti-false-wake, 18s trial test) & new presets (`你好小智 / 小爱同学 / 你好豆包`); Intercom `CAP_SETUID` + WebRTC AEC3; AI Tutor real LAN IP QR upload; r28 UI font/button overhaul; nightly OTA & checksum hardening | `v1.0.2`: one-click in UI |
-| **`v1.0.2`** | OpenSubsonic / Navidrome NAS lossless music + unified Local Library tab; zero-jitter touch keyboard; protected config OTA & emergency rollback; Plugin Center lock hardening | `v1.0.0`/`v1.0.1`: run one-time SSH bootstrap below first |
-| **`v1.0.1`** | GitHub Stable Release OTA updater & rollback, AI Tutor & Plugin Center enhancements | — |
-| **`v1.0.0`** | Initial native unified full-stack release | — |
+Pick the path that matches your device:
 
-- **Upgrading from `v1.0.2`+**: Tap **Settings → System → Check Update → Update Now** on the touchscreen (or in Web Admin). Takes ~1–2 minutes and preserves all local settings and history.
+- **Brand-new / factory firmware** (20–25 min): [flash Ubuntu 24.04 via EDL](#stage-1-flash-the-ubuntu-2404-base-image), then run the [one-shot installer](#stage-2-one-shot-install)
+- **Already running `thinksmart-ubuntu-image`** (2–3 min): go straight to the [one-shot install](#stage-2-one-shot-install): `git clone`, then run `install.sh --apply`
+- **Already running ThinkSmart View** (1–2 min): tap **Settings → System → Check Update → Update Now**; release notes are on [Releases](https://github.com/fubin0478/thinksmart-view/releases)
+
+## Features
+
+> Features of the current stable release, **v1.0.8**.
+
+### 🎙️ Voice assistant & custom wake words
+
+- **Offline wake words**: three official presets `你好小智`, `小爱同学` and `你好豆包` (an undeletable fallback), plus your own 4–5 character Chinese wake words; up to 2 active at once, hot-reloaded without a restart
+- **18-second trial wake test**: say it once and check the sensitivity live, without triggering an LLM turn or stopping a ringing alarm
+- **Zero-LLM local direct-TTS fast responder (`fast_time`)**: concise local-state queries (time, date, weekday, lunar calendar, volume, brightness, ALS lux, home weather, timers, alarms, messages, playing music, LAN IP, CPU temp/RAM/disk) route straight to TTS in milliseconds with zero LLM tokens and without polluting `chat.db`, while complex or out-of-town prompts pass through to the LLM
+- **Top dynamic capsule + 11 rich cards**: interactive cards float over any screen
 
 <details>
-<summary>⚠️ Upgrading from <code>v1.0.0</code> / <code>v1.0.1</code> to <code>v1.0.3</code> (One-Time SSH OTA Bootstrap, No Reflash Required)</summary>
+<summary>Technical details</summary>
 
-Units running `v1.0.0` or `v1.0.1` contain an older pre-flight check bug that parses the extensionless Bash script `thinksmart-airplay-tune` as Python. Run this one-time SSH command to update the local OTA updater first, then one-click upgrade to `v1.0.3` in the UI:
-
-```bash
-bash -c '
-set -e
-PROXY=""
-(echo > /dev/tcp/127.0.0.1/7890) 2>/dev/null && PROXY="-x http://127.0.0.1:7890"
-BASE="https://raw.githubusercontent.com/fubin0478/thinksmart-view/v1.0.3/device/system"
-curl -fsSL $PROXY "$BASE/bin/thinksmart_ota.py" -o /tmp/thinksmart_ota.py || curl -fsSL "$BASE/bin/thinksmart_ota.py" -o /tmp/thinksmart_ota.py
-curl -fsSL $PROXY "$BASE/sbin/thinksmart-ota-ctl" -o /tmp/thinksmart-ota-ctl || curl -fsSL "$BASE/sbin/thinksmart-ota-ctl" -o /tmp/thinksmart-ota-ctl
-python3 -B -c "import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_text(encoding=sys.argv[1])) for p in sys.argv[2:]]" utf-8 /tmp/thinksmart_ota.py /tmp/thinksmart-ota-ctl
-sudo install -m 0644 /tmp/thinksmart_ota.py /usr/local/bin/thinksmart_ota.py
-sudo install -m 0755 /tmp/thinksmart-ota-ctl /usr/local/sbin/thinksmart-ota-ctl
-rm -f /tmp/thinksmart_ota.py /tmp/thinksmart-ota-ctl
-echo "OTA updater updated! Now open Settings -> System on the device to install v1.0.3."
-'
-```
+- 6,764-character GB2312 toned-pinyin table mapped to `kws-zh`, with blue polyphone tone chips
+- Anti-false-wake filters
+- Strict per-trial input isolation for the trial test
+- Soft music ducking (`listen_duck`), 11 built-in `self.*` MCP tools, 64 kbps Opus, streaming TTS and native WebRTC AEC
 
 </details>
 
----
+### 📶 Touch network center, settings & plugin center
 
-## Live UI Showcase
-
-### A. Dynamic Capsule · Custom Wake · 10-Section Settings & OTA
-
-| Top Dynamic Capsule + Interactive Weather Card | Settings → System `v1.0.3` · One-Click OTA & Auto-Rollback |
-| :---: | :---: |
-| ![Dynamic Voice Capsule](docs/images/fusion-voice-capsule.png) | ![OTA System v1.0.3](docs/images/v103-ota-system.png) |
-
-| Sound Tuning (AirPlay / Bluetooth Speaker Switches) | Live Pinyin/Chinese City Search (Up to 8 Cities) |
-| :---: | :---: |
-| ![Sound Settings](docs/images/settings-9sec-sound.png) | ![Weather City Search](docs/images/settings-weather-search.png) |
+- **Settings → Network** (redesigned in v1.0.5): one status card shows the connected Wi-Fi, IP, gateway, DNS and proxy, with a nearby / hidden Wi-Fi picker below
+- **Custom DNS & system proxy**: DHCP or manual DNS with live connectivity probing; proxy Off / Manual HTTP·SOCKS5 / PAC, with safe rollback through the privileged `thinksmart-net-ctl`
+- **Two-stage pure-black clock screensavers**: choose **Classic** or **Retro Flip** dials (4 landscape/portrait layouts) in **Settings → Display**, showing lunar date, weather and upcoming alarms/timers along the bottom bar, with swipe style switching, 1–10 min idle entry, night lights-out direct blanking and an anti-mis-touch wake shield
+- **10 settings sections + 15-toggle plugin center** with a live per-service RAM readout
 
 <details>
-<summary>Expand: Dark Home View, Touch Wi-Fi Picker + Admin QR & Portrait Home (<code>800×1280</code>)</summary>
+<summary>Technical details</summary>
 
-| Dark Unified Home | Wi-Fi Picker & Admin QR | Portrait Home (`800×1280`) |
-| :---: | :---: | :---: |
-| ![Dark Home](docs/images/fusion-home-landscape.png) | ![Wi-Fi and Admin QR](docs/images/settings-wifi-admin.png) | ![Portrait Home](docs/images/fusion-home-portrait.png) |
+- Sections: Display / Sound / Network / XiaoZhi / Chat / Weather / Music / Study / Plugins / System
+- Also in settings: Pinyin city search, AirPlay mirroring and a Bluetooth speaker switch
+- DNS presets: AliDNS / DNSPod / 114DNS / Cloudflare; proxy presets: local Clash (`127.0.0.1:7890`) and gateway
+- Proxy changes sync automatically to WebKit, APT, OTA and the hub
+- Locked horizontal scroll on the network page
+- Absent optional units (such as `mihomo.service`) show an explicit `Not Installed` badge
+- Unified typography: integer-px font sizes of at least 15px
 
 </details>
 
-### B. AI Blackboard Tutor & 4-in-1 Study Toolbox
+### 🎵 Lossless NAS music, QQ Music & radio
 
-| Phone QR Photo Upload (Real LAN IP + r28 UI) | Portrait Dynamic Blackboard (`800×1280`) | USB Doc-Cam Silent Co-Write (`800×1280`) |
-| :---: | :---: | :---: |
-| ![AI Tutor QR Upload](docs/images/v103-tutor-qr-light.png) | ![Portrait AI Blackboard](docs/images/tutor-portrait-blackboard.png) | ![USB Doc-Cam Co-Write](docs/images/tutor-doccam-cowrite.png) |
-
-| English Dictionary & 48-IPA Board | Scientific Calculator (Exact Simplification) | 31-Currency Live FX Converter |
-| :---: | :---: | :---: |
-| ![English Dictionary](docs/images/toolbox-dict.png) | ![Scientific Calculator](docs/images/toolbox-calc.png) | ![Live FX Converter](docs/images/toolbox-fx.png) |
-
-### C. Unified Web Admin (`:18091/admin/`) & Media / Server Dashboards
-
-| Unified LLM Hub & `WAN: OFF` Gate | Dedicated 3-Tier AI Tutor Models | Built-in EdgeTTS & Offline Sherpa-ONNX ASR |
-| :---: | :---: | :---: |
-| ![Admin LLM Settings](docs/images/admin-settings-llm.png) | ![Admin AI Tutor Settings](docs/images/admin-settings-tutor.png) | ![Admin Voice Settings](docs/images/admin-settings-voice.png) |
-
-| Lossless QQ Music & 76 HD Radio Streams | Pomodoro Focus & Dual-Layer Soundscapes | Nezha Server Probe Dashboard |
-| :---: | :---: | :---: |
-| ![Lossless Music and Radio](docs/images/music-radio.jpg) | ![Focus and Soundscape](docs/images/focus-soundscape.jpg) | ![Server Monitor](docs/images/server-monitor.jpg) |
-
----
-
-## 🚀 Brand-New Machine Complete Installation Guide
-
-> ⚠️ **Model Check**: Supports **ONLY Lenovo ThinkSmart View `CD-18781Y`** (Qualcomm `APQ8053`, 2GB RAM, 8GB eMMC). Does **NOT** support ThinkSmart View Plus. No power button—boots automatically on power-in.
-
-### Stage 1: Flash Base Ubuntu 24.04 Image (~15 min)
-
-> If your unit is **already running** [`justhalfbit/thinksmart-ubuntu-image`](https://github.com/justhalfbit/thinksmart-ubuntu-image) with Wi-Fi and SSH working, **skip straight to Stage 2**!
-
-1. Install [`bkerler/edl`](https://github.com/bkerler/edl) on Windows/macOS/Linux (Windows: install **`WinUSB`** via [Zadig](https://zadig.akeo.ie/) on `QUSB__BULK (05C6:9008)`) and download:
-   - `lk2nd.img`: [`rickx/ubuntu-thinksmart` prebuilt/lk2nd.img](https://github.com/rickx/ubuntu-thinksmart/raw/main/prebuilt/lk2nd.img) (`SHA256: c81b036c75028c3d5aa915c72c89e075bc044360fe964c2ec0afb1d4a6f5209b`)
-   - `bootstrap-pmos-ssh-generic-qcom-msm8953.img`: [`rickx/ubuntu-thinksmart` bootstrap-2026-05-22](https://github.com/rickx/ubuntu-thinksmart/releases/tag/bootstrap-2026-05-22) (`SHA256: 7d79db19b0911647bf6ab0a9a2924ef5cf83b4674798a54acdcbd41cdf07921b`)
-   - `thinksmart-ubuntu-20261101.img.xz`: [`justhalfbit/thinksmart-ubuntu-image` Releases](https://github.com/justhalfbit/thinksmart-ubuntu-image/releases) (decompress to `~3.46 GB` `.img`).
+- **OpenSubsonic / Navidrome NAS music**: stream bit-perfect FLAC / WAV from Synology or Navidrome
+- **Unified Local Library tab**: switch between NAS music, local lossless tracks and USB drives
+- **QQ Music + 76 HD radio / audiobook streams + dual-layer sleep soundscapes**
 
 <details>
-<summary>Expand Full EDL (9008) Backup, GPT Partition Rewrite & Flash Commands</summary>
+<summary>Technical details</summary>
 
-2. Enter EDL (unplug power 30s, connect USB-C to host, hold `Volume +` and `Volume −` while plugging in power for 3–5s until screen stays black) and dump your unique factory eMMC backup:
+- HTTP 206 seeking, random discovery, album wall sorting, a centered `Back to Albums` control, two-way favorites sync and lyric cleanup
+
+</details>
+
+### 📐 AI blackboard tutor & 4-in-1 toolbox
+
+- **AI blackboard tutor** (portrait 800×1280 recommended): dynamic vector blackboard, Socratic 4-step hints and an Ebbinghaus mistake book
+- **Phone QR upload & USB document camera**: silent co-write and dictation with a doc-cam
+- **4-in-1 desktop toolbox**: scientific calculator, English dictionary, dual-child big-font timetable and 31-currency live FX converter, plus spoken medication schedules
+
+<details>
+<summary>Technical details</summary>
+
+- Phone QR upload prefers real physical LAN IPs, across subnets
+- Configurable LLM / vision timeouts; image mode defaults to 60 s first token / 110 s first content / 240 s total, with auto-linkage for slow local prefill
+- English dictionary: 48-IPA audio board and 132 irregular verbs
+
+</details>
+
+### 📹 AEC3 video intercom & Nezha monitor
+
+- **Full-duplex video intercom** (`:18091`): 15 fps front-camera calls with WebRTC AEC3 echo cancellation, zero idle CPU usage and a `CAP_SETUID` fix
+- **Nezha v1 auto-discovery dashboard**: point Admin at your Nezha v1 dashboard URL to list all public nodes, 3-carrier minute latencies and `public_note` billing / renewal alerts
+
+### 🔄 One-click OTA updates & unified admin
+
+- **GitHub Stable Release OTA**: upgrade from **Settings → System** or Admin; optional 03:30 idle auto-update; preflight AST / bash validation and automatic rollback when the health check fails
+- **Your data stays**: code-protected paths preserve the `admin` password, Wi-Fi, API keys, wake words, `chat.db`, alarms, sessions and `.venv`
+- **Unified web admin** (`:18091/admin/`): default `admin` / `admin` (change on first login); unified mandatory login across all entrypoints, WAN access off by default (HTTP 403), socket-activated idle auto-sleep, 20 live diagnostics, and sanitized / full backup & restore
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <b>Custom Wake Words · Trial Test</b><br/>
+      <img src="docs/images/v103-custom-wakeword.png" alt="Custom Wake Words and Trial Test" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>Settings → Network · Wi-Fi / DNS / Proxy</b><br/>
+      <img src="docs/images/v105-wifi-network.png" alt="Settings Network Wi-Fi DNS Proxy" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <b>Plugin Center 15 Toggles & RAM</b><br/>
+      <img src="docs/images/v103-plugins-center.png" alt="Plugin Center Toggles" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>System v1.0.5 One-Click OTA</b><br/>
+      <img src="docs/images/v105-ota-system.png" alt="OTA System v1.0.5" width="100%" />
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>More screens: clock screensavers · study toolbox · portrait views · web admin · Nezha monitor</summary>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <b>Pure-Black Flip Clock Screensaver</b><br/>
+      <img src="docs/images/v108-screensaver-flip.png" alt="Pure-Black Flip Clock Screensaver" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>Pure-Black Classic Clock Screensaver</b><br/>
+      <img src="docs/images/v108-screensaver-classic.png" alt="Pure-Black Classic Clock Screensaver" width="100%" />
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="33.33%" align="center">
+      <b>English Dict & 48-IPA Board</b><br/>
+      <img src="docs/images/toolbox-dict.png" alt="English Dictionary" width="100%" />
+    </td>
+    <td width="33.33%" align="center">
+      <b>Scientific Calculator</b><br/>
+      <img src="docs/images/toolbox-calc.png" alt="Scientific Calculator" width="100%" />
+    </td>
+    <td width="33.33%" align="center">
+      <b>Nezha Server Monitor</b><br/>
+      <img src="docs/images/server-monitor.jpg" alt="Server Monitor" width="100%" />
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="33.33%" align="center">
+      <b>Portrait Blackboard</b><br/>
+      <img src="docs/images/tutor-portrait-blackboard.png" alt="Portrait AI Blackboard" width="100%" />
+    </td>
+    <td width="33.33%" align="center">
+      <b>Doc-Cam Co-Write</b><br/>
+      <img src="docs/images/tutor-doccam-cowrite.png" alt="USB Doc-Cam Co-Write" width="100%" />
+    </td>
+    <td width="33.33%" align="center">
+      <b>Portrait Home</b><br/>
+      <img src="docs/images/fusion-home-portrait.png" alt="Portrait Home" width="100%" />
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <b>Admin Unified LLM Hub</b><br/>
+      <img src="docs/images/admin-settings-llm.png" alt="Admin LLM Settings" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>3-Tier AI Tutor Models</b><br/>
+      <img src="docs/images/admin-settings-tutor.png" alt="Admin AI Tutor Settings" width="100%" />
+    </td>
+  </tr>
+</table>
+
+</details>
+
+## Installation
+
+> [!IMPORTANT]
+> **Supports ONLY the Lenovo ThinkSmart View `CD-18781Y`** (Qualcomm APQ8053, 2GB RAM, 8GB eMMC). The ThinkSmart View Plus is **not** supported. There is no power button: the unit boots as soon as it gets power.
+
+A brand-new unit takes two stages: flash the Ubuntu base image, then run the one-shot installer. Stage 3 covers the checks and first-time setup.
+
+### Stage 1: Flash the Ubuntu 24.04 base image
+
+About 15 minutes.
+
+> [!TIP]
+> If your unit is **already running** [`justhalfbit/thinksmart-ubuntu-image`](https://github.com/justhalfbit/thinksmart-ubuntu-image) with Wi-Fi and SSH working, skip straight to [Stage 2](#stage-2-one-shot-install).
+
+1. **Prepare your computer and files**
+   - Install [`bkerler/edl`](https://github.com/bkerler/edl) on Windows / macOS / Linux. On Windows, install **WinUSB** via [Zadig](https://zadig.akeo.ie/) for `QUSB__BULK (05C6:9008)`
+   - Download:
+     - [`lk2nd.img`](https://github.com/rickx/ubuntu-thinksmart/raw/main/prebuilt/lk2nd.img) from `rickx/ubuntu-thinksmart` (prebuilt)
+     - [`bootstrap-pmos-ssh-generic-qcom-msm8953.img`](https://github.com/rickx/ubuntu-thinksmart/releases/tag/bootstrap-2026-05-22) from `rickx/ubuntu-thinksmart` (bootstrap-2026-05-22)
+     - `thinksmart-ubuntu-20261101.img.xz` from [`justhalfbit/thinksmart-ubuntu-image` Releases](https://github.com/justhalfbit/thinksmart-ubuntu-image/releases), decompressed to a ~3.46 GB `.img`
+   - Check the SHA256 of the first two files:
+     ```text
+     c81b036c75028c3d5aa915c72c89e075bc044360fe964c2ec0afb1d4a6f5209b  lk2nd.img
+     7d79db19b0911647bf6ab0a9a2924ef5cf83b4674798a54acdcbd41cdf07921b  bootstrap-pmos-ssh-generic-qcom-msm8953.img
+     ```
+
+<details>
+<summary>Steps 2–4: EDL backup, GPT rewrite and flashing (expand for the full commands)</summary>
+
+2. **Enter EDL (9008) and back up your unique factory eMMC**: unplug power for 30 s, connect USB-C to the computer, then hold `Volume +` and `Volume −` while plugging in power for 3–5 s until the screen stays black:
    ```bash
    edl printgpt 2>&1 | tee gpt-before.txt     # Confirm APQ8053 & total_blocks:15269888
    edl rf stock-full-emmc-unit1.bin           # Full ~7.8 GB factory eMMC backup
    ```
-3. Flash `lk2nd` + `bootstrap` (re-enter EDL if needed) and rewrite GPT on device (`root` login on screen):
+3. **Flash `lk2nd` + bootstrap and rewrite the GPT** (re-enter EDL if needed; log in as `root` on the device screen):
    ```bash
    edl w boot lk2nd.img
    edl w system bootstrap-pmos-ssh-generic-qcom-msm8953.img
@@ -146,7 +268,7 @@ echo "OTA updater updated! Now open Settings -> System on the device to install 
    # On the device screen console (login as root):
    sudo /usr/local/sbin/apply-ubuntu-gpt.sh
    ```
-4. Unplug 30s, re-enter EDL, flash Ubuntu 24.04, connect Wi-Fi on welcome screen, and change default `ubuntu` & `root` SSH passwords:
+4. **Flash Ubuntu 24.04**: unplug for 30 s, re-enter EDL and flash; then connect Wi-Fi on the welcome screen and change the default `ubuntu` and `root` SSH passwords:
    ```bash
    edl w system thinksmart-ubuntu-20261101.img
    edl reset
@@ -154,7 +276,9 @@ echo "OTA updater updated! Now open Settings -> System on the device to install 
 
 </details>
 
-### Stage 2: One-Shot Full-Stack Deployment (~2–3 min)
+### Stage 2: One-shot install
+
+About 2–3 minutes.
 
 ```bash
 git clone https://github.com/fubin0478/thinksmart-view.git
@@ -165,48 +289,123 @@ sudo reboot                             # Reboot once to activate hardware & pre
 ```
 
 <details>
-<summary>Option B: Offline Bare-Metal Bundle & One-Step Backup Restore</summary>
+<summary>Option B: offline bare-metal bundle & one-step backup restore</summary>
 
-Build a standalone bundle with `python tools/build_baremetal_package.py --out-dir ./dist`, and optionally export a backup from an existing unit via Admin → System Backup / Restore (or `sudo /usr/local/sbin/thinksmart-backup export --mode full --out /tmp/ts-backup.tar.gz`):
-
-```bash
-mkdir -p /tmp/ts-installer
-tar -xzf /tmp/thinksmart-baremetal-installer-*.tar.gz -C /tmp/ts-installer
-bash /tmp/ts-installer/install.sh --check
-sudo bash /tmp/ts-installer/install.sh --apply
-# Optional one-step restore:
-# sudo bash /tmp/ts-installer/install.sh --apply --restore-backup /tmp/ts-backup.tar.gz
-sudo reboot
-```
+1. **Prepare the bundle and a backup**
+   - Build a standalone bundle:
+     ```bash
+     python tools/build_baremetal_package.py --out-dir ./dist
+     ```
+   - Optionally export a backup from an existing unit via Admin → System Backup / Restore, or:
+     ```bash
+     sudo /usr/local/sbin/thinksmart-backup export --mode full --out /tmp/ts-backup.tar.gz
+     ```
+2. **Install on the new unit**:
+   ```bash
+   mkdir -p /tmp/ts-installer
+   tar -xzf /tmp/thinksmart-baremetal-installer-*.tar.gz -C /tmp/ts-installer
+   bash /tmp/ts-installer/install.sh --check
+   sudo bash /tmp/ts-installer/install.sh --apply
+   # Optional one-step restore:
+   # sudo bash /tmp/ts-installer/install.sh --apply --restore-backup /tmp/ts-backup.tar.gz
+   sudo reboot
+   ```
 
 </details>
 
-### Stage 3: Post-Reboot Verification & 3-Minute Setup
+### Stage 3: Verify and first-time setup
 
-1. Run `/usr/local/bin/diagnose-wake.sh` and confirm `0 errors, 0 warnings`.
-2. Open **`http://<device-lan-ip>:18091/admin/`** (default **`admin` / `admin`**), update your admin password, and add **one LLM API key** under **Large Models** (see **[📘 Post-Install Setup & LLM Guide](docs/USER_GUIDE_EN.md)**).
-3. Stand the unit upright in **Portrait (`800×1280`)** for AI Tutor and use an **externally powered 5V/PD USB Hub** for USB Doc-Cams or flash drives.
+About 3 minutes.
 
----
+1. **Run the read-only health check** and confirm `0 errors, 0 warnings`:
+   ```bash
+   /usr/local/bin/diagnose-wake.sh
+   ```
+2. **Open the web admin** at `http://<device-lan-ip>:18091/admin/`
+   - Find the device IP under **Settings → System**, or tap **Settings → XiaoZhi → 接口密钥、人设与联网搜索** to show the QR link
+   - Change the default **`admin` / `admin`** password
+   - Add **one LLM API key** under **Large Models** (see the **[📘 Setup & LLM Guide](docs/USER_GUIDE_EN.md)**)
 
-## Repository Layout & FAQ
+> [!WARNING]
+> **USB power & multiple units**
+> - Stand the unit upright in portrait (800×1280) for the AI tutor
+> - Always connect USB document cameras or USB flash drives through an **externally powered 5V / PD USB hub** (`thinksmart-usb-host` + `thinksmart-usb-watchdog` handle recovery automatically)
+> - Disable or differentiate the intercom tunnel port if running multiple units online
 
-- `device/`: `520` tracked device files across `xiaozhi-client`, `xiaozhi-hub`, `home`, `qqmusic`, `monitor`, `intercom`, `study`, `tutor`, `admin`, `kiosk`, `system` (`thinksmart_wakeword*`, `thinksmart_ota*`, `thinksmart-ota-ctl`), `prebuilt/arm64`, `configs`, `tests`, and `install.sh`.
-- `tools/`: `sync_device.py` (520-file SHA256 diff, atomic backup & live sync) and `build_baremetal_package.py`.
-- `mac-companion/`: Optional Apple Silicon `MLX` voice cloning (`Qwen3-ASR` + `Qwen3-TTS`) & `Qwen3.5-9B` E2EE study-vision companion.
-- `docs/`: Bilingual guides ([`USER_GUIDE.md`](docs/USER_GUIDE.md) / [`USER_GUIDE_EN.md`](docs/USER_GUIDE_EN.md)).
+## Architecture & development
 
 <details>
-<summary>❓ Frequently Asked Questions (FAQ)</summary>
+<summary>Repository layout (533 tracked device files)</summary>
 
-1. **Does Nezha Monitor automatically display whatever servers my Nezha dashboard monitors?** — Yes. Enter your Nezha v1 URL in Admin and the screen auto-discovers all publicly visible nodes (plus 3-carrier latencies and `public_note` billing cycles). Hide a node from guests in Nezha to exclude it.
-2. **Can it run completely standalone without an Apple Silicon Mac?** — Yes, 100%. Offline Chinese KWS (`Sherpa-ONNX`), local ASR, and 14 free EdgeTTS voices run directly on the Lenovo unit. Only 1 cloud LLM key is required (free `glm-4-flash` works at $0).
-3. **Will OTA updates overwrite my API keys, Wi-Fi, wake words, or chat history?** — No. All user secrets, configs, `chat.db`, alarms, and `.venv` live under code-protected paths that OTA never overwrites or deletes, and failed health checks auto-roll back.
+- [`device/`](device/): 533 tracked device files across [`xiaozhi-client/`](device/xiaozhi-client/), [`xiaozhi-hub/`](device/xiaozhi-hub/), [`home/`](device/home/), [`qqmusic/`](device/qqmusic/), [`monitor/`](device/monitor/), [`intercom/`](device/intercom/), [`study/`](device/study/), [`tutor/`](device/tutor/), [`admin/`](device/admin/), [`kiosk/`](device/kiosk/), [`system/`](device/system/) (`thinksmart-net-ctl`, `thinksmart-plugin-ctl`, `thinksmart_wakeword*`, `thinksmart_ota*`, `thinksmart-ota-ctl`), [`prebuilt/arm64/`](device/prebuilt/arm64/), [`configs/`](device/configs/) (including the NetworkManager proxy dispatcher `90-thinksmart-wifi-proxy`), [`tests/`](device/tests/) and [`install.sh`](device/install.sh)
+- [`tools/`](tools/): `sync_device.py` (533-file SHA256 diff, atomic backup & live sync) and `build_baremetal_package.py`
+- [`mac-companion/`](mac-companion/): optional Apple Silicon MLX voice cloning (Qwen3-ASR + Qwen3-TTS) & Qwen3.5-9B E2EE study-vision companion
+- [`docs/`](docs/): bilingual guides ([`USER_GUIDE.md`](docs/USER_GUIDE.md) / [`USER_GUIDE_EN.md`](docs/USER_GUIDE_EN.md))
 
 </details>
 
----
+### Common commands
 
-## License
+```bash
+python tools/sync_device.py --host root@<device-ip> --diff
+python tools/sync_device.py --host root@<device-ip> --apply --verify
+sudo /usr/local/sbin/thinksmart-backup export --mode full --out /tmp/ts-full.tar.gz
+```
 
-Copyright (c) 2026 fubin0478. Released under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE) (hardware binaries in [`device/prebuilt/arm64/`](device/prebuilt/arm64/) follow their respective upstream open-source licenses; see [`device/prebuilt/arm64/README.md`](device/prebuilt/arm64/README.md)).
+## FAQ
+
+<details>
+<summary>Does Nezha Monitor automatically display whatever servers my Nezha dashboard monitors?</summary>
+
+Yes. Enter your Nezha v1 URL in Admin and the screen auto-discovers all publicly visible nodes, plus 3-carrier latencies and `public_note` billing cycles. Hide a node from guests in Nezha to exclude it.
+
+</details>
+
+<details>
+<summary>Can it run completely standalone without an Apple Silicon Mac?</summary>
+
+Yes, 100%. Offline Chinese KWS (`Sherpa-ONNX`), local ASR and 14 free EdgeTTS voices run directly on the Lenovo unit. Only one cloud LLM key is required, and the free `glm-4-flash` works at $0.
+
+</details>
+
+<details>
+<summary>Will OTA updates overwrite my API keys, Wi-Fi, wake words or chat history?</summary>
+
+No. All user secrets, configs, `chat.db`, alarms and `.venv` live under code-protected paths that OTA never overwrites or deletes, and a failed health check rolls back automatically.
+
+</details>
+
+<details>
+<summary>Why are custom wake words limited to 4–5 common Simplified Chinese characters?</summary>
+
+To balance near-instant hit rates with minimal false wakes on a 2GB ARM64 device.
+
+- 6,764 GB2312 toned characters are supported, with blue polyphone tone chips
+- ASCII, single-character repeats and common spoken phrases are blocked
+- ABAB pairs are allowed, with up to 2 active words
+
+</details>
+
+<details>
+<summary>What if I enter a broken DNS or proxy setting on the touchscreen?</summary>
+
+Tap **Test DNS / Test Connection / Test PAC** before saving. If applying the change through `thinksmart-net-ctl` breaks activation or fails the checks, it automatically restores the previous working snapshot, and LAN addresses always bypass the proxy.
+
+</details>
+
+<details>
+<summary>Why does an external USB doc-cam or flash drive disconnect without an external hub?</summary>
+
+The bottom Type-C OTG port has a limited power budget. Always connect high-draw USB cameras or drives through an **externally powered 5V / PD USB hub**.
+
+</details>
+
+## Security
+
+- **Sanitized, zero-credential repo**: no real passwords, API keys, cookies, refresh tokens or EXIF metadata in Git; all secrets and `scrypt` admin hashes are generated locally under `0600` / `0700` permissions
+- **Unified auth & LAN-first**: `/admin/`, `/tutor/`, `/study/` and intercom enforce unified admin login with zero default bypass tunnels, loopback-bound sub-services, strict unauthenticated allowlisting, live WebSocket session revocation, and HTTP `403` on WAN unless explicitly enabled
+
+## Credits & license
+
+- **Upstream credits**: [`justhalfbit/thinksmart-ubuntu-image`](https://github.com/justhalfbit/thinksmart-ubuntu-image) · [`rickx/ubuntu-thinksmart`](https://github.com/rickx/ubuntu-thinksmart) · `xiaozhi-esp32-server` · `Sherpa-ONNX` · `UxPlay`
+- **License**: Copyright (c) 2026 fubin0478. Released under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE); hardware binaries in [`device/prebuilt/arm64/`](device/prebuilt/arm64/) follow their respective upstream open-source licenses, see [`device/prebuilt/arm64/README.md`](device/prebuilt/arm64/README.md)

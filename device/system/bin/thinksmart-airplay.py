@@ -317,7 +317,7 @@ def set_screen_hold(hold: bool, require_mirror: bool = False) -> None:
                                         and -2.0 <= time.time() - float(at_v) <= 15.0
                                     ):
                                         lux = max(0.0, float(lux_v))
-                                        curve = ((0.1, 0), (0.3, 40), (0.8, 65), (1.5, 85), (2.0, 100))
+                                        curve = ((0.1, 0), (0.35, 25), (1.0, 45), (4.0, 70), (15.0, 100))
                                         pct = float(curve[-1][1])
                                         if lux <= curve[0][0]:
                                             pct = float(curve[0][1])
@@ -436,30 +436,6 @@ def set_webkit_paused(paused: bool) -> None:
             f"background Kiosk+WebKit ({signaled}) -> "
             f"{'PAUSED (SIGSTOP)' if paused else 'RESUMED (SIGCONT)'}"
         )
-
-
-def find_bg_voice_pids() -> list[int]:
-    my_pid = os.getpid()
-    pids = []
-    try:
-        entries = os.scandir("/proc")
-    except Exception:
-        return pids
-    with entries:
-        for entry in entries:
-            if not entry.name.isdigit():
-                continue
-            try:
-                pid = int(entry.name)
-                if pid == my_pid or entry.stat(follow_symlinks=False).st_uid != MY_UID:
-                    continue
-                with open(os.path.join(entry.path, "cmdline"), "rb") as f:
-                    raw_cmd = f.read(512)
-                if b"thinksmart_client" in raw_cmd or b"xiaozhi-server" in raw_cmd:
-                    pids.append(pid)
-            except Exception:
-                pass
-    return pids
 
 
 def apply_system_tuning() -> None:

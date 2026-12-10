@@ -191,7 +191,7 @@ def collect_module_files(selected_modules=None) -> list[dict]:
         if rel.endswith((".example", ".example.conf", ".example.yaml", ".example.json")):
             continue
         if rel.startswith("etc/"):
-            mode = 0o440 if rel.startswith("etc/sudoers.d/") else 0o644
+            mode = 0o440 if rel.startswith("etc/sudoers.d/") else (0o755 if rel.startswith("etc/NetworkManager/dispatcher.d/") else 0o644)
             add_file("configs", p, f"/{rel}", "root", mode)
         elif rel.startswith("systemd-system/"):
             add_file("configs", p, f"/etc/systemd/system/{rel[len('systemd-system/'):]}", "root", 0o644)
@@ -1140,8 +1140,9 @@ if MANIFEST or STALE:
 
     if 'hub' in touched_mods and os.path.isdir('/home/ubuntu/xiaozhi-hub-server/.git'):
         hub_paths = ['main/xiaozhi-server', 'scripts']
-        if os.path.isfile('/home/ubuntu/xiaozhi-hub-server/README.md'):
-            hub_paths.append('README.md')
+        for extra_hf in ('README.md', '.gitignore'):
+            if os.path.isfile(f'/home/ubuntu/xiaozhi-hub-server/{{extra_hf}}'):
+                hub_paths.append(extra_hf)
         run_u(['git', '-C', '/home/ubuntu/xiaozhi-hub-server', 'add', '-A', *hub_paths], check=False)
         if run_u(['git', '-C', '/home/ubuntu/xiaozhi-hub-server', 'status', '--porcelain', '--untracked-files=no'], check=False).stdout.strip():
             run_u(

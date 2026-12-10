@@ -1,4 +1,4 @@
-# Post-Install Configuration & LLM Selection Guide (`v1.0.3`)
+# Post-Install Configuration & LLM Selection Guide (`v1.0.8`)
 
 **[🇨🇳 简体中文](USER_GUIDE.md) | [🇺🇸 English](USER_GUIDE_EN.md)** · **[🏠 Back to English Overview](../README_EN.md)**
 
@@ -23,17 +23,17 @@ Once `sudo bash device/install.sh --apply && sudo reboot` completes, hardware dr
 ## 2. On-Screen 10-Section Settings · Custom Wake Words · Plugin Center & OTA
 
 1. **On-Screen 10-Section Settings** (tap **Settings** on the bottom Dock or say *"你好小智，打开设置"*):
-   - **Display & Sound**: Responsive touch sliders for brightness (with ALS auto-dimming) and volume, light/dark theme & orientation controls, plus instant toggles for **AirPlay Mirroring** and **Bluetooth Speaker** mode.
-   - **Network**: Scan and join Wi-Fi networks directly on screen, or scan the QR code to open the Web Admin Console on your phone.
+   - **Display & Sound**: Responsive touch sliders for brightness (with ALS auto-dimming) and volume, light/dark theme & orientation controls, **two-stage pure-black clock screensavers** (**Classic** / **Flip** styles, live **Preview**, 1–10 min idle entry, night lights-out direct blanking), plus instant toggles for **AirPlay Mirroring** and **Bluetooth Speaker** mode.
+   - **Network**: View live Wi-Fi, IP, gateway, DNS, and proxy status on one card, scan and join nearby/hidden Wi-Fi networks, customize **DNS** (with AliDNS/DNSPod/114DNS/Cloudflare presets & probe), or configure **system proxy** (HTTP/SOCKS5/PAC with WebKit sync and safe rollback).
    - **XiaoZhi & Chat**:
      - **Official Presets**: `你好小智`, `小爱同学`, `你好豆包` (undeletable fallback).
      - **Custom Chinese Wake Words**: Enter **4–5 common Simplified Chinese characters** (`6,764`-char toned-pinyin table, blocks spaces/ASCII/repeated homophones/daily spoken phrases, allows ABAB pairs), tap blue polyphone chips to switch tones, keep up to `2` active words at once (up to `5` saved) with zero-restart hot-reload, and test live with the **18s Trial Wake Test** (chimes without triggering an LLM turn or stopping alarms).
-     - Tune sensitivity, hub re-verify, follow-up window, active LLM, and 14 key-free EdgeTTS voices.
+     - Tune sensitivity, hub re-verify, follow-up window, active LLM, and 14 key-free EdgeTTS voices; concise deterministic queries (time, lunar date, volume, brightness, weather, timers, alarms, music, IP, CPU/RAM/disk) use the **zero-LLM direct-TTS fast responder (`fast_time`)**.
    - **Weather / Music / Study**: Search any Chinese city/county by **Pinyin (e.g., `beijing`, `suzhou`) or Chinese name** for home weather and up to 8 favorite cities; configure OpenSubsonic NAS server or streaming quality.
    - **Plugin Center**: Toggle `15` background services (AI Tutor / Nezha / Study Monitor / AirPlay / Mihomo Proxy) and Toolbox tools with real-time per-service RAM readout.
-   - **System**: Inspect `v1.0.3` version, CPU temperature, RAM, and storage; run **one-click GitHub Stable Release OTA checks & updates**, toggle `03:30` idle auto-update, or trigger automatic/manual rollback without touching user configs.
+   - **System**: Inspect current version (e.g., `1.0.8`), CPU temperature, RAM, and storage; run **one-click GitHub Stable Release OTA checks & updates**, toggle `03:30` idle auto-update, or trigger automatic/manual rollback without touching user configs.
 2. **Unified Web Admin Console (`http://<device-lan-ip>:18091/admin/`)**:
-   - **Default Login**: **`admin` / `admin`** (LAN-only by default; WAN access defaults to **`外网:关` / `WAN: OFF`** returning HTTP `403` until manually toggled).
+   - **Default Login**: **`admin` / `admin`** (change on first login; unified mandatory authentication across `/admin/`, `/tutor/`, `/study/`, and intercom with zero default bypass tunnels and live WebSocket session revocation; WAN access defaults to **`外网:关` / `WAN: OFF`** returning HTTP `403` until manually toggled).
    - **One-Click System Backup & Migration**: Export a **Sanitized Backup** (secrets stripped) or **Full Migration Backup** (including hot-backed `chat.db`, QQ/NAS sessions, wake words, alarms, cities, and keys) and restore onto any unit with SHA256 verification.
 
 ---
@@ -44,5 +44,5 @@ Once `sudo bash device/install.sh --apply && sudo reboot` completes, hardware dr
 - **Full-Duplex AEC3 Video Intercom**: Restored `CAP_SETUID` call-start capability and WebRTC AEC3 echo cancellation with zero idle CPU usage.
 - **Hardware Setup**: Stand the device upright in **Portrait (`800×1280`)** orientation and always connect USB Document Cameras or USB flash drives through an **externally powered 5V/PD USB Hub**.
 - **Voice Chat LLM (`< 0.6s` TTFT)**: Use fast tool-capable models (`deepseek-chat`, `qwen-flash`, `glm-4-flash`, `gpt-4o-mini`)—avoid setting slow reasoning models as the daily voice assistant.
-- **AI Tutor 3-Tier Models**: Pair a Vision-Language model (`qwen-vl-max` / `qwen-vl-plus` / `gpt-4o`) as **Primary Fast**, a reasoning model (`deepseek-reasoner` / `qwen3-max`) as **Deep Reasoning**, and an independent provider as **Backup**.
+- **AI Tutor 3-Tier Models & Configurable Timeouts**: Pair a Vision-Language model (`qwen-vl-max` / `qwen-vl-plus` / `gpt-4o`) as **Primary Fast**, a reasoning model (`deepseek-reasoner` / `qwen3-max`) as **Deep Reasoning**, and an independent provider as **Backup**. For slower local vision or thinking models, adjust streaming/vision timeouts under Web Admin **AI Tutor → Advanced Timeout Settings** or in `/var/lib/thinksmart-tutor/prefs.json` (`llm_timeouts`; image requests default to `110s` first-content / `240s` total).
 - **Optional Apple Silicon Companion (`mac-companion/`)**: Run `bash mac-companion/install-mac.sh` on an M-series Mac for local `Qwen3-ASR` + `Qwen3-TTS` streaming voice cloning and `Qwen3.5-9B` E2EE study-vision inference.

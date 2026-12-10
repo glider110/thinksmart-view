@@ -232,6 +232,9 @@
       wkTestKind = 'ok';
       wkTestMsg = `检测成功！已命中「${d.label || '唤醒词'}」${d.text ? '（复核识别：' + d.text + '）' : ''}`;
       toast(`唤醒测试通过：「${d.label || '唤醒词'}」`);
+    } else if (d.verification_unavailable) {
+      wkTestKind = 'bad';
+      wkTestMsg = `初筛命中「${d.label || '唤醒词'}」。语音复核暂不可用，请稍后再试`;
     } else {
       wkTestKind = 'bad';
       wkTestMsg = `初筛触发「${d.label || '唤醒词'}」，但二次复核未确认${d.text ? '（识别：' + d.text + '）' : ''}`;
@@ -842,19 +845,18 @@
     const flags = window.__tsPlugins || {};
     const studyOn = flags.study !== false;
     const focusOn = flags.focus !== false;
-    const tutorOn = flags.tutor !== false;
     const s = D.study;
     if (studyOn && s === undefined) return;
     let html = '';
     if (focusOn || studyOn) {
-      const subSub = !studyOn ? '坐姿视觉守护已在插件中心关闭' : (s && s.enabled ? '正在陪伴' : '在「专注睡眠」里开关');
+      const subSub = !studyOn ? '坐姿视觉守护已在「插件」中关闭' : (s && s.enabled ? '正在陪伴' : '在「专注睡眠」里开关');
       html += grp('学习陪伴', subSub);
       let inner = '';
       if (focusOn) {
         inner += `<button type="button" class="rw tap" data-c="open-focus"><div class="lb"><b>专注计时与坐姿守护</b><span>在主页「专注睡眠」里开启陪伴或番茄钟</span></div><span class="val">打开专注<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></span></button>`;
       }
       if (!studyOn) {
-        inner += row('摄像头坐姿守护', '已在「插件中心」关闭，开启后可调节识别与提醒间隔', '<span class="val">已关闭</span>');
+        inner += row('摄像头坐姿守护', '已在「插件」中关闭，开启后可调节识别与提醒间隔', '<span class="val">已关闭</span>');
       } else if (!s || s.disabled) {
         if (!focusOn) {
           inner += down('学习陪伴');
@@ -875,11 +877,8 @@
       }
       html += box(inner);
     }
-    if (tutorOn) {
-      html += grp('AI 讲题') + box(`<button type="button" class="rw tap" data-c="tutor"><div class="lb"><b>讲题设置</b><span>年级、讲解声音、高拍仪方向和补光，在讲题页右上角</span></div><span class="val">打开讲题<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></span></button>`);
-    }
     if (!html) {
-      html = '<div class="loading">学习与讲题相关功能已在「插件中心」关闭</div>';
+      html = '<div class="loading">学习陪伴相关功能已在「插件」中关闭</div>';
     }
     put('studyBody', html);
   }
@@ -1066,7 +1065,7 @@
     const host = $('pluginsBox');
     if (!host) return;
     if (!plgState || !Array.isArray(plgState.plugins)) {
-      host.innerHTML = '<div class="loading">正在读取插件中心…</div>';
+      host.innerHTML = '<div class="loading">正在读取插件…</div>';
       return;
     }
     const rawFlags = plgState.raw_flags || plgState.flags || {};
@@ -1078,15 +1077,18 @@
     if (savedMb > 0) statParts.push(`已省约 ${savedMb} MB`);
     else statParts.push('全部后台已开启');
     const rowHtml = it => {
-      const on = !!it.enabled && effFlags[it.id] !== false;
+      const notInst = it.kind === 'service' && it.installed === false;
+      const on = !notInst && !!it.enabled && effFlags[it.id] !== false;
       let sub = it.desc || '';
       if (it.kind === 'service') {
-        if (it.active === true && it.pss_mb != null) sub = `运行中 · ${it.pss_mb} MB · ` + sub;
+        if (notInst) sub = '本机未安装该可选服务 · ' + sub;
+        else if (it.active === true && it.pss_mb != null) sub = `运行中 · ${it.pss_mb} MB · ` + sub;
         else if (!on) sub = `已关闭（省约 ${it.est_mb || 0} MB）· ` + sub;
         else if (it.id === 'tutor' && it.active === false) sub = '按需待命 · ' + sub;
         if (it.warn && on) sub += `（${it.warn}）`;
       }
-      return `<div class="rw${plgBusy ? ' off' : ''}"><div class="lb"><b>${esc(it.name)}</b><span>${esc(sub)}</span></div><button type="button" class="switch" role="switch" aria-checked="${on ? 'true' : 'false'}" aria-label="${esc(it.name)}" data-c="plg-sw" data-v="${esc(it.id)}" data-next="${on ? '0' : '1'}" ${plgBusy ? 'disabled' : ''}><i></i></button></div>`;
+      const missTag = notInst ? '<em class="plg-miss">未安装</em>' : '';
+      return `<div class="rw${plgBusy ? ' off' : ''}"><div class="lb"><b>${esc(it.name)}${missTag}</b><span>${esc(sub)}</span></div><button type="button" class="switch" role="switch" aria-checked="${on ? 'true' : 'false'}" aria-label="${esc(it.name)}" data-c="plg-sw" data-v="${esc(it.id)}" data-next="${on ? '0' : '1'}" ${plgBusy ? 'disabled' : ''}><i></i></button></div>`;
     };
     const groups = Array.isArray(plgState.groups) && plgState.groups.length
       ? plgState.groups
@@ -1434,37 +1436,7 @@
     setTimeout(() => { b.disabled = false; }, 8000);
   });
 
-  /* ---- 管理后台的二维码 + 全栏设置静默常驻预热 ---- */
-  let qrUrl = null, qrWantUrl = '', qrScript = null;
-  function ensureQrLib(done) {
-    if (typeof window.qrcode === 'function') { if (done) done(); return; }
-    if (qrScript) { if (done) qrScript.addEventListener('load', done, { once: true }); return; }
-    const s = document.createElement('script');
-    qrScript = s;
-    s.src = '/qrcode.js';
-    s.onload = () => { qrScript = null; if (done) done(); };
-    s.onerror = () => { s.remove(); qrScript = null; qrUrl = null; };
-    document.head.appendChild(s);
-  }
-  addEventListener('ts-admin-url', e => {
-    const nextUrl = e.detail || '';
-    qrWantUrl = nextUrl;
-    if (nextUrl === qrUrl && (!nextUrl || typeof window.qrcode === 'function')) return;
-    const draw = () => {
-      if (!qrWantUrl) { qrUrl = ''; $('adminQr').innerHTML = ''; return; }
-      if (typeof window.qrcode !== 'function') { $('adminQr').innerHTML = ''; return; }
-      try {
-        const q = window.qrcode(0, 'M');
-        q.addData(qrWantUrl);
-        q.make();
-        $('adminQr').innerHTML = q.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
-        qrUrl = qrWantUrl;
-      } catch (err) { qrUrl = null; $('adminQr').innerHTML = ''; }
-    };
-    if (!nextUrl || typeof window.qrcode === 'function') return draw();
-    ensureQrLib(draw);
-  });
-
+  /* ---- 全栏设置静默常驻预热 ---- */
   let prewarmed = false;
   async function prewarmAllSettings() {
     if (prewarmed) return;

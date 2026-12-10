@@ -1158,7 +1158,8 @@ body.live-radio #progTrack { cursor: default; }
 .rep-bar .sec-actions { margin-left: auto; }
 .rep-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 320px; }
 .rep-back {
-  height: 40px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line);
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px; text-align: center;
+  height: 40px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--line);
   background: var(--panel-2); color: var(--text); font-size: 14px; line-height: 20px; font-weight: 700; cursor: pointer; white-space: nowrap; flex-shrink: 0;
 }
 .rep-back:active { transform: scale(0.96); }
@@ -1166,6 +1167,7 @@ body.live-radio #progTrack { cursor: default; }
 .rep-title { font-size: 18px; line-height: 24px; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rep-sub { font-size: 13px; line-height: 18px; font-weight: 400; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rep-sort-btn {
+  display: inline-flex; align-items: center; justify-content: center; text-align: center;
   height: 40px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line);
   background: var(--panel-2); color: var(--text); font-size: 13px; line-height: 20px; font-weight: 700; cursor: pointer; white-space: nowrap;
 }
@@ -1369,9 +1371,10 @@ html[data-theme="light"] .row-sub .lib-fmt-pill { background: #e8e1d5; color: va
 .lib-bar-sub { font-size: 15px; line-height: 20px; font-weight: 400; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lib-bar .sec-actions { margin-left: auto; flex-wrap: wrap; }
 .lib-sort-pill {
+  display: inline-flex; align-items: center; justify-content: center; text-align: center;
   height: 34px; padding: 0 12px; border-radius: 10px; cursor: pointer; flex-shrink: 0;
   border: 1px solid rgba(61, 220, 151, 0.48); background: #142b20; color: #8ff0c4;
-  font-size: 15px; line-height: 32px; font-weight: 700; white-space: nowrap;
+  font-size: 15px; line-height: 20px; font-weight: 700; white-space: nowrap;
 }
 .lib-sort-pill:active { background: #1c3d2d; }
 .lib-sort-pill.ghost { border-color: var(--line); background: var(--panel-2); color: var(--text); }
@@ -1441,8 +1444,8 @@ body { font-family: "TS Dot", "Noto Sans CJK SC", "Noto Sans SC", "PingFang SC",
 #radioChips .chip { padding: 0 13px; }
 .btn-green, .btn-ghost, .btn-voice { font-size: 17px; }
 .rep-sort-btn { height: 44px; padding: 0 14px; font-size: 16px; }
-.rep-back { font-size: 16px; }
-.lib-sort-pill { height: 44px; padding: 0 14px; border-radius: 12px; font-size: 16px; line-height: 42px; }
+.rep-back { height: 44px; padding: 0 14px; font-size: 16px; }
+.lib-sort-pill { height: 44px; padding: 0 14px; border-radius: 12px; font-size: 16px; line-height: 20px; }
 .radio-dsp-pill { height: 40px; padding: 0 12px; border-radius: 12px; font-size: 16px; line-height: 38px; }
 .hero-s, #toplistDesc, #radioHeroSub, .lib-bar-sub, .row-sub, .rc-sub, .rep-sub, .lib-src-sub, .sub-album-sub { font-size: 16px; }
 .pl-name { font-size: 16px; }
@@ -1457,6 +1460,7 @@ html[data-theme="light"] .song-row.playing .row-title { color: #07524e; }
 
 <svg width="0" height="0" style="position:absolute">
   <defs>
+    <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.4 1z"/></symbol>
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></symbol>
     <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></symbol>
     <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.3a4.3 4.3 0 0 1 7.5 2.5C19.5 15.4 12 20 12 20z"/></symbol>
@@ -1504,7 +1508,7 @@ html[data-theme="light"] .song-row.playing .row-title { color: #07524e; }
   <button class="tab-btn" id="tabBtnSearch" onclick="switchTab('search')"><svg class="i"><use href="#i-search"/></svg>搜索</button>
   <button class="tab-btn" id="tabBtnPodcast" onclick="if(window.parent!==window){window.parent.postMessage({ts:'sub',cmd:'navigate',url:'http://127.0.0.1:8098/'},'*')}else{location.href='http://127.0.0.1:8098/'}"><svg class="i"><use href="#i-radio"/></svg>播客</button>
   <div class="rail-spacer"></div>
-  <button class="tab-btn" id="tabBtnSet" type="button" onclick="openMusicSettings()" aria-label="亮度与设置"><svg class="i"><use href="#i-sun"/></svg>设置</button>
+  <button class="tab-btn" id="tabBtnSet" type="button" onclick="openMusicSettings()" aria-label="亮度与设置"><svg class="i" aria-hidden="true"><use href="#i-gear"/></svg>设置</button>
   <div class="rail-clock" id="railClock" aria-label="现在时间">--:--</div>
   <button class="tab-btn rail-acc-btn" id="tabBtnAccount" onclick="switchTab('account')">
     <span class="rail-ava-wrap">
@@ -3851,11 +3855,6 @@ function openSubsonicAlbum(idx) {
   selectMyPlaylist(a.pl_id, subActiveAlbumName, albBtn);
 }
 
-function backToSubsonicAlbums() {
-  const albBtn = document.querySelector('#myPlaylistChips .pl-card[data-plid="subsonic:albums"]');
-  selectSubsonicAlbums(albBtn);
-}
-
 async function selectMyPlaylist(plId, titleText, btnEl) {
   const key = String(plId);
   selectedPlId = key;
@@ -3899,19 +3898,6 @@ async function selectMyPlaylist(plId, titleText, btnEl) {
       document.getElementById('myPlaylistSongsBox').innerHTML = '<div class="list-empty">歌单加载失败，请稍后再试</div>';
     }
   }
-}
-
-function selectUsbPlaylist(btnEl) {
-  selectedPlId = 'usb';
-  updateMineBackBtn();
-  ++plReqSeq;
-  if (btnEl) {
-    document.querySelectorAll('#myPlaylistChips .pl-card').forEach(b => b.classList.remove('active'));
-    btnEl.classList.add('active');
-  }
-  document.getElementById('curPlTitle').textContent = `U盘 / 本地音乐 · ${myUsbTracks.length} 首`;
-  myPlaylistSongs = myUsbTracks;
-  renderSongRows(myPlaylistSongs, 'myPlaylistSongsBox', 'myPlaylistSongs', false);
 }
 
 let selectedTopId = 26, topReqSeq = 0, topLoading = false;
@@ -4450,6 +4436,19 @@ function switchQrMode(m) {
   startQr();
 }
 
+// 2026-12-10 Claude：二维码等着人扫的时候不会有人碰屏幕；屏保一盖上这张码就作废了，所以码还有效时先别进屏保（码自己最多等 5 分钟）
+function holdSaverForQr() {
+  if (window.parent === window) return;
+  const tell = on => { try { window.parent.postMessage({ ts: 'sub', cmd: 'saverHold', on }, '*'); } catch (e) {} };
+  const mine = qrTimer;
+  tell(true);
+  const t = setInterval(() => {
+    if (qrTimer === mine && currentQrsig) return;
+    clearInterval(t);
+    if (!qrTimer) tell(false);
+  }, 1000);
+}
+
 async function startQr() {
   if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
   const reqSeq = ++qrReqSeq;
@@ -4528,6 +4527,7 @@ async function startQr() {
     }
     } catch (e) {} finally { qrBusy = false; }
   }, 2000);
+  holdSaverForQr();
 }
 
 

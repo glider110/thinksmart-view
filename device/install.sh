@@ -87,6 +87,7 @@ py_files = [
     root / "system/sbin/thinksmart-storage-maint",
     root / "system/sbin/thinksmart-plugin-ctl",
     root / "system/sbin/thinksmart-ota-ctl",
+    root / "system/sbin/thinksmart-net-ctl",
     root / "system/sbin/thinksmart-oom-protect",
     root / "system/sbin/thinksmart-update",
 ]
@@ -339,12 +340,17 @@ rm -rf \
   /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/config/assets/wakeup_words.wav \
   /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/config/assets/max_output_size.wav
 install -d -o ubuntu -g ubuntu -m 0700 /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/data
-install -o ubuntu -g ubuntu -m 0644 \
-  "$SCRIPT_DIR/xiaozhi-hub/main/xiaozhi-server/data/.config.example.yaml" \
-  /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/data/.config.example.yaml
-if [ ! -f /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/data/.config.yaml ]; then
+_HUB_CFG_SRC="$SCRIPT_DIR/xiaozhi-hub/main/xiaozhi-server/data/.config.example.yaml"
+if [ -f "$_HUB_CFG_SRC" ]; then
+  install -o ubuntu -g ubuntu -m 0644 \
+    "$_HUB_CFG_SRC" \
+    /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/data/.config.example.yaml
+else
+  _HUB_CFG_SRC="$SCRIPT_DIR/xiaozhi-hub/main/xiaozhi-server/config.yaml"
+fi
+if [ ! -f /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/data/.config.yaml ] && [ -f "$_HUB_CFG_SRC" ]; then
   install -o ubuntu -g ubuntu -m 0600 \
-    "$SCRIPT_DIR/xiaozhi-hub/main/xiaozhi-server/data/.config.example.yaml" \
+    "$_HUB_CFG_SRC" \
     /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/data/.config.yaml
   _rand_hex="$(tr -d '-' < /proc/sys/kernel/random/uuid 2>/dev/null || od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
   [ -n "$_rand_hex" ] && sed -i "s/REPLACE_WITH_RANDOM_32_CHAR_SECRET/${_rand_hex}/g" /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/data/.config.yaml
@@ -420,6 +426,8 @@ while IFS= read -r -d '' f; do
   [[ "$rel" == *.example* ]] && continue
   if [[ "$rel" == sudoers.d/* ]]; then
     install -D -m 0440 "$f" "/etc/$rel"
+  elif [[ "$rel" == NetworkManager/dispatcher.d/* ]]; then
+    install -D -m 0755 "$f" "/etc/$rel"
   else
     install -D -m 0644 "$f" "/etc/$rel"
   fi
@@ -599,9 +607,9 @@ systemctl enable \
   thinksmart-zram.service thinksmart-ssh-hostkeys.service \
   thinksmart-client.service thinksmart-admin.socket thinksmart-tutor.socket \
   thinksmart-admin-secret.service thinksmart-storage-maint.socket thinksmart-plugin-ctl.socket thinksmart-ota-ctl.socket \
-  thinksmart-storage-maint.timer thinksmart-oom-protect.service thinksmart-oom-protect.timer \
-  thinksmart-admin.service thinksmart-tutor.service 2>/dev/null || true
-systemctl start thinksmart-admin-secret.service thinksmart-storage-maint.socket thinksmart-plugin-ctl.socket thinksmart-ota-ctl.socket thinksmart-storage-maint.timer thinksmart-oom-protect.service thinksmart-oom-protect.timer 2>/dev/null || true
+  thinksmart-storage-maint.timer thinksmart-oom-protect.service thinksmart-oom-protect.timer 2>/dev/null || true
+systemctl disable thinksmart-admin.service thinksmart-tutor.service 2>/dev/null || true
+systemctl start thinksmart-admin.socket thinksmart-tutor.socket thinksmart-admin-secret.service thinksmart-storage-maint.socket thinksmart-plugin-ctl.socket thinksmart-ota-ctl.socket thinksmart-storage-maint.timer thinksmart-oom-protect.service thinksmart-oom-protect.timer 2>/dev/null || true
 
 # 若为热更新且无活跃对讲通话，自动平滑热重启安全业务守护（严禁重启 mic / pipewire / wireplumber / intercom-tunnel）
 if [ ! -e /run/user/1000/intercom-call-active ]; then

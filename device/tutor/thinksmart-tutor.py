@@ -861,7 +861,6 @@ def extract_read_aloud_target(question: str = '', steps: list = None) -> dict:
         return None
     subj = detect_subject(q)
     real_steps = [s for s in (steps or []) if isinstance(s, dict) and int(s.get('step') or 0) > 0]
-    s3 = next((s for s in real_steps if int(s.get('step') or 0) == 3), {})
     s4 = real_steps[-1] if real_steps else {}
 
     if subj == 'english' and not detect_writing_task(q):
@@ -1502,6 +1501,99 @@ _FIRST_TOKEN_TIMEOUT_FAST = 22.0
 _FIRST_TOKEN_TIMEOUT_DEEP = 28.0
 _FIRST_CONTENT_TIMEOUT_FAST = 52.0
 _FIRST_CONTENT_TIMEOUT_DEEP = 64.0
+
+_TUTOR_TIMEOUT_DEFAULTS = {
+    'text': {
+        'first_token_s': _FIRST_TOKEN_TIMEOUT_FAST,
+        'first_content_s': _FIRST_CONTENT_TIMEOUT_FAST,
+        'chunk_idle_s': 28.0,
+        'http_total_s': 90.0,
+        'sock_read_s': 35.0,
+        'vision_bridge_s': 52.0,
+        'ocr_fallback_s': 65.0,
+        'chat_once_s': 26.0,
+    },
+    'deep': {
+        'first_token_s': _FIRST_TOKEN_TIMEOUT_DEEP,
+        'first_content_s': _FIRST_CONTENT_TIMEOUT_DEEP,
+        'chunk_idle_s': 32.0,
+        'http_total_s': 120.0,
+        'sock_read_s': 45.0,
+        'vision_bridge_s': 64.0,
+        'ocr_fallback_s': 80.0,
+        'chat_once_s': 42.0,
+    },
+    'image': {
+        'first_token_s': 60.0,
+        'first_content_s': 110.0,
+        'chunk_idle_s': 60.0,
+        'http_total_s': 240.0,
+        'sock_read_s': 90.0,
+        'vision_bridge_s': 110.0,
+        'ocr_fallback_s': 110.0,
+        'chat_once_s': 65.0,
+    },
+}
+_TUTOR_TIMEOUT_BOUNDS = {
+    'first_token_s': (5.0, 300.0),
+    'first_content_s': (10.0, 420.0),
+    'chunk_idle_s': (10.0, 300.0),
+    'http_total_s': (20.0, 600.0),
+    'sock_read_s': (10.0, 300.0),
+    'vision_bridge_s': (15.0, 420.0),
+    'ocr_fallback_s': (15.0, 420.0),
+    'chat_once_s': (10.0, 300.0),
+}
+
+
+def resolve_llm_timeouts(prefs: object, *, has_image: bool = False, use_mode: str = 'fast') -> dict[str, float]:
+    """Resolve tutor LLM timeouts from prefs.json (`llm_timeouts`), supporting text/deep/image buckets and flat keys."""
+    out = dict(_TUTOR_TIMEOUT_DEFAULTS['text'])
+    if use_mode == 'deep':
+        out.update(_TUTOR_TIMEOUT_DEFAULTS['deep'])
+    if has_image:
+        for k, v in _TUTOR_TIMEOUT_DEFAULTS['image'].items():
+            out[k] = max(out[k], v)
+
+    explicit_keys: set[str] = set()
+    lt = prefs.get('llm_timeouts') if isinstance(prefs, dict) else None
+    if isinstance(lt, dict):
+        def _apply_bucket(src: object):
+            if not isinstance(src, dict):
+                return
+            for key, (lo, hi) in _TUTOR_TIMEOUT_BOUNDS.items():
+                raw_v = src.get(key)
+                if raw_v is None or isinstance(raw_v, bool):
+                    continue
+                try:
+                    fv = float(raw_v)
+                except (TypeError, ValueError):
+                    continue
+                if fv == fv and abs(fv) != float('inf'):
+                    out[key] = max(lo, min(hi, fv))
+                    explicit_keys.add(key)
+
+        _apply_bucket(lt)
+        _apply_bucket(lt.get('deep' if use_mode == 'deep' else 'text'))
+        if has_image:
+            _apply_bucket(lt.get('image'))
+
+    if has_image and 'first_content_s' in explicit_keys:
+        if 'first_token_s' not in explicit_keys:
+            out['first_token_s'] = max(out['first_token_s'], min(out['first_content_s'], _TUTOR_TIMEOUT_BOUNDS['first_token_s'][1]))
+        if 'chat_once_s' not in explicit_keys:
+            out['chat_once_s'] = max(out['chat_once_s'], min(out['first_content_s'], _TUTOR_TIMEOUT_BOUNDS['chat_once_s'][1]))
+
+    out['first_content_s'] = max(out['first_content_s'], out['first_token_s'])
+    out['sock_read_s'] = max(
+        out['sock_read_s'],
+        min(max(out['chunk_idle_s'], out['first_token_s']), _TUTOR_TIMEOUT_BOUNDS['sock_read_s'][1]),
+    )
+    out['http_total_s'] = max(
+        out['http_total_s'],
+        min(_TUTOR_TIMEOUT_BOUNDS['http_total_s'][1], max(out['first_content_s'], out['first_token_s']) + 10.0),
+    )
+    return out
 
 
 _TTS_EMOJI_RE = re.compile(r'[\U0001F300-\U0001FAFF\u26A0\u26A1\u2705\u270D\u270F\u2713\u2714\u2728\u274C\u2753\u2757\uFE0F]+')
@@ -2430,7 +2522,6 @@ def sanitize_quiz(raw_quiz, step_num: int = 1, rng_seed: str = '') -> dict:
         shuffled_whys = whys
         ans_shuffled = ans_idx
     else:
-        correct_val = opts[ans_idx]
         h = int(hashlib.sha256(f'{rng_seed}:{step_num}:{q}'.encode('utf-8')).hexdigest()[:8], 16)
         perm = list(range(len(opts)))
         for i in range(len(opts) - 1, 0, -1):
@@ -7990,13 +8081,6 @@ class CoWriteMonitor:
             })
         return entries[:24]
 
-    def _checked_labels_for_current_page(self, cur_thumb: bytes = b'', manual: bool = False) -> list:
-        out = []
-        for e in self._checked_entries_for_current_page(cur_thumb, manual=manual):
-            if e['no'] and e['no'] not in out:
-                out.append(e['no'])
-        return out[:18]
-
     @staticmethod
     def _normalize_gate_box(b_raw, is_xyxy: bool = False) -> dict:
         """Accept [x,y,w,h] in 0..1 floats OR Qwen-VL [xmin,ymin,xmax,ymax] in 0..1000 / 0..100 / 0..1 without clamping >1 to 0.96."""
@@ -8402,10 +8486,6 @@ class CoWriteMonitor:
         if not isinstance(obj, dict):
             obj = {}
         return obj, crop_jpg
-
-    async def _review_single_item(self, hi_jpg: bytes, cand: dict, subject_pref: str, pencil_boost: bool = False) -> dict:
-        obj, crop_jpg = await self._fetch_review_eval(hi_jpg, cand, subject_pref, pencil_boost=pencil_boost)
-        return self._upsert_reviewed_candidate(cand, obj, crop_jpg)
 
     async def _run_funnel_once(
         self, gate_jpg: bytes, hi_jpg_getter, cur_thumb: bytes = b'', manual: bool = False, pencil_boost: bool = None, stage_page_id: str = '',
@@ -11123,6 +11203,8 @@ class TutorEngine:
         self.latest_parent_nudge = None
         self._mistakes_loaded_path = None
         self._mistakes_sig = None
+        self._prefs_tmo_sig = None
+        self._prefs_tmo_data = {}
         self.mistakes = []
         self._hist_auto_sync = True
         self._hist_loaded_path = None
@@ -11770,7 +11852,6 @@ class TutorEngine:
             pedagogy if pedagogy in ('elem', 'junior') else (target.get('pedagogy') or 'auto')
         )
         ped_hint = resolve_pedagogy_hint(use_ped, target['question'])
-        w_step = int(target.get('weak_step') or 0)
         w_focus = str(target.get('weak_focus') or target.get('error_tag') or '核心易错关系')[:64]
         stage_lbl = '二次终极销号复测' if int(target.get('stage') or 0) >= 1 else '首轮脱敏换数复测'
         m_is_ec = bool(target.get('essay_critique')) or is_essay_critique_request(target.get('question') or '', target.get('teach_mode') or '')
@@ -12569,7 +12650,6 @@ class TutorEngine:
         qz3 = (s3 or {}).get('quiz') or {}
 
         # Fast deterministic exam formatting for golden samples or clear multi-step math/science lessons, or LLM polish
-        ped_hint = resolve_pedagogy_hint(ped, q)
         ref_board = f"第3步：{s3.get('board', '')}\n第4步：{s4.get('board', '')}"
         if pub.get('essay_critique') or pub.get('writing_task'):
             style_rule = (
@@ -13588,16 +13668,6 @@ class TutorEngine:
             chain = [(m_fast, _ex(m_fast)), (m_deep, _ex(m_deep)), (m_bak, _ex(m_bak))]
         return v1, api_key, chain
 
-    def _resolve_llm_target(self, kind: str) -> tuple:
-        v1, api_key, chain = self._resolve_llm_chain(kind)
-        pref_model, extra = chain[0]
-        fb_model = chain[1][0] if len(chain) > 1 else pref_model
-        return v1, api_key, pref_model, fb_model, extra
-
-    def _llm_endpoint(self, kind: str) -> tuple:
-        v1, api_key, chain = self._resolve_llm_chain(kind)
-        return v1, api_key, chain[0][0]
-
     def _mac_route_hosts(self) -> set:
         """家里 Mac 的地址：语音识别 / 合成和学习陪伴看图用的那几个（照片只许发到这里）。"""
         hosts = set()
@@ -13722,7 +13792,18 @@ class TutorEngine:
             out.append({'role': 'user', 'content': prefix.strip()})
         return out
 
-    async def _ask_home_vision_bridge(self, prompt: str, images_b64: list, max_tokens: int = 1200, timeout_s: float = 52.0) -> str:
+    def _llm_timeouts(self, *, has_image: bool = False, use_mode: str = 'fast') -> dict[str, float]:
+        pp = _prefs_path()
+        sig = (pp, self._file_stat_sig(pp))
+        if getattr(self, '_prefs_tmo_sig', None) != sig:
+            raw_p = _read_safe_json(pp, {})
+            self._prefs_tmo_data = raw_p if isinstance(raw_p, dict) else {}
+            self._prefs_tmo_sig = sig
+        return resolve_llm_timeouts(self._prefs_tmo_data, has_image=has_image, use_mode=use_mode)
+
+    async def _ask_home_vision_bridge(self, prompt: str, images_b64: list, max_tokens: int = 1200, timeout_s: float | None = None) -> str:
+        if timeout_s is None:
+            timeout_s = self._llm_timeouts(has_image=True)['vision_bridge_s']
         v_url, secret = self._study_bridge_creds()
         if not (v_url and secret and getattr(self, 'http', None) is not None and images_b64):
             return ''
@@ -13786,10 +13867,10 @@ class TutorEngine:
         )
         valid_imgs = list(images_b64[:4])
         if len(valid_imgs) <= 1:
-            return await self._ask_home_vision_bridge(ocr_prompt, valid_imgs, max_tokens=1100, timeout_s=52.0)
+            return await self._ask_home_vision_bridge(ocr_prompt, valid_imgs, max_tokens=1100, timeout_s=None)
         segs = []
         for i_img, one_b64 in enumerate(valid_imgs, 1):
-            t_one = await self._ask_home_vision_bridge(ocr_prompt, [one_b64], max_tokens=900, timeout_s=50.0)
+            t_one = await self._ask_home_vision_bridge(ocr_prompt, [one_b64], max_tokens=900, timeout_s=None)
             if t_one:
                 segs.append(f'--- 第 {i_img} 张图 ---\n{t_one}')
         return '\n\n'.join(segs)
@@ -13905,8 +13986,13 @@ class TutorEngine:
             return 'AI 老师思考响应超时，请点击重试一次'
         return 'AI 老师暂时开小差了，请稍后重试一次'
 
-    async def _post_chat_once(self, kind: str, messages: list, temperature: float = 0.25, timeout_s: float = 26.0, _exclude_v1=None) -> str:
+    async def _post_chat_once(self, kind: str, messages: list, temperature: float = 0.25, timeout_s: float | None = None, _exclude_v1=None) -> str:
         has_img = _msgs_have_image(messages)
+        t_cfg = self._llm_timeouts(has_image=has_img, use_mode='deep' if kind == 'deep' else 'fast')
+        if timeout_s is None:
+            timeout_s = t_cfg['chat_once_s']
+        else:
+            timeout_s = max(float(timeout_s), t_cfg['chat_once_s']) if has_img else float(timeout_s)
         targets = self._iter_llm_targets(kind, images=has_img)
         if has_img:
             await self._ensure_mac_for_images(targets)
@@ -13979,7 +14065,7 @@ class TutorEngine:
                             log.warning('Stage-2 text reasoning failed after local vision (%s); answering via home Mac vision_bridge directly', txt_exc)
                             sys_parts = [str(m.get('content') or '').strip() for m in (messages or []) if isinstance(m, dict) and m.get('role') == 'system' and isinstance(m.get('content'), str)]
                             full_direct_p = ('\n\n'.join(sys_parts) + '\n\n' if sys_parts else '') + (user_txt or transcript)
-                            direct_ans = await self._ask_home_vision_bridge(full_direct_p, imgs_b64, max_tokens=1200, timeout_s=52.0)
+                            direct_ans = await self._ask_home_vision_bridge(full_direct_p, imgs_b64, max_tokens=1200, timeout_s=None)
                             if direct_ans:
                                 return direct_ans
                             raise
@@ -15201,9 +15287,10 @@ class TutorEngine:
                     ],
                 }
                 try:
-                    first_tok_limit = _FIRST_TOKEN_TIMEOUT_DEEP if use_mode == 'deep' else _FIRST_TOKEN_TIMEOUT_FAST
-                    first_content_limit = _FIRST_CONTENT_TIMEOUT_DEEP if use_mode == 'deep' else _FIRST_CONTENT_TIMEOUT_FAST
-                    chunk_idle_limit = 28.0
+                    t_cfg = self._llm_timeouts(has_image=bool(image_bytes), use_mode=use_mode)
+                    first_tok_limit = t_cfg['first_token_s']
+                    first_content_limit = t_cfg['first_content_s']
+                    chunk_idle_limit = t_cfg['chunk_idle_s']
                     got_first_tok = False
                     got_first_content = False
                     now_mono = time.monotonic()
@@ -15213,7 +15300,7 @@ class TutorEngine:
                         tv1 + '/chat/completions',
                         json=payload,
                         headers={'Authorization': f'Bearer {tkey}', 'User-Agent': 'ThinkSmartTutor/1.0'},
-                        timeout=aiohttp.ClientTimeout(total=92 if use_mode == 'deep' else 78, sock_connect=6, sock_read=30),
+                        timeout=aiohttp.ClientTimeout(total=t_cfg['http_total_s'], sock_connect=6, sock_read=t_cfg['sock_read_s']),
                     ) as resp:
                         if resp.status != 200:
                             err_raw = b''
@@ -15241,7 +15328,7 @@ class TutorEngine:
                                 rem_w = first_tok_deadline - time.monotonic()
                                 if rem_w <= 0:
                                     raise asyncio.TimeoutError('first_token_timeout')
-                                read_wait = min(chunk_idle_limit, max(0.05, rem_w))
+                                read_wait = max(0.05, rem_w)
                             elif not got_first_content:
                                 rem_c = first_content_deadline - time.monotonic()
                                 if rem_c <= 0:
@@ -15386,6 +15473,7 @@ class TutorEngine:
                             else ex_fb
                         )
                         try:
+                            fb_t = self._llm_timeouts(has_image=True, use_mode=use_mode)
                             buf = ''
                             async with self.http.post(
                                 fb_v1 + '/chat/completions',
@@ -15394,7 +15482,7 @@ class TutorEngine:
                                     {'role': 'user', 'content': fb_prompt},
                                 ]},
                                 headers={'Authorization': f'Bearer {fb_key}', 'User-Agent': 'ThinkSmartTutor/1.0'},
-                                timeout=aiohttp.ClientTimeout(total=65, sock_connect=6, sock_read=40),
+                                timeout=aiohttp.ClientTimeout(total=fb_t['ocr_fallback_s'], sock_connect=6, sock_read=fb_t['sock_read_s']),
                             ) as resp_fb:
                                 if resp_fb.status == 200:
                                     import codecs as _codecs
@@ -15402,14 +15490,14 @@ class TutorEngine:
                                     fb_rem = ''
                                     fb_done = False
                                     fb_got_tok = False
-                                    fb_tok_deadline = time.monotonic() + 18.0
-                                    fb_idle_limit = 26.0
+                                    fb_tok_deadline = time.monotonic() + max(18.0, fb_t['first_token_s'])
+                                    fb_idle_limit = max(26.0, fb_t['chunk_idle_s'])
                                     while True:
                                         if not fb_got_tok:
                                             fb_rem_w = fb_tok_deadline - time.monotonic()
                                             if fb_rem_w <= 0:
                                                 raise asyncio.TimeoutError('fallback_first_token_timeout')
-                                            fb_wait = min(fb_idle_limit, max(0.05, fb_rem_w))
+                                            fb_wait = max(0.05, fb_rem_w)
                                         else:
                                             fb_wait = fb_idle_limit
                                         if hasattr(resp_fb.content, 'readany'):
@@ -15483,7 +15571,7 @@ class TutorEngine:
                             self._mark_llm_target_cooldown(fb_v1, m_fb, transient=True)
                 if parsed_count == 0 and v_url_fb and v_sec_fb and await self._mac_online(v_url_fb):
                     with contextlib.suppress(Exception):
-                        direct_ndjson = await self._ask_home_vision_bridge(f'{sys_prompt}\n\n{img_task_txt}', [b64], max_tokens=1300, timeout_s=55.0)
+                        direct_ndjson = await self._ask_home_vision_bridge(f'{sys_prompt}\n\n{img_task_txt}', [b64], max_tokens=1300, timeout_s=None)
                         if direct_ndjson:
                             d_objs, _ = extract_json_objects_from_buffer(direct_ndjson)
                             for fo_d in d_objs:
@@ -16123,6 +16211,7 @@ def _accel_dir():
 
 
 _TUTOR_ENGINE_KEY = web.AppKey('tutor_engine')
+_TUTOR_IDLE_REAPER_KEY = web.AppKey('tutor_idle_reaper', asyncio.Task)
 
 
 def make_app(engine: TutorEngine = None) -> web.Application:
@@ -16272,12 +16361,12 @@ def make_app(engine: TutorEngine = None) -> web.Application:
                             did_deep = True
                         if did_deep:
                             _trim_tutor_heap_throttled(collect=True)
-        _app['tutor_idle_reaper'] = asyncio.create_task(_idle_buffer_reaper())
+        _app[_TUTOR_IDLE_REAPER_KEY] = asyncio.create_task(_idle_buffer_reaper())
         if engine is None and os.environ.get('TUTOR_WARM_GOLDEN', '0') == '1':
             eng._spawn(eng._warm_golden_step1_cache(), session_work=False)
 
     async def on_cleanup(_app):
-        reaper = _app.pop('tutor_idle_reaper', None)
+        reaper = _app.get(_TUTOR_IDLE_REAPER_KEY)
         if reaper is not None:
             reaper.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -19198,14 +19287,11 @@ async def _serve_tutor():
                 async def _idle_watch():
                     while not stop_ev.is_set():
                         await asyncio.sleep(min(15.0, max(0.5, idle_sec / 3.0)))
-                        if _tutor_busy(eng):
-                            eng.last_active_mono = time.monotonic()
+                        if time.monotonic() - eng.last_active_mono < idle_sec or _tutor_busy(eng):
                             continue
-                        if time.monotonic() - eng.last_active_mono >= idle_sec:
-                            logging.info('tutor idle for %ds, parking cleanly until next request', idle_sec)
-                            _save_tutor_active_pref(eng)
-                            stop_ev.set()
-                            return
+                        logging.info('tutor idle for %ds, parking cleanly until next request', idle_sec)
+                        stop_ev.set()
+                        return
                 idle_task = asyncio.create_task(_idle_watch())
         else:
             site = web.TCPSite(runner, host='127.0.0.1', port=PORT, reuse_address=True, shutdown_timeout=5.0)
