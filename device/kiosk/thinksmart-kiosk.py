@@ -1138,10 +1138,6 @@ class HomeSelfCheck:
             self.ok_logged = False
             self.load_at = time.monotonic()
         elif load_event == WebKit2.LoadEvent.FINISHED:
-            try:
-                open('/tmp/muse.log', 'a').write(f'finished {_view.get_uri()}\n')
-            except Exception:
-                pass
             self.load_at = time.monotonic()
 
     def tick(self):
@@ -1392,15 +1388,6 @@ def main():
         )
         ucm.add_script(WebKit2.UserScript.new(shell, WebKit2.UserContentInjectedFrames.ALL_FRAMES,
                                               WebKit2.UserScriptInjectionTime.START, kb_allow_list, None))
-        try:
-            with open(KEYBOARD, encoding='utf-8') as _f:
-                _kb = _f.read()
-            ucm.add_script(WebKit2.UserScript.new(
-                _kb, WebKit2.UserContentInjectedFrames.ALL_FRAMES,
-                WebKit2.UserScriptInjectionTime.START,
-                ['https://muse.ai/*', 'https://*.meta.com/*', 'https://*.facebook.com/*'], None))
-        except OSError:
-            pass
         for addon, allow in addon_scripts:
             try:
                 with open(addon, encoding='utf-8') as script:
@@ -1622,10 +1609,6 @@ def main():
             state['wait_src'] = GLib.timeout_add(200, _wait_tick)
 
     def on_load_failed(_view, _event, failing_uri, error):
-        try:
-            open('/tmp/muse.log', 'a').write(f'load_failed {failing_uri} {error.message}\n')
-        except Exception:
-            pass
         # Cancelled loads are our own navigations (e.g. switching to the welcome page)
         if (failing_uri.startswith('file://' + WELCOME) or
                 error.matches(WebKit2.NetworkError.quark(), WebKit2.NetworkError.CANCELLED)):
@@ -1744,10 +1727,6 @@ def main():
         if load_event == WebKit2.LoadEvent.STARTED:
             sync_user_scripts()
         elif load_event == WebKit2.LoadEvent.FINISHED:
-            try:
-                open('/tmp/muse.log', 'a').write(f'finished {_view.get_uri()}\n')
-            except Exception:
-                pass
             _stamp_webkit_oom_scores()
         selfcheck.load_changed(load_event)
 
@@ -1768,137 +1747,13 @@ def main():
         return not event.touch.emulating_pointer
     view.connect('touch-event', on_touch)
 
-    # ---- Muse web window (Godfery, 2026-12-12): muse.ai blocks iframe embedding
-    # (frame-ancestors 'self'), so it opens as a second fullscreen WebView window with
-    # its own toolbar. Login cookies persist in the shared website data manager.
-    # Voice input: record from thinksmart_mic, transcribe with the local sherpa-onnx
-    # zipformer model, insert text into the page's focused field.
-    muse = {'win': None, 'view': None, 'rec': None, 'label': None, 'btn': None}
-    MUSE_TRIGGER = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid(),
-                                'thinksmart-muse-open')
-    MUSE_ASR_PY = os.path.expanduser('~/xiaozhi-hub-server/main/xiaozhi-server/.venv/bin/python')
-    MUSE_ASR_MODEL = os.path.expanduser(
-        '~/xiaozhi-hub-server/main/xiaozhi-server/models/'
-        'sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03')
-    MUSE_ASR_CODE = (
-        "import sys, wave\n"
-        "import numpy as np, sherpa_onnx\n"
-        "b = sys.argv[2] + '/'\n"
-        "rec = sherpa_onnx.OfflineRecognizer.from_transducer("
-        "encoder=b+'encoder-epoch-99-avg-1.int8.onnx', decoder=b+'decoder-epoch-99-avg-1.onnx',"
-        "joiner=b+'joiner-epoch-99-avg-1.int8.onnx', tokens=b+'tokens.txt', num_threads=2)\n"
-        "w = wave.open(sys.argv[1]); sr = w.getframerate(); ch = w.getnchannels()\n"
-        "d = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0\n"
-        "d = d.reshape(-1, ch).mean(axis=1) if ch > 1 else d\n"
-        "s = rec.create_stream(); s.accept_waveform(sr, d); rec.decode_stream(s)\n"
-        "print(s.result.text)\n")
-
-    def muse_status(text):
-        if muse['label'] is not None:
-            muse['label'].set_text(text)
-        return False
-
-    def muse_insert(text):
-        js = ("(function(){var t=" + json.dumps(text, ensure_ascii=False) + ";"
-              "var el=document.activeElement;"
-              "if(!el||!(el.isContentEditable||el.tagName==='TEXTAREA'||el.tagName==='INPUT')){"
-              "el=document.querySelector('[contenteditable=\"true\"],textarea');if(el)el.focus();}"
-              "if(el){document.execCommand('insertText',false,t);}})();")
-        if muse['view'] is not None:
-            muse['view'].evaluate_javascript(js, -1, None, None, None, None)
-        return False
-
-    def muse_voice_toggle(_btn):
-        import subprocess as _sp
-        if muse['rec'] is not None:
-            proc, wav = muse['rec']
-            muse['rec'] = None
-            proc.terminate()
-            muse['btn'].set_label('🎙 语音输入')
-            muse_status('识别中…')
-
-            def work():
-                try:
-                    out = _sp.run([MUSE_ASR_PY, '-c', MUSE_ASR_CODE, wav, MUSE_ASR_MODEL],
-                                  capture_output=True, text=True, timeout=120)
-                    text = out.stdout.strip().splitlines()[-1].strip() if out.stdout.strip() else ''
-                except Exception:
-                    text = ''
-                if text:
-                    GLib.idle_add(muse_insert, text)
-                    GLib.idle_add(muse_status, '已填入输入框，确认后点发送')
-                else:
-                    GLib.idle_add(muse_status, '没听清，再试一次')
-            threading.Thread(target=work, daemon=True).start()
-            return
-        wav = '/tmp/thinksmart-muse-voice.wav'
-        try:
-            proc = _sp.Popen(['parecord', '--device=thinksmart_mic', '--rate=16000',
-                              '--channels=1', '--format=s16le', '--file-format=wav', wav],
-                             stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
-        except Exception:
-            muse_status('麦克风打不开')
-            return
-        muse['rec'] = (proc, wav)
-        muse['btn'].set_label('⏹ 结束录音')
-        muse_status('录音中，说完点结束…')
-
-    muse_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    muse_bar.set_margin_top(6); muse_bar.set_margin_bottom(6)
-    muse_bar.set_margin_start(10); muse_bar.set_margin_end(10)
-    def _mkbtn(label, fn, width=110):
-        b = Gtk.Button(label=label)
-        b.set_size_request(width, 52)
-        b.connect('clicked', fn)
-        muse_bar.pack_start(b, False, False, 0)
-        return b
-    _mkbtn('✕ 关闭', lambda _b: muse_close())
-    _mkbtn('‹ 后退', lambda _b: view.go_back())
-    _mkbtn('⟳ 刷新', lambda _b: view.reload())
-    muse['btn'] = _mkbtn('🎙 语音输入', muse_voice_toggle, 170)
-    muse['label'] = Gtk.Label(label='Muse 网页版')
-    muse_bar.pack_start(muse['label'], False, False, 8)
-    muse_bar.set_no_show_all(True)
-
-    def muse_open():
-        open('/tmp/muse.log','a').write('muse_open\n')
-        view.get_settings().set_user_agent(
-            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) '
-            'Chrome/131.0.0.0 Safari/537.36')
-        muse['view'] = view
-        muse['win'] = True
-        muse_bar.show_all()
-        view.load_uri('https://muse.ai/')
-
-    def muse_close():
-        if muse['rec'] is not None:
-            muse['rec'][0].terminate()
-            muse['rec'] = None
-        muse['win'] = None
-        muse_bar.hide()
-        reload()
-
-    def muse_trigger_tick():
-        try:
-            if os.path.exists(MUSE_TRIGGER):
-                os.unlink(MUSE_TRIGGER)
-                muse_open()
-        except OSError:
-            pass
-        return True
-
-    GLib.timeout_add(500, muse_trigger_tick)
-
     css = Gtk.CssProvider()
     css.load_from_data(b'window { background-color: #0a101c; }')
     Gtk.StyleContext.add_provider_for_screen(
         Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     window = Gtk.Window(title='ThinkSmart Kiosk')
-    _root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-    _root_box.pack_start(muse_bar, False, False, 0)
-    _root_box.pack_start(view, True, True, 0)
-    window.add(_root_box)
+    window.add(view)
     window.connect('destroy', Gtk.main_quit)
     window.fullscreen()
     window.show_all()
@@ -2009,7 +1864,6 @@ def main():
         except Exception as exc:
             print(f'<4>thinksmart-kiosk: hung_watchdog_tick error: {type(exc).__name__}', flush=True)
         return True
-
 
     reload()
     selfcheck.start()
