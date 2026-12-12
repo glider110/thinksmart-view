@@ -521,7 +521,25 @@ class H(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query)
         path = (q.get("path") or [""])[0]
         try:
-            if u.path == "/":
+            if u.path == "/muse-open":
+                # Home tile "Muse": touch trigger file, kiosk opens muse.ai window
+                try:
+                    trig = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/1000",
+                                        "thinksmart-muse-open")
+                    open(trig, "w").close()
+                except OSError:
+                    pass
+                body = ("<meta charset=utf-8><body style='background:#0a101c;color:#fff;"
+                        "font-size:28px;text-align:center;padding-top:40vh'>正在打开 Muse…"
+                        "<script>parent.postMessage({ts:'sub',cmd:'ready'},'*');"
+                        "setTimeout(()=>parent.postMessage({ts:'sub',cmd:'close'},'*'),600)</script>"
+                        ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif u.path == "/":
                 body = PAGE.encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")

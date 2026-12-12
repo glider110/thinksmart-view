@@ -1865,6 +1865,151 @@ def main():
             print(f'<4>thinksmart-kiosk: hung_watchdog_tick error: {type(exc).__name__}', flush=True)
         return True
 
+
+    # ---- Muse web window (Godfery, 2026-12-12): muse.ai blocks iframe embedding
+    # (frame-ancestors 'self'), so it opens as a second fullscreen WebView window with
+    # its own toolbar. Login cookies persist in the shared website data manager.
+    # Voice input: record from thinksmart_mic, transcribe with the local sherpa-onnx
+    # zipformer model, insert text into the page's focused field.
+    muse = {'win': None, 'view': None, 'rec': None, 'label': None, 'btn': None}
+    MUSE_TRIGGER = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid(),
+                                'thinksmart-muse-open')
+    MUSE_ASR_PY = os.path.expanduser('~/xiaozhi-hub-server/main/xiaozhi-server/.venv/bin/python')
+    MUSE_ASR_MODEL = os.path.expanduser(
+        '~/xiaozhi-hub-server/main/xiaozhi-server/models/'
+        'sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03')
+    MUSE_ASR_CODE = (
+        "import sys, wave\n"
+        "import numpy as np, sherpa_onnx\n"
+        "b = sys.argv[2] + '/'\n"
+        "rec = sherpa_onnx.OfflineRecognizer.from_transducer("
+        "encoder=b+'encoder-epoch-99-avg-1.int8.onnx', decoder=b+'decoder-epoch-99-avg-1.onnx',"
+        "joiner=b+'joiner-epoch-99-avg-1.int8.onnx', tokens=b+'tokens.txt', num_threads=2)\n"
+        "w = wave.open(sys.argv[1]); sr = w.getframerate(); ch = w.getnchannels()\n"
+        "d = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0\n"
+        "d = d.reshape(-1, ch).mean(axis=1) if ch > 1 else d\n"
+        "s = rec.create_stream(); s.accept_waveform(sr, d); rec.decode_stream(s)\n"
+        "print(s.result.text)\n")
+
+    def muse_status(text):
+        if muse['label'] is not None:
+            muse['label'].set_text(text)
+        return False
+
+    def muse_insert(text):
+        js = ("(function(){var t=" + json.dumps(text, ensure_ascii=False) + ";"
+              "var el=document.activeElement;"
+              "if(!el||!(el.isContentEditable||el.tagName==='TEXTAREA'||el.tagName==='INPUT')){"
+              "el=document.querySelector('[contenteditable=\"true\"],textarea');if(el)el.focus();}"
+              "if(el){document.execCommand('insertText',false,t);}})();")
+        if muse['view'] is not None:
+            muse['view'].evaluate_javascript(js, -1, None, None, None, None)
+        return False
+
+    def muse_voice_toggle(_btn):
+        import subprocess as _sp
+        if muse['rec'] is not None:
+            proc, wav = muse['rec']
+            muse['rec'] = None
+            proc.terminate()
+            muse['btn'].set_label('🎙 语音输入')
+            muse_status('识别中…')
+
+            def work():
+                try:
+                    out = _sp.run([MUSE_ASR_PY, '-c', MUSE_ASR_CODE, wav, MUSE_ASR_MODEL],
+                                  capture_output=True, text=True, timeout=120)
+                    text = out.stdout.strip().splitlines()[-1].strip() if out.stdout.strip() else ''
+                except Exception:
+                    text = ''
+                if text:
+                    GLib.idle_add(muse_insert, text)
+                    GLib.idle_add(muse_status, '已填入输入框，确认后点发送')
+                else:
+                    GLib.idle_add(muse_status, '没听清，再试一次')
+            threading.Thread(target=work, daemon=True).start()
+            return
+        wav = '/tmp/thinksmart-muse-voice.wav'
+        try:
+            proc = _sp.Popen(['parecord', '--device=thinksmart_mic', '--rate=16000',
+                              '--channels=1', '--format=s16le', '--file-format=wav', wav],
+                             stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+        except Exception:
+            muse_status('麦克风打不开')
+            return
+        muse['rec'] = (proc, wav)
+        muse['btn'].set_label('⏹ 结束录音')
+        muse_status('录音中，说完点结束…')
+
+    def muse_open():
+        if muse['win'] is not None:
+            muse['win'].present()
+            return
+        ucm2 = WebKit2.UserContentManager()
+        try:
+            with open(KEYBOARD, encoding='utf-8') as f:
+                kb_js = f.read()
+            ucm2.add_script(WebKit2.UserScript.new(
+                kb_js, WebKit2.UserContentInjectedFrames.ALL_FRAMES,
+                WebKit2.UserScriptInjectionTime.START,
+                ['https://muse.ai/*', 'https://*.meta.com/*', 'https://*.facebook.com/*'], None))
+        except OSError:
+            pass
+        mview = WebKit2.WebView(web_context=context, website_policies=policies,
+                                user_content_manager=ucm2)
+        msettings = mview.get_settings()
+        msettings.set_enable_smooth_scrolling(True)
+        msettings.set_media_playback_requires_user_gesture(False)
+        mview.connect('context-menu', lambda *_a: True)
+        mview.connect('touch-event', lambda _v, e: not e.touch.emulating_pointer)
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.set_margin_top(6); bar.set_margin_bottom(6)
+        bar.set_margin_start(10); bar.set_margin_end(10)
+        def mkbtn(label, fn):
+            b = Gtk.Button(label=label)
+            b.set_size_request(110, 52)
+            b.connect('clicked', fn)
+            bar.pack_start(b, False, False, 0)
+            return b
+        mkbtn('✕ 关闭', lambda _b: muse_close())
+        mkbtn('‹ 后退', lambda _b: mview.go_back())
+        mkbtn('⟳ 刷新', lambda _b: mview.reload())
+        muse['btn'] = mkbtn('🎙 语音输入', muse_voice_toggle)
+        muse['btn'].set_size_request(170, 52)
+        muse['label'] = Gtk.Label(label='Muse 网页版')
+        bar.pack_start(muse['label'], False, False, 8)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        box.pack_start(bar, False, False, 0)
+        box.pack_start(mview, True, True, 0)
+        win = Gtk.Window(title='Muse')
+        win.add(box)
+        win.connect('destroy', lambda _w: muse.__setitem__('win', None))
+        win.fullscreen()
+        win.show_all()
+        muse['win'] = win
+        muse['view'] = mview
+        mview.load_uri('https://muse.ai/')
+
+    def muse_close():
+        if muse['rec'] is not None:
+            muse['rec'][0].terminate()
+            muse['rec'] = None
+        if muse['win'] is not None:
+            muse['win'].destroy()
+            muse['win'] = None
+            muse['view'] = None
+
+    def muse_trigger_tick():
+        try:
+            if os.path.exists(MUSE_TRIGGER):
+                os.unlink(MUSE_TRIGGER)
+                muse_open()
+        except OSError:
+            pass
+        return True
+
+    GLib.timeout_add(500, muse_trigger_tick)
+
     reload()
     selfcheck.start()
     GLib.timeout_add_seconds(NIGHT_RECYCLE_CHECK_SECONDS, night_recycle_tick)

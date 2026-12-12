@@ -87,6 +87,17 @@
       }
     },
     {
+      "id": "muse",
+      "group": "app",
+      "title": "Muse",
+      "icon": "book",
+      "color": "#d97757",
+      "action": {
+        "type": "navigate",
+        "url": "http://127.0.0.1:8099/muse-open"
+      }
+    },
+    {
       "id": "settings",
       "group": "app",
       "title": "设置",
