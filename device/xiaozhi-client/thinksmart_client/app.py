@@ -28,6 +28,7 @@ States shown to the page: idle, connecting, listening, thinking, speaking.
 - Bluetooth speaker (bt.py): a phone's music is mixed under the replies, lowered from the wake to the
   end of the reply, muted while an alarm rings (the phone is asked to pause then and is not resumed).
 """
+from __future__ import annotations
 import asyncio
 import collections
 import io
@@ -201,6 +202,13 @@ class Events:
 
 class Client:
     _NATIVE_SPEAKER_HOLD = True
+    screen_off = {'enabled': False, 'minutes': 5}
+    screen_phase = 'awake'
+    screen_night = False
+    screensaver = {'enabled': False, 'after_sec': 180, 'style': 'flip', 'night_off': True}
+    _preview_style = None
+    _screen_preview = False
+    _silent_close = False
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -320,6 +328,7 @@ class Client:
             self.screensaver = normalize_screensaver(None)
         self.screen.saver_after = self._saver_after_seconds()
         self.screen.saver_night_skip = bool(self.screensaver['enabled'] and self.screensaver['night_skip'])
+        self.screen.saver_style = self.screensaver['style']
         self.screen.idle = self._screen_off_seconds()   # written by start()'s release()
         self.hub_seen = 0.0           # monotonic: last answer from the hub's HTTP side (health check)
         self.keys = Keys(on_step=self.volume_step, on_mic=self._on_mic)
@@ -559,6 +568,8 @@ class Client:
                 'brightness': self.brightness(), 'screen_off': self.screen_off,
                 'screensaver': self.screensaver, 'screen_phase': self.screen_phase,
                 'screen_night': self.screen_night,
+                'screen_preview': self._screen_preview, 'screen_style': self._preview_style or self.screensaver['style'],
+                'screen_hold': bool(getattr(self.screen, 'ui_hold', False)),
                 'volume': self.volume}
 
     def mic_off_toast(self):
@@ -804,6 +815,10 @@ class Client:
                                 self._silent_close = False
                 elif ok and self.state == 'connecting':
                     if conn_failed:
+                        if deferred_chime:
+                            self.screen.poke()
+                        self.play('error')
+                        self.events.publish('toast', {'kind': 'error', 'text': '连不上小智网关，请检查网关是否在运行'})
                         self.set_state('idle')
                     else:
                         await self.wake('voice', chimed=not deferred_chime)
@@ -1873,6 +1888,8 @@ class Client:
             'dictionary': 'dictionary', 'dict': 'dictionary', '词典': 'dictionary', '英语词典': 'dictionary', '查单词': 'dictionary', '不规则动词': 'dictionary', '生词本': 'dictionary', '我的生词本': 'dictionary', '背单词': 'dictionary', '音标': 'dictionary', '国际音标': 'dictionary', '音标点读': 'dictionary',
             'schedule': 'schedule', 'sched': 'schedule', 'timetable': 'schedule', '课表': 'schedule', '课程表': 'schedule', '明日课表': 'schedule', '明天的课': 'schedule', '大宝课表': 'schedule', '二宝课表': 'schedule',
             'fx': 'fx', 'currency': 'fx', 'exchange': 'fx', '汇率': 'fx', '汇率换算': 'fx', '换汇率': 'fx', '货币换算': 'fx', '外币换算': 'fx', '美元换算': 'fx', '日元换算': 'fx',
+            'worldclock': 'worldclock', 'wc': 'worldclock', 'world_clock': 'worldclock', 'world-clock': 'worldclock', 'timezone': 'worldclock',
+            '世界时钟': 'worldclock', '世界时间': 'worldclock', '全球时间': 'worldclock', '全球时钟': 'worldclock', '时区': 'worldclock', '时区换算': 'worldclock', '查时差': 'worldclock', '时差': 'worldclock',
             'weather': 'weather', '天气': 'weather', '天气详情': 'weather',
             'alarms': 'alarms', 'alarm': 'alarms', '闹钟': 'alarms',
             'messages': 'messages', 'message': 'messages', 'inbox': 'messages', '留言': 'messages', '留言板': 'messages',
@@ -1899,6 +1916,7 @@ class Client:
                     ('词典', 'dictionary'), ('单词', 'dictionary'), ('动词', 'dictionary'), ('生词', 'dictionary'), ('音标', 'dictionary'),
                     ('课表', 'schedule'), ('课程表', 'schedule'), ('明天的课', 'schedule'),
                     ('汇率', 'fx'), ('货币', 'fx'), ('外币', 'fx'), ('美元', 'fx'), ('美金', 'fx'), ('日元', 'fx'), ('欧元', 'fx'), ('港币', 'fx'), ('英镑', 'fx'), ('韩元', 'fx'),
+                    ('世界时钟', 'worldclock'), ('世界时间', 'worldclock'), ('全球时间', 'worldclock'), ('全球时钟', 'worldclock'), ('时区', 'worldclock'), ('时差', 'worldclock'),
                     ('计算器', 'calculator'), ('科学计算', 'calculator'), ('工具', 'tools'),
                     ('打卡', 'checkins'), ('吃药', 'checkins'), ('眼药水', 'checkins'), ('维生素', 'checkins'),
                     ('天气', 'weather'), ('闹钟', 'alarms'), ('留言', 'messages'), ('倒数日', 'countdown'),
@@ -1956,7 +1974,7 @@ class Client:
         labels = {
             'home': '设备主页（主界面）', 'music': 'QQ音乐界面', 'radio': '广播电台界面',
             'server': '服务器监控界面', 'tutor': 'AI讲题界面', 'tools': '学习工具箱',
-            'calculator': '科学计算器', 'dictionary': '英语快查词典与音标', 'schedule': '双孩课程表', 'fx': '全球实时汇率换算',
+            'calculator': '科学计算器', 'dictionary': '英语快查词典与音标', 'schedule': '双孩课程表', 'fx': '全球实时汇率换算', 'worldclock': '世界时钟',
             'weather': '天气详情页',
             'alarms': '闹钟页面', 'messages': '家庭留言板', 'checkins': '吃药提醒', 'countdown': '倒数日页面',
             'timer': '计时专注页面', 'sleep': '助眠睡眠页面', 'settings': '系统设置页面',
@@ -2017,6 +2035,7 @@ class Client:
             self._saver_after_seconds(),
             bool(self.screensaver['enabled'] and self.screensaver['night_skip']),
             idle_seconds=self._screen_off_seconds(),
+            style=self.screensaver['style'],
         )
         if not self.screensaver['enabled'] and self.screen_phase == 'saver':
             self.screen_phase = 'awake'
@@ -2057,14 +2076,17 @@ class Client:
             eff_style = style
         else:
             eff_style = self.screensaver['style']
-        is_night = bool(getattr(getattr(self, 'screen', None), 'dimmed', False) or self._in_saver_night())
+        in_night_fn = getattr(self, '_in_saver_night', Client._in_saver_night)
+        is_night = bool(getattr(getattr(self, 'screen', None), 'dimmed', False) or in_night_fn())
+        if not self.screen.preview_screensaver(eff_style):
+            raise OSError('暂时无法与屏保服务同步')
         self.screen_phase = 'saver'
         self.screen_night = is_night
         self._preview_style = eff_style
         self._screen_preview = True
-        self.screen.preview_screensaver()
-        self.events.publish('screen', {'phase': 'saver', 'night': is_night, 'style': eff_style, 'preview': True, 'reason': 'preview'})
-        return {'phase': 'saver', 'style': eff_style}
+        payload = {'phase': 'saver', 'style': eff_style, 'night': is_night}
+        self.events.publish('screen', {**payload, 'preview': True, 'reason': 'preview'})
+        return payload
 
     async def wake_screensaver(self):
         self.screen_phase = 'awake'
@@ -2082,7 +2104,8 @@ class Client:
     async def set_screensaver_hold(self, hold):
         if not isinstance(hold, bool):
             raise ValueError('hold must be a bool')
-        self.screen.set_ui_hold(hold)
+        if not self.screen.set_ui_hold(hold):
+            raise OSError('暂时无法与屏保服务同步')
         if hold and self.screen_phase == 'saver' and not getattr(self, '_screen_preview', False):
             self.screen_phase = 'awake'
             self.screen_night = False
@@ -2168,14 +2191,14 @@ class Client:
         reason = str(latest.get('reason') or '')[:32]
         self.screen_phase = phase
         self.screen_night = night if phase != 'awake' else False
-        if phase != 'saver':
+        is_preview = (reason == 'preview' and phase in ('saver', 'blank'))
+        if phase == 'awake' or (phase == 'blank' and not is_preview):
             self._preview_style = None
             self._screen_preview = False
-        elif reason == 'preview':
+        elif is_preview:
             self._screen_preview = True
         else:
             self._screen_preview = False
-        is_preview = (phase == 'saver' and reason == 'preview')
         eff_style = (getattr(self, '_preview_style', None) or self.screensaver['style']) if is_preview else self.screensaver['style']
         payload = {
             'phase': phase,
@@ -2570,8 +2593,9 @@ class Client:
     def alarm_view(self):
         now = time.time()
         ring = self.ring
+        missed = self.alarms.missed_snapshot() if hasattr(self.alarms, 'missed_snapshot') else list(self.alarms.missed)
         return {'synced': self.clock_ok, 'items': [self.alarms.view(i, now) for i in self.alarms.active()],
-                'missed': self.alarms.missed[::-1],
+                'missed': missed[::-1],
                 'ringing': ring and {'items': [self.alarms.view(i, now) for i in ring['items']],
                                      'notes': ring['notes'], 'started': ring['started']},
                 'volume': self.alarm_volume, 'tone': self.alarm_tone, 'tones': alarms.TONES}
@@ -2742,9 +2766,10 @@ class Client:
                 now = time.time()
                 if self.clock_ok and now - last_tidy > 60:   # by a clock that is right
                     last_tidy = now
-                    before = (len(self.alarms.items), len(self.alarms.missed))
+                    before = self.alarms.counts() if hasattr(self.alarms, 'counts') else (len(self.alarms.items), len(self.alarms.missed))
                     self.alarms.tidy(now)
-                    if self.alarms.refresh(now) or (len(self.alarms.items), len(self.alarms.missed)) != before:
+                    after = self.alarms.counts() if hasattr(self.alarms, 'counts') else (len(self.alarms.items), len(self.alarms.missed))
+                    if self.alarms.refresh(now) or after != before:
                         self.publish_alarms()
                 await self._alarm_tick(now)
             except Exception:
@@ -2753,7 +2778,7 @@ class Client:
             if self.ring or not self.clock_ok:
                 wait_s = 1.0
             else:
-                dues = [d for item in self.alarms.items if (d := alarms.due(item)) is not None]
+                dues = self.alarms.due_times() if hasattr(self.alarms, 'due_times') else [d for item in self.alarms.items if (d := alarms.due(item)) is not None]
                 wait_s = min(5.0, max(0.25, min(dues) - time.time())) if dues else 5.0
             if aw is not None:
                 aw.clear()
@@ -2769,12 +2794,17 @@ class Client:
         if synced != self.clock_ok:
             self.clock_ok = synced
             log.info('system clock %s', 'synchronised: alarms on' if synced else 'not synchronised: alarms paused')
+            if synced and callable(getattr(self.alarms, 'recompute_for_timezone', None)):
+                if isinstance(self.alarms, alarms.Alarms):
+                    await asyncio.to_thread(self.alarms.recompute_for_timezone, now)
+                else:
+                    self.alarms.recompute_for_timezone(now)
             self.publish_alarms()
         if not synced or self._intercom_active():
             return
         if self.ring and (self.ring['closing'] or self.ring['stop'].is_set()):
             return   # the ring is ending: what is due now rings on its own once it has
-        before = len(self.alarms.missed)
+        before = len(self.alarms.missed_snapshot()) if hasattr(self.alarms, 'missed_snapshot') else len(self.alarms.missed)
         items, notes = self.alarms.take_due(now, self.ring['items'] if self.ring else ())
         if items and self.ring:
             # due while another rings: they ring together, and the ring lasts its full time from now
@@ -2791,7 +2821,7 @@ class Client:
             tw = getattr(self, '_ticker_wake', None)
             if tw is not None:
                 tw.set()
-        elif len(self.alarms.missed) != before:
+        elif (len(self.alarms.missed_snapshot()) if hasattr(self.alarms, 'missed_snapshot') else len(self.alarms.missed)) != before:
             self.publish_alarms()
 
     async def _ringing(self, ring):

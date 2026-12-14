@@ -268,6 +268,7 @@
   #tsSaverLayer.guard{visibility:visible;pointer-events:auto;z-index:9995}
   #tsSaverLayer.blank-dim{transition:none}
   #tsSaverLayer[data-style="flip"]{--sv-w:1160px;--sv-dw:224px;--sv-dh:376px;--sv-dg:22px}
+  #tsSaverLayer[data-style="black"] .ts-sv-stage{display:none!important}
   html.ts-portrait #tsSaverLayer{inset:auto;left:0;top:0;width:100vh;height:100vw;transform-origin:0 0;transform:translateX(100vw) rotate(90deg)}
   html.ts-portrait.ts-rot270 #tsSaverLayer{transform:translateY(100vh) rotate(-90deg)}
   html.ts-portrait #tsSaverLayer[data-style="classic"]{--sv-w:482px;--sv-dw:226px;--sv-dh:346px;--sv-dg:30px}
@@ -478,14 +479,14 @@
     let shownMsg = null, msgBusy = false, msgStillTimer = 0, unreadCache = [], unreadTotal = 0, inboxTimer = 0, inboxNextDue = 0, playingVoiceItem = null, voiceDismissTimer = 0;
     function armInboxTimer(ms) {
       clearTimeout(inboxTimer); inboxTimer = 0; inboxNextDue = 0;
-      if (document.hidden) return;
+      if (document.hidden || isBlankPhase()) return;
       const slow = isHomeActiveView() || isSaverOn();
       const delay = ms !== undefined ? ms : (slow ? 30000 : 5000);
       inboxNextDue = Date.now() + delay;
       inboxTimer = setTimeout(() => { inboxTimer = 0; inboxNextDue = 0; pollInbox(); }, delay);
     }
     syncInboxSchedule = () => {
-      if (document.hidden) { clearTimeout(inboxTimer); inboxTimer = 0; inboxNextDue = 0; return; }
+      if (document.hidden || isBlankPhase()) { clearTimeout(inboxTimer); inboxTimer = 0; inboxNextDue = 0; return; }
       if (!inboxTimer) armInboxTimer();
       else if (!(isHomeActiveView() || isSaverOn()) && inboxNextDue - Date.now() > 5000) armInboxTimer(5000);
     };
@@ -583,7 +584,7 @@
       }
     };
     async function pollInbox() {
-      if (document.hidden) { clearTimeout(inboxTimer); inboxTimer = 0; inboxNextDue = 0; return; }
+      if (document.hidden || isBlankPhase()) { clearTimeout(inboxTimer); inboxTimer = 0; inboxNextDue = 0; return; }
       if (!pluginOn('messages')) {
         if (unreadCache.length || unreadTotal || shownMsg !== null) {
           unreadCache = []; unreadTotal = 0; shownMsg = null;
@@ -761,7 +762,8 @@
 
   let homeOk = false, readyTimer = 0;
   let subOpen = false, subUrl = '', subShowTimer = 0, activeSub = null;
-  let saverShown = false;
+  let saverShown = false, triggerOrientPoll = () => {};
+  const isBlankPhase = () => typeof window.__tsIsBlankPhase === 'function' && window.__tsIsBlankPhase();
   const subEntries = new Map(), subPauseTimers = new Map(), subEvictTimers = new Map();
   const BUSY = new Set(['listening', 'thinking', 'speaking']);
   const AUDIO_BUSY = new Set(['connecting', 'listening', 'thinking', 'speaking']);
@@ -953,7 +955,7 @@
     root.classList.toggle('ts-xz-covered', homeOk || subOpen || saverShown || root.classList.contains('ts-homeload'));
     syncHomeVis(homeOk && !subOpen && !sheetOpen() && !saverShown);
     if (subOpen && activeSub && activeSub.ready) {
-      syncSubVis(activeSub, !saverShown && !sheetOpen(), !saverShown);
+      syncSubVis(activeSub, !saverShown && !isBlankPhase() && !sheetOpen(), !saverShown);
     }
     syncInboxSchedule();
     // 2026-12-06 Claude r26：syncVoiceCard 声明在下面「重力感应」那段 try { } 里（严格模式下只在块内可见），这里写
@@ -1240,7 +1242,7 @@
   }
   async function pollServerBadge(forceCheck = false) {
     clearTimeout(srvBadgeTimer); srvBadgeTimer = 0;
-    if (document.hidden || !homeOk || !pluginOn('monitor')) return;
+    if (document.hidden || !homeOk || !pluginOn('monitor') || isBlankPhase()) return;
     if (srvBadgeBusy) {
       if (forceCheck) srvBadgeForcePending = true;
       return;
@@ -1280,7 +1282,7 @@
     } finally {
       srvBadgeBusy = false;
       clearTimeout(srvBadgeTimer); srvBadgeTimer = 0;
-      if (!document.hidden && homeOk) {
+      if (!document.hidden && homeOk && !isBlankPhase()) {
         if (srvBadgeForcePending) {
           srvBadgeForcePending = false;
           srvBadgeTimer = setTimeout(() => pollServerBadge(true), 80);
@@ -1502,6 +1504,7 @@
     else if (p === 'dictionary') window.__tsOpenHomeTools('dict', nav.query || '');
     else if (p === 'schedule') window.__tsOpenHomeTools('sched', nav.query || '');
     else if (p === 'fx') window.__tsOpenHomeTools('fx');
+    else if (p === 'worldclock') window.__tsOpenHomeTools('worldclock');
     else if (p === 'settings') {
       if (subOpen) closeSub(false);
       openUnifiedSettings(nav.section || true);
@@ -1823,13 +1826,15 @@
     orSchedule(30);
   }
   function orSchedule(ms) {
-    clearTimeout(orTimer);
+    clearTimeout(orTimer); orTimer = 0;
+    if (document.hidden || isBlankPhase()) return;
     const autoMs = orStillN >= 16 ? 5000 : (orStillN >= 5 ? 2400 : 950);
     orTimer = setTimeout(orPoll, ms != null ? ms : (orSensor === false ? 30000 : (orMode === 'auto' ? autoMs : 20000)));
   }
+  triggerOrientPoll = orSchedule;
   async function orPoll() {
     orTimer = 0;
-    if (document.hidden) return;   // 看不见时不读，回到前台再读
+    if (document.hidden || isBlankPhase()) return;   // 看不见时不读，回到前台再读
     let next = null;
     const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 2500);
     try {
@@ -1970,7 +1975,11 @@
     if (tool && tool.error) return null;
     if (isNavOnlyTool(tool)) return null;
     if (tn.startsWith('self.music.') || tn === 'play_music') return { kind: 'music', tool };
-    if (tn === 'get_weather') return { kind: 'weather', tool, city: extractCity(q, a) };
+    if (tn === 'get_weather') {
+      const wArgs = parseToolArgs(tool);
+      const argCity = String(wArgs.location || wArgs.city || '').trim();
+      return { kind: 'weather', tool, city: argCity || extractCity(q, a) };
+    }
     if (tn === 'self.alarm.set_volume' || tn === 'self.alarm.get_volume') return { kind: 'volume', alarm: true, tool };
     // 说「倒计时 5 分钟」会转到主页的计时器（mcp.py），卡片也跟着它
     if (tn === 'self.alarm.create' && /"routed":\s*"self\.home\.timer"/.test((tool && tool.result) || '')) return { kind: 'timer', tool };
@@ -2670,23 +2679,38 @@
   const svF1 = $('tsSvF1'), svF2 = $('tsSvF2'), svF3 = $('tsSvF3'), svF4 = $('tsSvF4'), svPill = $('tsSvPill');
   const SV_WEEK = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
   const svPad = n => String(n).padStart(2, '0');
-  let svPhase = 'awake', svNight = false, svIsPreview = false, svStyleOverride = '', svTickT = 0, svPillT = 0, svSwallowUntil = 0, svLocalWakeUntil = 0;
+  let svPhase = 'awake', svPrevPhase = 'awake', svNight = false, svIsPreview = false, svStyleOverride = '', svTickT = 0, svPillT = 0, svSwallowUntil = 0, svLocalWakeUntil = 0;
+  window.__tsIsBlankPhase = () => svPhase === 'blank';
   let svMeta = { lunar: '', day: '', wxText: '', wxTemp: '', wxKind: '', wxAt: 0, timerAt: 0 }, svHold = { focus: false, night: false };
-  let svLastShiftKey = '', svCounting = false, svAskedAt = 0, svPtr = null, svGuardT = 0, svShield = false, svHoldSent = false;
+  let svLastShiftKey = '', svCounting = false, svAskedAt = 0, svPtr = null, svGuardT = 0, svShield = false;
+  let svHoldWanted = false, svHoldConfirmed = false, svHoldPending = false, svHoldRetry = 0;
 
   const svCfg = () => {
     const raw = window.__tsUi?.status?.screensaver;
     return raw && typeof raw === 'object' ? raw : { enabled: true, minutes: 2, style: 'flip', night_skip: true };
   };
+  const SV_STYLES = ['classic', 'flip', 'black'];
+  const SV_LABELS = { classic: '大时钟', flip: '翻页时钟', black: '纯黑' };
   const svStyleNow = () => {
     const st = svStyleOverride || svCfg().style;
-    return st === 'classic' ? 'classic' : 'flip';
+    return SV_STYLES.includes(st) ? st : 'flip';
   };
   // 2026-12-10 Claude：点一下退出屏保时，WebKit 在手指抬起后才补发「点击」，那时屏保已经收起，这一下就点到了日历、磁贴上。
   // 所以退出后留一层透明挡板（.guard）：接住这根手指剩下的动作，抬起后再挡 0.35 秒，然后才把触摸交还给页面。
   // 屏保关着、屏幕全黑时也挂着它（svShield）：点亮屏幕的那一下只负责点亮。
   const svGuardOff = () => { clearTimeout(svGuardT); svGuardT = 0; svEl.classList.remove('guard'); };
   const svGuardOn = ms => { clearTimeout(svGuardT); svEl.classList.add('guard'); svGuardT = setTimeout(svGuardOff, ms); };
+  function svSettleCards() {
+    for (const c of [svCardH, svCardM]) {
+      if (!c) continue;
+      clearTimeout(c._ft); c._ft = 0;
+      c.classList.remove('flipping');
+      if (c.dataset.val && c.dataset.geo) {
+        const botEl = c.querySelectorAll('.ts-sv-d')[1];
+        if (botEl) svPut(botEl, c.dataset.val, c.dataset.geo);
+      }
+    }
+  }
   function svFlipCard(card, val, geo, anim) {
     if (!card) return;
     const prev = card.dataset.val || '', same = card.dataset.geo === geo;
@@ -2728,9 +2752,15 @@
     svHtml(svF4, its.slice(0, 2).join(''));
   }
   function svRenderClock(snap = false) {
-    const d = new Date(), hh = svPad(d.getHours()), mm = svPad(d.getMinutes()), sty = svStyleNow();
-    const geo = (sty === 'flip' ? 'f' : 'c') + (root.classList.contains('ts-portrait') ? 'p' : 'l');
+    const sty = svStyleNow();
     if (svEl.dataset.style !== sty) svEl.dataset.style = sty;
+    if (sty === 'black') {
+      svCounting = false;
+      svSettleCards();
+      return;
+    }
+    const d = new Date(), hh = svPad(d.getHours()), mm = svPad(d.getMinutes());
+    const geo = (sty === 'flip' ? 'f' : 'c') + (root.classList.contains('ts-portrait') ? 'p' : 'l');
     if (sty === 'classic') { svPut(svCH, hh, geo); svPut(svCM, mm, geo); }
     else {
       const anim = !snap && svPhase === 'saver' && !svEl.classList.contains('blank-dim') && !document.hidden;
@@ -2753,7 +2783,7 @@
   }
   function svScheduleTick() {
     clearTimeout(svTickT); svTickT = 0;
-    if (!saverShown) return;
+    if (!saverShown || svStyleNow() === 'black') return;
     const now = Date.now(), toMin = 60000 - now % 60000 + 45;
     svTickT = setTimeout(() => { svTickT = 0; if (saverShown) { svRenderClock(false); svScheduleTick(); } }, svCounting && svPhase === 'saver' ? Math.min(toMin, 1000 - now % 1000 + 15) : toMin);
   }
@@ -2764,23 +2794,44 @@
     clearTimeout(svPillT);
     svPillT = setTimeout(() => { svPillT = 0; svPill.classList.remove('show'); }, 1500);
   }
+  async function svSyncHold() {
+    if (svHoldPending || svHoldRetry || svHoldWanted === svHoldConfirmed) return;
+    const hold = svHoldWanted;
+    svHoldPending = true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3500);
+    try {
+      const r = await fetch('/api/screensaver/hold', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hold }),
+        signal: controller.signal,
+      });
+      if (!r.ok) throw new Error('screensaver hold request failed');
+      svHoldConfirmed = hold;
+    } catch (_) {
+      // The server may have applied the request before the response was lost.
+      svHoldConfirmed = null;
+      svHoldRetry = setTimeout(() => {
+        svHoldRetry = 0;
+        svSyncHold();
+      }, 1500);
+    } finally {
+      clearTimeout(timeout);
+      svHoldPending = false;
+    }
+    if (!svHoldRetry && svHoldWanted !== svHoldConfirmed) svSyncHold();
+  }
   function syncScreensaver() {
     const cfg = svCfg();
     const voiceOrRing = isBusy() || document.body.classList.contains('ringing');
     const busyOrBlocked = voiceOrRing || root.classList.contains('tskb-open') || !!svHold.night;
     const saverBlocked = svIsPreview ? voiceOrRing : (busyOrBlocked || !!svHold.focus || !!(subOpen && activeSub && activeSub.saverHold));
-    const wantUiHold = !!svHold.focus || !!(subOpen && activeSub && activeSub.saverHold);
-    if (wantUiHold !== svHoldSent) {
-      svHoldSent = wantUiHold;
-      fetch('/api/screensaver/hold', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hold: wantUiHold }),
-      }).catch(() => {});
-    }
+    svHoldWanted = !!svHold.focus || !!(subOpen && activeSub && activeSub.saverHold);
+    svSyncHold();
     let want = false, blankDim = false;
     if (svPhase === 'blank') {
-      if (cfg.enabled && !busyOrBlocked) { want = true; blankDim = true; }
+      if ((cfg.enabled || svIsPreview) && !busyOrBlocked) { want = true; blankDim = true; }
     } else if (svPhase === 'saver') {
       if ((cfg.enabled || svStyleOverride || svIsPreview) && !saverBlocked) { want = true; blankDim = false; }
     }
@@ -2801,20 +2852,25 @@
       svIsPreview = false;
       svStyleOverride = '';
       svEl.classList.remove('on', 'blank-dim', 'night-dim');
-      for (const c of [svCardH, svCardM]) {
-        if (!c) continue;
-        clearTimeout(c._ft); c._ft = 0;
-        c.classList.remove('flipping');
-        if (c.dataset.val && c.dataset.geo) {
-          const botEl = c.querySelectorAll('.ts-sv-d')[1];
-          if (botEl) svPut(botEl, c.dataset.val, c.dataset.geo);
-        }
-      }
+      svSettleCards();
       clearTimeout(svTickT); svTickT = 0;
+      clearTimeout(svPillT); svPillT = 0;
+      if (svPill) svPill.classList.remove('show');
       if (svShield) { svGuardOff(); svEl.classList.add('guard'); }
       else if (!svGuardT) svEl.classList.remove('guard');
     }
-    if (wasShown !== want) apply();
+    const prevPhase = svPrevPhase;
+    const phaseChangedBlank = (prevPhase === 'blank') !== (svPhase === 'blank');
+    svPrevPhase = svPhase;
+    if (wasShown !== want || phaseChangedBlank) apply();
+    if (svPhase === 'blank') {
+      if (typeof triggerOrientPoll === 'function') triggerOrientPoll(null);
+      if (typeof pollServerBadge === 'function') pollServerBadge();
+    } else if (prevPhase === 'blank') {
+      if (typeof triggerOrientPoll === 'function') triggerOrientPoll(200);
+      if (typeof triggerInboxPoll === 'function') triggerInboxPoll();
+      if (typeof pollServerBadge === 'function') pollServerBadge();
+    }
   }
   function wakeScreensaverUi() {
     if (svPhase === 'awake' && !saverShown && !svStyleOverride && !svIsPreview) return;
@@ -2833,7 +2889,7 @@
   window.__tsSyncScreensaver = syncScreensaver;
   window.__tsWakeSaver = wakeScreensaverUi;
   window.__tsSaverTurn = () => { if (saverShown) svRenderClock(true); };      // 横竖屏转过来了，换另一套数字
-  window.__tsSaverFoot = () => { if (saverShown) { svRenderFoot(new Date()); svScheduleTick(); } };
+  window.__tsSaverFoot = () => { if (saverShown && svStyleNow() !== 'black') { svRenderFoot(new Date()); svScheduleTick(); } };
   window.__tsSaverMeta = m => {
     if (!m || typeof m !== 'object') return;
     svMeta = { lunar: String(m.lunar || ''), day: String(m.day || ''), wxText: String(m.wxText || ''), wxTemp: String(m.wxTemp || ''), wxKind: String(m.wxKind || ''), wxAt: Number(m.wxAt) || 0, timerAt: Number(m.timerAt) || 0 };
@@ -2848,13 +2904,15 @@
     const d = e.detail || {};
     const ph = d.phase;
     if (ph === 'awake' || ph === 'saver' || ph === 'blank') {
+      const serverHold = window.__tsUi?.status?.screen_hold;
+      if (d.reason === 'snapshot' && !svHoldPending && typeof serverHold === 'boolean') svHoldConfirmed = serverHold;
       const byTouch = ph === 'awake' && (saverShown || svShield) && (d.reason === 'Input detected' || d.reason === 'Touch detected');
       if (byTouch) svSwallowUntil = Math.max(svSwallowUntil, Date.now() + 450);
       if (ph === 'saver' || ph === 'blank') svLocalWakeUntil = 0;
       svPhase = ph;
       svNight = !!d.night;
-      svIsPreview = (ph === 'saver') && (!!(d.preview || d.reason === 'preview') || (d.reason === 'style' && svIsPreview));
-      svStyleOverride = (d.preview || d.reason === 'preview' || d.reason === 'style') && (d.style === 'classic' || d.style === 'flip') ? d.style : '';
+      svIsPreview = (ph === 'saver' || ph === 'blank') && (!!(d.preview || d.reason === 'preview') || (d.reason === 'style' && svIsPreview));
+      svStyleOverride = (d.preview || d.reason === 'preview' || d.reason === 'style') && SV_STYLES.includes(d.style) ? d.style : '';
       syncScreensaver();
       // 熄屏守护比页面先看到这一下触摸：手指还按着就一直挡到抬起，还没传到页面就等它一会儿
       if (byTouch && !saverShown) svGuardOn(svPtr ? 4000 : 700);
@@ -2879,9 +2937,12 @@
     }
   });
   const initSt = window.__tsUi?.status;
-  if (initSt && (initSt.screen_phase === 'saver' || initSt.screen_phase === 'blank')) {
+  svHoldConfirmed = !!initSt?.screen_hold;
+  if (initSt && ['awake', 'saver', 'blank'].includes(initSt.screen_phase)) {
     svPhase = initSt.screen_phase;
     svNight = !!initSt.screen_night;
+    svIsPreview = svPhase !== 'awake' && !!initSt.screen_preview;       // 预览「纯黑」时是 blank
+    svStyleOverride = svIsPreview && SV_STYLES.includes(initSt.screen_style) ? initSt.screen_style : '';
     syncScreensaver();
   }
   const svPt = e => (typeof window.sheetPoint === 'function' ? window.sheetPoint(e.clientX, e.clientY) : { x: e.clientX, y: e.clientY });
@@ -2917,10 +2978,13 @@
       const dx = p.x - cur.x;
       const dy = p.y - cur.y;
       if (svPhase !== 'blank' && Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.25) {
-        const nextStyle = svStyleNow() === 'flip' ? 'classic' : 'flip';
+        const step = dx > 0 ? 1 : -1;
+        const curIdx = SV_STYLES.indexOf(svStyleNow());
+        const nextStyle = SV_STYLES[(curIdx + step + SV_STYLES.length) % SV_STYLES.length];
         svStyleOverride = nextStyle;
         svRenderClock(true);
-        svShowPill(nextStyle === 'flip' ? '翻页时钟' : '大时钟');
+        svScheduleTick();
+        svShowPill(SV_LABELS[nextStyle]);
         fetch('/api/screensaver', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

@@ -71,6 +71,8 @@ _PROTECTED_PREFIXES = (
     '/home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/config/assets/wakeup_words/',
     '/home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/.venv/',
     '/opt/thinksmart/client/1.0.0-self/models/',
+    '/var/tmp/thinksmart-',
+    '/var/tmp/codex-audit-',
 )
 
 
@@ -507,12 +509,14 @@ def collect_device_manifest(dev_dir: Path, root_prefix: str = '') -> list[dict[s
 
     if (dev_dir / 'system/bin').is_dir():
         for p in sorted((dev_dir / 'system/bin').glob('*')):
-            mode = 0o644 if p.name in ('thinksmart_http.py', 'thinksmart_plugins.py', 'thinksmart_ota.py', 'thinksmart_subsonic.py', 'thinksmart_wakeword.py', 'thinksmart_wakeword_pinyin.txt') else 0o755
+            mode = 0o644 if p.name in ('thinksmart_http.py', 'thinksmart_plugins.py', 'thinksmart_ota.py', 'thinksmart_tz.py', 'thinksmart_subsonic.py', 'thinksmart_fnmusic.py', 'thinksmart_smb_music.py', 'thinksmart_smb_vendor.zip', 'thinksmart_wakeword.py', 'thinksmart_wakeword_pinyin.txt') else 0o755
             add_file('system', p, f'/usr/local/bin/{p.name}', 'root', mode)
     if (dev_dir / 'system/sbin').is_dir():
         for p in sorted((dev_dir / 'system/sbin').glob('*')):
             add_file('system', p, f'/usr/local/sbin/{p.name}', 'root', 0o755)
-    add_tree('system', dev_dir / 'vendor/lunar_python', '/opt/thinksmart-addons/vendor/lunar_python', 'root')
+    for vpkg in ('lunar_python', 'smbprotocol', 'smbclient', 'spnego'):
+        if (dev_dir / 'vendor' / vpkg).is_dir():
+            add_tree('system', dev_dir / 'vendor' / vpkg, f'/opt/thinksmart-addons/vendor/{vpkg}', 'root')
 
     cfg_dir = dev_dir / 'configs'
     if cfg_dir.is_dir():

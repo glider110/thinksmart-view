@@ -168,7 +168,7 @@ main { flex: 1; min-width: 0; }
 
 /* ---------- cards ---------- */
 .card { background: var(--surface); border: 1px solid var(--edge); border-radius: 22px; padding: 16px; }
-.view > .card + .card, .view > div > .card + .card, #groupCards > .card, #groupCards > details { margin-top: 12px; }
+.view > .card + .card, .view > div > .card + .card { margin-top: 12px; }
 .card-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; min-height: 32px; }
 .card-hd h2 { margin: 0; font-size: 17px; line-height: 1.3; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .card-hd .sub { font-size: 13px; color: var(--muted); }
@@ -278,29 +278,10 @@ details.trash > summary h2 { margin: 0; font-size: 17px; line-height: 1.3; grid-
 details.trash > summary .chev { transition: transform .2s; color: var(--dim); }
 details.trash[open] > summary .chev { transform: rotate(90deg); }
 /* ---------- clash ---------- */
-.route { margin-top: 10px; font-size: 14px; color: var(--muted); line-height: 1.6; overflow-wrap: anywhere; }
-.route b { color: var(--text); }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-top: 12px; }
 .stat { background: var(--surface-2); border-radius: 14px; padding: 10px 12px; }
 .stat span { display: block; font-size: 13px; color: var(--muted); }
 .stat b { display: block; font-size: 18px; line-height: 1.35; font-variant-numeric: tabular-nums; }
-.mode-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
-.mode-hint { font-size: 13px; color: var(--muted); }
-.nodes { margin-top: 10px; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; }
-.node {
-  display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 8px 12px; border-radius: 14px; text-align: left;
-  border: 1px solid var(--edge); background: var(--surface-2); color: var(--text);
-}
-.node .nm { flex: 1; min-width: 0; font-size: 14px; font-weight: 700; overflow-wrap: anywhere; line-height: 1.35; }
-.node .nm small { display: block; font-size: 13px; font-weight: 400; color: var(--muted); }
-.node.on { background: var(--acc-soft); color: var(--acc-ink); border-color: transparent; box-shadow: inset 0 0 0 2px var(--accent); }
-.node.on .nm small { color: var(--acc-ink); }
-.node:disabled { cursor: default; }
-.lat { font-size: 13px; font-weight: 700; padding: 2px 8px; border-radius: 99px; background: var(--surface); color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.lat.ok { background: var(--ok-soft); color: var(--ok-ink); }
-.lat.warn { background: var(--warn-soft); color: var(--warn-ink); }
-.lat.bad { background: var(--bad-soft); color: var(--bad-ink); }
-.node:not(:disabled) .lat[data-ndelay] { cursor: pointer; }
 .note { margin-top: 12px; padding: 12px 14px; border-radius: 14px; background: var(--surface-2); color: var(--muted); font-size: 13px; line-height: 1.6; }
 .note.warn { background: var(--warn-soft); color: var(--warn-ink); }
 .disk-bar { display: flex; height: 12px; border-radius: 99px; overflow: hidden; background: var(--surface-2); gap: 1px; margin-top: 8px; }
@@ -308,9 +289,17 @@ details.trash[open] > summary .chev { transform: rotate(90deg); }
 .disk-leg { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .disk-leg span { display: inline-flex; align-items: center; gap: 5px; }
 .disk-leg u { display: inline-block; width: 8px; height: 8px; border-radius: 50%; text-decoration: none; }
-.fullpanel-bar { display: flex; align-items: center; gap: 10px; padding: 8px 16px; min-height: 56px; }
-#clashFull .frame-box { height: calc(100vh - var(--tb) - 56px); height: calc(100dvh - var(--tb) - 56px); }
-.fullpanel-bar b { flex: 1; font-size: 15px; }
+[data-view="cfg"].clash-mode { max-width: none; padding-bottom: 12px; }
+#clashDownNote { margin-top: 0; margin-bottom: 10px; }
+#clashFull .frame-box {
+  height: calc(100vh - var(--tb) - var(--ctabs, 56px) - 20px);
+  height: calc(100dvh - var(--tb) - var(--ctabs, 56px) - 20px);
+  min-height: 480px;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
 
 /* ---------- toast & sheet ---------- */
 .toast {
@@ -364,9 +353,14 @@ details.trash[open] > summary .chev { transform: rotate(90deg); }
 @media (min-width: 980px) {
   .cfg-tabs { position: sticky; top: var(--tb); z-index: 20; background: var(--bg); margin-top: -4px; padding-top: 6px; }
 }
-.cfg-pane > .card + .card, .cfg-pane > .card + details, .cfg-pane > details + .card, .cfg-pane > details + details, #clashMain > .card + .card, #clashMain > #groupCards + .card { margin-top: 12px; }
+.cfg-pane > .card + .card, .cfg-pane > .card + details, .cfg-pane > details + .card, .cfg-pane > details + details { margin-top: 12px; }
 .cfg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-top: 14px; }
 .cfg-grid.three { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+.sub-cfg-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
+.sub-cfg-grid .field { justify-content: flex-end; }
+.sub-cfg-grid .field.full { grid-column: 1 / -1; }
+.sub-cfg-grid .sel, .sub-cfg-grid .inp { min-height: 48px; height: 48px; width: 100%; }
+@media (max-width: 640px) { .sub-cfg-grid { grid-template-columns: minmax(0, 1fr); } }
 .chk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; margin-top: 10px; }
 .chk-card {
   display: flex; align-items: center; gap: 9px; min-height: 44px; padding: 8px 12px;
@@ -493,7 +487,47 @@ details.trash[open] > summary .chev { transform: rotate(90deg); }
   border-color: transparent; box-shadow: inset 0 0 0 2px var(--warn), 0 8px 26px rgba(0, 0, 0, .2);
 }
 .save-bar.dirty .sv-t { display: none; }
-.save-bar.dirty .sv-d, .card.dirty .sv-d, .sub-sec.dirty .sv-d { display: inline; }
+.save-bar.dirty .sv-d, .card.dirty > .act-bar .sv-d, #cfgDevCard.dirty .sv-d, .sub-sec.dirty .sv-d { display: inline; }
+.extra-subtabs {
+  display: flex; flex-wrap: wrap; gap: 6px; padding: 4px; margin-bottom: 12px;
+  border-radius: 16px; background: var(--surface); border: 1px solid var(--edge);
+}
+.extra-sub {
+  flex: 1 1 110px; min-height: 40px; padding: 0 12px; border-radius: 12px; border: none; background: none;
+  color: var(--muted); font-size: 14px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+}
+.extra-sub.on { background: var(--acc-soft); color: var(--acc-ink); box-shadow: inset 0 0 0 2px var(--accent); }
+.extra-sub.dirty::after { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
+.extra-sec > .card + .card { margin-top: 12px; }
+.dev-live-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+@media (max-width: 820px) { .dev-live-grid { grid-template-columns: minmax(0, 1fr); } }
+.dev-live-tile {
+  padding: 12px 14px; border-radius: 16px; background: var(--surface-2); border: 1px solid var(--edge);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.dev-live-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; }
+.dev-live-hd b { font-size: 14px; font-weight: 700; color: var(--text); }
+.live-tag {
+  font-size: 12px; font-weight: 700; color: var(--ok-ink); background: var(--ok-soft);
+  padding: 2px 8px; border-radius: 999px; white-space: nowrap;
+}
+.live-st { font-size: 12px; color: var(--muted); min-height: 18px; }
+.live-st.ok { color: var(--ok-ink); font-weight: 700; }
+.live-st.warn { color: var(--warn-ink); font-weight: 700; }
+.live-st.bad { color: var(--bad-ink); font-weight: 700; }
+.extra-links {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px;
+  border-radius: 18px; background: var(--surface); border: 1px solid var(--edge); margin-top: 12px;
+}
+.extra-links > span { font-size: 13px; font-weight: 700; color: var(--muted); margin-right: 4px; }
+details.cfg-adv.sub-sec.nas-fold {
+  margin-top: 10px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-2);
+}
+details.nas-fold > summary { gap: 10px; flex-wrap: wrap; }
+details.nas-fold > summary .nas-sum-title { font-size: 15px; font-weight: 700; color: var(--text); }
+details.nas-fold > summary .nas-sum-r { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+details.nas-fold.dirty > summary .nas-sum-title::after { content: ' · 未保存'; font-size: 12px; font-weight: 700; color: var(--warn-ink); }
+details.nas-fold .chk-card { background: var(--surface); border-color: var(--line); }
 @media (max-width: 599px) {
   .save-bar { padding: 10px; }
   .save-bar .sv-t { display: none; }
@@ -541,7 +575,7 @@ button.chip { min-height: 40px; padding: 0 14px; font-size: 14px; }
 @media (max-width: 440px) { .top .brand-ic { display: none; } .top { gap: 8px; } }
 @media (max-width: 359px) { .tab { font-size: 13px; } }
 .btn:active:not(:disabled), .ibtn:active:not(:disabled), .wan-btn:active:not(:disabled), .tab:active, .nav-i:active,
-.cfg-tab:active, .v-card:active, button.chip:active, .chip button:active, .node:active:not(:disabled),
+.cfg-tab:active, .v-card:active, button.chip:active, .chip button:active,
 .seg button:active:not(:disabled), .menu button:active:not(:disabled), .folder-list button:active,
 .sec-eye:active, details.cfg-adv > summary:active, details.trash > summary:active { transform: scale(.96); }
 
@@ -1556,12 +1590,12 @@ button.chip { min-height: 40px; padding: 0 14px; font-size: 14px; }
               </div>
             </div>
             <div class="cfg-grid">
-              <label class="field">首页默认主城市（可精确到区县）
-                <input class="inp" type="text" id="qwCity" maxlength="20" placeholder="北京">
+              <label class="field">首页默认主城市（支持全球城市如 北京 / Toronto）
+                <input class="inp" type="text" id="qwCity" maxlength="40" placeholder="北京 / Toronto">
               </label>
               <div class="field">天气详情页常驻切换城市（最多 8 个）
                 <div style="display:flex;gap:8px">
-                  <input class="inp" type="text" id="qwAddCityInp" maxlength="20" placeholder="输入城市名如 上海" style="min-height:44px">
+                  <input class="inp" type="text" id="qwAddCityInp" maxlength="40" placeholder="输入城市名如 上海 / Toronto" style="min-height:44px">
                   <button class="btn sm" type="button" id="qwAddCityBtn"><svg class="i s"><use href="#i-plus"/></svg>添加</button>
                 </div>
                 <div class="chips" id="qwExtraChips"></div>
@@ -1827,343 +1861,458 @@ button.chip { min-height: 40px; padding: 0 14px; font-size: 14px; }
 
         <!-- 5. 设备与系统 -->
         <div class="cfg-pane" id="cfgPane-extra" hidden>
-          <div class="card" id="cfgDevCard">
-            <div class="card-hd">
-              <h2>家里大屏显示、声音与蓝牙</h2>
-              <span class="pill" id="devOnlinePill"><i></i>读取中</span>
-            </div>
-            <div class="note" id="devMicWarnNote" hidden style="margin-top:10px">机身顶侧物理麦克风拨杆当前处于「关闭静音」位置，语音唤醒与可视对讲收音已硬件断开；拨回开启即可恢复。</div>
-            <div class="note" id="devShutterWarnNote" hidden style="margin-top:10px">机身顶侧物理摄像头隐私遮挡盖当前处于「关闭遮挡」位置，学习陪伴、拍照讲题与可视对讲画面已硬件遮挡；拨开镜头盖即可恢复。</div>
-            <div class="note" id="devDeskTimerBar" hidden style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-              <span id="devDeskTimerTxt"></span>
-              <button class="btn sm" type="button" id="btnStopDeskTimer">关闭桌面计时器</button>
-            </div>
-            <div class="cfg-grid">
-              <div class="field">
-                <div class="lbl-row">
-                  <span>屏幕亮度</span>
-                  <label class="chk" style="margin:0;min-height:36px"><input type="checkbox" id="devAutoBri" checked>环境光自动感光</label>
-                </div>
-                <div class="rng-row">
-                  <input type="range" id="devBri" min="0" max="100" value="80">
-                  <span class="rng-val" id="devBriVal">80%</span>
-                </div>
-              </div>
-              <div class="field">大屏外放主音量（不会发出提示音）
-                <div class="rng-row">
-                  <input type="range" id="devVol" min="0" max="100" value="60">
-                  <span class="rng-val" id="devVolVal">60%</span>
-                </div>
-              </div>
-            </div>
-
-            <div class="cfg-grid">
-              <div class="field">闹钟、倒计时与定时提醒专属音量
-                <div class="rng-row">
-                  <input type="range" id="devAlarmVol" min="0" max="100" value="70">
-                  <span class="rng-val" id="devAlarmVolVal">70%</span>
-                </div>
-              </div>
-              <div class="field">闹钟与定时提醒铃声（试听仅在当前网页播放，家里大屏不发声）
-                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                  <select class="sel" id="devAlarmTone" style="flex:1;min-width:140px"></select>
-                  <button class="btn sm tint" type="button" id="btnPreviewAlarmTone"><svg class="i s"><use href="#i-play"/></svg>试听铃声</button>
-                  <button class="btn sm" type="button" id="btnOpenAlarmMsgTab" onclick="go('msg')">去「闹钟留言」</button>
-                  <button class="btn sm" type="button" id="btnOpenCallTab" onclick="go('call')">去「可视对讲」</button>
-                  <button class="btn sm tint" type="button" id="btnJumpBackupCard">整机备份 / 恢复</button>
-                </div>
-              </div>
-            </div>
-
-            <div id="devAlarmsSec" hidden style="margin-top:10px">
-              <div class="lbl-row" style="flex-wrap:wrap">
-                <span class="muted small" id="devAlarmsHdr">当前在设闹钟与提醒</span>
-                <div style="display:flex;gap:8px;flex-wrap:wrap">
-                  <button class="btn sm bad" type="button" id="btnStopRingingAlarm" hidden>停止正在响铃</button>
-                  <button class="btn sm tint" type="button" id="btnSnoozeAlarm" hidden>贪睡 10 分钟</button>
-                  <button class="chip" type="button" id="btnClearMissedAlarms" hidden>清除漏响提示</button>
-                </div>
-              </div>
-              <div class="chips" id="devAlarmsList" style="margin-top:6px"></div>
-            </div>
-
-            <div class="cfg-grid">
-              <div class="field">空闲自动息屏（触摸或唤醒自动亮屏）
-                <div style="display:flex;align-items:center;gap:10px">
-                  <label class="chk-card" style="flex:1"><input type="checkbox" id="devScreenOffEn" checked>开启自动息屏</label>
-                  <select class="sel" id="devScreenOffMin" style="width:126px">
-                    <option value="1">1 分钟</option>
-                    <option value="3">3 分钟</option>
-                    <option value="5" selected>5 分钟</option>
-                    <option value="10">10 分钟</option>
-                    <option value="30">30 分钟</option>
-                  </select>
-                </div>
-              </div>
-              <div class="field">机身蓝牙音箱功能（手机可连 ThinkSmart 放歌）
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                  <label class="chk-card" style="flex:1"><input type="checkbox" id="devBtEn" checked>开启蓝牙音箱（关闭即断电省资源）</label>
-                  <button class="btn sm" type="button" id="btnOpenBtWindow">开放手机搜索配对</button>
-                </div>
-                <div class="chips" id="devBtDevsBox"></div>
-              </div>
-            </div>
-
-            <div class="act-bar">
-              <button class="btn solid sm" type="button" id="btnSaveDevice"><svg class="i s"><use href="#i-check"/></svg>保存并实时应用到大屏</button>
-              <button class="btn sm tint" type="button" id="btnWakeScreen" hidden><svg class="i s"><use href="#i-bolt"/></svg>点亮大屏背光</button>
-              <button class="btn sm bad" type="button" id="btnAbortVoice" hidden>打断大屏当前对话</button>
-              <span class="sv-d">有改动还没保存</span>
-            </div>
+          <div class="extra-subtabs" id="extraSubTabs" role="tablist" aria-label="设备与系统分组">
+            <button type="button" class="extra-sub on" data-esub="device" role="tab">大屏与声音</button>
+            <button type="button" class="extra-sub" data-esub="music" role="tab">音乐与曲库</button>
+            <button type="button" class="extra-sub" data-esub="system" role="tab">维护与更新</button>
+            <button type="button" class="extra-sub" data-esub="security" role="tab">安全与探针</button>
           </div>
 
-          <div class="card" id="cfgNzCard">
-            <div class="card-hd">
-              <h2>哪吒服务器监控探针</h2>
-              <span class="pill acc" id="nzSrvPill"><i></i>服务器监控</span>
-            </div>
-            <div class="cfg-grid">
-              <label class="field">哪吒面板地址（nezha_host）
-                <input class="inp" type="url" id="nzHost" placeholder="https://nezha.example.com" spellcheck="false">
-              </label>
-              <label class="field">连接 HTTP 代理地址（留空直连；默认走本机 Clash :7890）
-                <input class="inp" type="text" id="nzProxy" placeholder="http://127.0.0.1:7890" spellcheck="false">
-              </label>
-            </div>
-            <div class="act-bar">
-              <button class="btn solid sm" type="button" id="btnSaveExtra"><svg class="i s"><use href="#i-check"/></svg>保存探针设置</button>
-              <button class="btn sm tint" type="button" id="btnTestNezha"><svg class="i s"><use href="#i-bolt"/></svg>测试探针面板连通</button>
-              <span class="test-msg" id="resTestNezha"></span>
-              <span class="sv-d">有改动还没保存</span>
-            </div>
-          </div>
+          <div class="extra-sec" id="extraSec-device">
+            <div class="card" id="cfgDevCard">
+              <div class="card-hd">
+                <h2>家里大屏显示、声音与蓝牙</h2>
+                <span class="pill" id="devOnlinePill"><i></i>读取中</span>
+              </div>
+              <div class="note" id="devMicWarnNote" hidden style="margin-top:10px">机身顶侧物理麦克风拨杆当前处于「关闭静音」位置，语音唤醒与可视对讲收音已硬件断开；拨回开启即可恢复。</div>
+              <div class="note" id="devShutterWarnNote" hidden style="margin-top:10px">机身顶侧物理摄像头隐私遮挡盖当前处于「关闭遮挡」位置，学习陪伴、拍照讲题与可视对讲画面已硬件遮挡；拨开镜头盖即可恢复。</div>
+              <div class="note" id="devDeskTimerBar" hidden style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                <span id="devDeskTimerTxt"></span>
+                <button class="btn sm" type="button" id="btnStopDeskTimer">关闭桌面计时器</button>
+              </div>
 
-          <div class="card" id="cfgQqCard">
-            <div class="card-hd">
-              <h2>QQ 音乐大屏账号、音效与助眠叫醒</h2>
-              <span class="pill" id="qqStatePill"><i></i>检测中</span>
-            </div>
-            <div class="note" id="qqStateNote" style="margin-top:10px">正在读取大屏音乐服务状态…</div>
-            <div class="cfg-grid" id="qqQualityBox" style="margin-top:12px">
-              <label class="field">默认在线串流音质档位（会员推荐无损 FLAC）
-                <select class="sel" id="qqQualitySel">
-                  <option value="lossless">FLAC 无损音质（绿钻会员推荐）</option>
-                  <option value="hq">HQ 高品质（320kbps MP3）</option>
-                  <option value="standard">标准省流（128kbps）</option>
-                </select>
-              </label>
-              <label class="field">默认播放循环模式（play_mode）
-                <select class="sel" id="qqPlayModeSel">
-                  <option value="loop">列表循环（loop · 默认）</option>
-                  <option value="shuffle">随机播放（shuffle）</option>
-                  <option value="single">单曲循环（single）</option>
-                </select>
-              </label>
-              <label class="field">电台与有声书音效模式（radio_audio_mode）
-                <select class="sel" id="qqRadioModeSel">
-                  <option value="hifi">臻享增强（hifi · 音乐电台推荐）</option>
-                  <option value="voice">清澈人声（voice · 听新闻评书更清楚）</option>
-                  <option value="raw">原声直通（raw · 不加滤波）</option>
-                </select>
-              </label>
-              <label class="field">在线歌曲本地缓存上限（MB，10~500，默认 200）
-                <input class="inp" type="number" id="qqCacheMb" min="10" max="500" step="10" value="200">
-              </label>
-            </div>
-            <div class="cfg-grid" style="margin-top:10px;align-items:end">
-              <label class="chk-card"><input type="checkbox" id="qqWakeEn" checked>开启助眠后晨间温柔叫醒（轻音乐渐响唤醒）</label>
-              <label class="field">晨间叫醒时间（04:30 ~ 10:00，默认 06:30）
-                <input class="inp" type="time" id="qqWakeTime" min="04:30" max="10:00" value="06:30">
-              </label>
-            </div>
-            <div class="act-bar">
-              <button class="btn solid sm" type="button" id="btnSaveQqQuality"><svg class="i s"><use href="#i-check"/></svg>保存音质、音效与叫醒</button>
-              <button class="btn sm tint" type="button" id="btnQqQrLogin">QQ 扫码登录/续期</button>
-              <button class="btn sm" type="button" id="btnWxQrLogin">微信扫码登录</button>
-              <button class="btn sm" type="button" id="btnOpenSongsTab" onclick="go('songs')">去「本地歌曲」传歌</button>
-              <button class="btn sm bad" type="button" id="btnQqLogout" hidden>退出账号</button>
-              <span class="sv-d">有改动还没保存</span>
-            </div>
-            <div class="sub-sec" id="qqQrBox" hidden>
-              <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
-                <img id="qqQrImg" alt="登录二维码" style="width:148px;height:148px;border-radius:10px;background:#fff;padding:6px;border:1px solid var(--line)">
-                <div style="flex:1;min-width:180px">
-                  <div style="font-weight:700" id="qqQrStatus">请用手机扫码登录</div>
-                  <div class="muted small" style="margin-top:4px">扫码并在手机确认后，大屏会自动同步绿钻会员歌单与无损曲库权限。</div>
-                  <div class="act-bar" style="margin-top:10px">
-                    <button class="btn sm" type="button" id="btnCloseQqQr">关闭二维码</button>
+              <div class="dev-live-grid">
+                <div class="dev-live-tile">
+                  <div class="dev-live-hd">
+                    <b>屏幕亮度</b>
+                    <label class="chk" style="margin:0;min-height:32px;font-size:13px"><input type="checkbox" id="devAutoBri" checked>自动感光</label>
+                  </div>
+                  <div class="rng-row">
+                    <input type="range" id="devBri" min="0" max="100" value="80">
+                    <span class="rng-val" id="devBriVal">80%</span>
+                  </div>
+                  <div class="live-st" id="devBriLive">拖动滑块或切换自动感光即时生效</div>
+                </div>
+                <div class="dev-live-tile">
+                  <div class="dev-live-hd">
+                    <b>外放主音量</b>
+                    <span class="live-tag">即时生效</span>
+                  </div>
+                  <div class="rng-row">
+                    <input type="range" id="devVol" min="0" max="100" value="60">
+                    <span class="rng-val" id="devVolVal">60%</span>
+                  </div>
+                  <div class="live-st" id="devVolLive">拖动即调音量，静默不发提示音</div>
+                </div>
+                <div class="dev-live-tile">
+                  <div class="dev-live-hd">
+                    <b>闹钟专属音量</b>
+                    <span class="live-tag">即时生效</span>
+                  </div>
+                  <div class="rng-row">
+                    <input type="range" id="devAlarmVol" min="0" max="100" value="70">
+                    <span class="rng-val" id="devAlarmVolVal">70%</span>
+                  </div>
+                  <div class="live-st" id="devAlarmVolLive">闹钟、倒计时与定时提醒专用</div>
+                </div>
+              </div>
+
+              <div class="sub-sec">
+                <div class="cfg-grid" style="margin-top:0">
+                  <div class="field">闹钟与定时提醒铃声（试听仅在当前网页播放）
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                      <select class="sel" id="devAlarmTone" style="flex:1;min-width:140px"></select>
+                      <button class="btn sm tint" type="button" id="btnPreviewAlarmTone"><svg class="i s"><use href="#i-play"/></svg>试听铃声</button>
+                    </div>
+                  </div>
+                  <div class="field">空闲自动息屏（触摸或唤醒自动亮屏）
+                    <div style="display:flex;align-items:center;gap:10px">
+                      <label class="chk-card" style="flex:1"><input type="checkbox" id="devScreenOffEn" checked>开启自动息屏</label>
+                      <select class="sel" id="devScreenOffMin" style="width:126px">
+                        <option value="1">1 分钟</option>
+                        <option value="3">3 分钟</option>
+                        <option value="5" selected>5 分钟</option>
+                        <option value="10">10 分钟</option>
+                        <option value="30">30 分钟</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field" style="grid-column:1 / -1">机身蓝牙音箱功能（手机可连 ThinkSmart 放歌）
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                      <label class="chk-card" style="flex:1;min-width:220px"><input type="checkbox" id="devBtEn" checked>开启蓝牙音箱（关闭即断电省资源）</label>
+                      <button class="btn sm" type="button" id="btnOpenBtWindow">开放手机搜索配对</button>
+                    </div>
+                    <div class="chips" id="devBtDevsBox"></div>
                   </div>
                 </div>
+
+                <div id="devAlarmsSec" hidden style="margin-top:12px">
+                  <div class="lbl-row" style="flex-wrap:wrap">
+                    <span class="muted small" id="devAlarmsHdr">当前在设闹钟与提醒</span>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap">
+                      <button class="btn sm bad" type="button" id="btnStopRingingAlarm" hidden>停止正在响铃</button>
+                      <button class="btn sm tint" type="button" id="btnSnoozeAlarm" hidden>贪睡 10 分钟</button>
+                      <button class="chip" type="button" id="btnClearMissedAlarms" hidden>清除漏响提示</button>
+                    </div>
+                  </div>
+                  <div class="chips" id="devAlarmsList" style="margin-top:6px"></div>
+                </div>
+
+                <div class="act-bar">
+                  <button class="btn solid sm" type="button" id="btnSaveDevice"><svg class="i s"><use href="#i-check"/></svg>保存铃声、息屏与蓝牙</button>
+                  <button class="btn sm tint" type="button" id="btnWakeScreen" hidden><svg class="i s"><use href="#i-bolt"/></svg>点亮大屏背光</button>
+                  <button class="btn sm bad" type="button" id="btnAbortVoice" hidden>打断大屏当前对话</button>
+                  <span class="sv-d">有改动还没保存</span>
+                </div>
+              </div>
+
+              <div class="sub-sec">
+                <div class="field">系统时区（时间与地区 · 自动处理夏令时与闹钟，点右侧立即应用）
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:4px 0 8px">
+                    <span class="pill ok" id="devTzCur"><i></i>读取中</span>
+                    <span class="muted small" id="devTzNote"></span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <input class="inp" type="text" id="devTzFilter" maxlength="40" placeholder="搜索全球时区：城市 / 国家 / 时差（如 芝加哥 / Tokyo / 东八区 / UTC-5）" spellcheck="false" style="flex:1;min-width:170px;min-height:42px">
+                    <select class="sel" id="devTzSel" style="flex:1.4;min-width:210px;min-height:42px"></select>
+                    <button class="btn sm tint" type="button" id="btnApplyTz"><svg class="i s"><use href="#i-check"/></svg>应用时区</button>
+                  </div>
+                  <div class="muted small" style="margin-top:6px">下拉默认仅显示主要城市；其他城市或时差请直接在左侧搜索筛选。</div>
+                </div>
               </div>
             </div>
-            <div class="sub-sec" id="qqSubBox">
-              <div class="lbl-row" style="flex-wrap:wrap">
-                <h3>本地曲库 · NAS（OpenSubsonic / 群晖 Navidrome）</h3>
-                <span class="pill" id="subStatePill"><i></i>未开启</span>
+
+            <div class="extra-links">
+              <span>快捷入口</span>
+              <button class="btn sm" type="button" id="btnOpenAlarmMsgTab" onclick="go('msg')">去「闹钟留言」</button>
+              <button class="btn sm" type="button" id="btnOpenCallTab" onclick="go('call')">去「可视对讲」</button>
+              <button class="btn sm tint" type="button" id="btnJumpBackupCard">整机备份 / 恢复</button>
+            </div>
+          </div>
+
+          <div class="extra-sec" id="extraSec-music" hidden>
+            <div class="card" id="cfgQqCard">
+              <div class="card-hd">
+                <h2>QQ 音乐大屏账号、音效与助眠叫醒</h2>
+                <span class="pill" id="qqStatePill"><i></i>检测中</span>
               </div>
-              <div class="note" id="subStateNote" style="margin-top:8px">直连家里群晖 Navidrome / Gonic / OpenSubsonic 服务端，在大屏音乐页「本地曲库」直接展示高清封面、歌词与无损音质。</div>
-              <div class="cfg-grid" style="margin-top:10px">
-                <label class="chk-card"><input type="checkbox" id="subEnabled">启用 NAS 曲库（同步到大屏音乐页「本地曲库」与搜索）</label>
-                <label class="chk-card"><input type="checkbox" id="subRawStream" checked>无损原盘直出（format=raw，推荐）</label>
-                <label class="field">服务器地址（支持内网 IP 或 Tailscale/HTTPS 域名）
-                  <input class="inp" id="subUrl" placeholder="http://192.168.50.10:4533" autocomplete="off" spellcheck="false">
+              <div class="note" id="qqStateNote" style="margin-top:10px">正在读取大屏音乐服务状态…</div>
+              <div class="cfg-grid" id="qqQualityBox" style="margin-top:12px">
+                <label class="field">默认在线串流音质档位（会员推荐无损 FLAC）
+                  <select class="sel" id="qqQualitySel">
+                    <option value="lossless">FLAC 无损音质（绿钻会员推荐）</option>
+                    <option value="hq">HQ 高品质（320kbps MP3）</option>
+                    <option value="standard">标准省流（128kbps）</option>
+                  </select>
                 </label>
-                <label class="field">曲库显示名称
-                  <input class="inp" id="subName" maxlength="32" value="NAS音乐" placeholder="NAS音乐" autocomplete="off">
+                <label class="field">默认播放循环模式（play_mode）
+                  <select class="sel" id="qqPlayModeSel">
+                    <option value="loop">列表循环（loop · 默认）</option>
+                    <option value="shuffle">随机播放（shuffle）</option>
+                    <option value="single">单曲循环（single）</option>
+                  </select>
                 </label>
-                <label class="field">登录用户名
-                  <input class="inp" id="subUser" maxlength="128" placeholder="Navidrome 用户名" autocomplete="off" spellcheck="false">
+                <label class="field">电台与有声书音效模式（radio_audio_mode）
+                  <select class="sel" id="qqRadioModeSel">
+                    <option value="hifi">臻享增强（hifi · 音乐电台推荐）</option>
+                    <option value="voice">清澈人声（voice · 听新闻评书更清楚）</option>
+                    <option value="raw">原声直通（raw · 不加滤波）</option>
+                  </select>
                 </label>
-                <label class="field">登录密码（留空则保持已保存密码）
-                  <input class="inp" type="password" id="subPass" maxlength="128" placeholder="输入密码或留空保持不变" autocomplete="new-password">
+                <label class="field">在线歌曲本地缓存上限（MB，10~500，默认 200）
+                  <input class="inp" type="number" id="qqCacheMb" min="10" max="500" step="10" value="200">
+                </label>
+              </div>
+              <div class="cfg-grid" style="margin-top:10px;align-items:end">
+                <label class="chk-card"><input type="checkbox" id="qqWakeEn" checked>开启助眠后晨间温柔叫醒（轻音乐渐响唤醒）</label>
+                <label class="field">晨间叫醒时间（04:30 ~ 10:00，默认 06:30）
+                  <input class="inp" type="time" id="qqWakeTime" min="04:30" max="10:00" value="06:30">
                 </label>
               </div>
               <div class="act-bar">
-                <button class="btn sm tint" type="button" id="btnTestSubsonic">测试连接</button>
-                <button class="btn solid sm" type="button" id="btnSaveSubsonic"><svg class="i s"><use href="#i-check"/></svg>保存 NAS 曲库</button>
+                <button class="btn solid sm" type="button" id="btnSaveQqQuality"><svg class="i s"><use href="#i-check"/></svg>保存音质、音效与叫醒</button>
+                <button class="btn sm tint" type="button" id="btnQqQrLogin">QQ 扫码登录/续期</button>
+                <button class="btn sm" type="button" id="btnWxQrLogin">微信扫码登录</button>
+                <button class="btn sm" type="button" id="btnOpenSongsTab" onclick="go('songs')">去「本地歌曲」传歌</button>
+                <button class="btn sm bad" type="button" id="btnQqLogout" hidden>退出账号</button>
+                <span class="sv-d">有改动还没保存</span>
+              </div>
+              <div class="sub-sec" id="qqQrBox" hidden>
+                <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+                  <img id="qqQrImg" alt="登录二维码" style="width:148px;height:148px;border-radius:10px;background:#fff;padding:6px;border:1px solid var(--line)">
+                  <div style="flex:1;min-width:180px">
+                    <div style="font-weight:700" id="qqQrStatus">请用手机扫码登录</div>
+                    <div class="muted small" style="margin-top:4px">扫码并在手机确认后，大屏会自动同步绿钻会员歌单与无损曲库权限。</div>
+                    <div class="act-bar" style="margin-top:10px">
+                      <button class="btn sm" type="button" id="btnCloseQqQr">关闭二维码</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <details class="cfg-adv" style="margin-top:12px">
+                <summary><span>免扫码备用通道（QQ 号或 Cookie 直接绑定）</span><span class="muted small">点击展开</span></summary>
+                <div class="field">粘贴 QQ 号或包含 qm_keyst 的 y.qq.com Cookie 直接绑定
+                  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                    <div class="sec-wrap" style="flex:1;min-width:200px">
+                      <input class="inp" type="password" id="qqBindInp" autocomplete="off" placeholder="输入 5~20 位 QQ 号或完整 Cookie" spellcheck="false">
+                      <button class="sec-eye" type="button" data-eye="qqBindInp" aria-label="显示或隐藏输入"><svg class="i s"><use href="#i-eye"/></svg></button>
+                    </div>
+                    <button class="btn sm" type="button" id="btnQqBind">直接绑定</button>
+                  </div>
+                </div>
+              </details>
+              <div class="sub-sec">
+                <div class="lbl-row" style="flex-wrap:wrap">
+                  <h3>私有云与局域网曲库（可各自独立启用，点击展开配置）</h3>
+                </div>
+                <details class="cfg-adv sub-sec nas-fold" id="qqSubBox">
+                  <summary>
+                    <span class="nas-sum-title">NAS 音乐 · OpenSubsonic / Navidrome / Gonic</span>
+                    <span class="nas-sum-r"><span class="pill" id="subStatePill"><i></i>未开启</span></span>
+                  </summary>
+                  <div class="note" id="subStateNote" style="margin-top:8px">支持 OpenSubsonic（Navidrome / Gonic / Jellyfin），与飞牛音乐、SMB 共享可同时独立启用并分别显示。</div>
+                  <div class="chk-grid" style="margin-top:10px;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))">
+                    <label class="chk-card"><input type="checkbox" id="subEnabled">启用 NAS 音乐（同步到大屏「曲库」与搜索）</label>
+                    <label class="chk-card" id="subRawWrap"><input type="checkbox" id="subRawStream" checked>无损原盘直出（format=raw，推荐）</label>
+                  </div>
+                  <div class="cfg-grid sub-cfg-grid" style="margin-top:10px">
+                    <label class="field">曲库显示名称
+                      <input class="inp" id="subName" maxlength="32" value="NAS音乐" placeholder="NAS音乐" autocomplete="off">
+                    </label>
+                    <label class="field">服务器地址（如 http://192.168.1.10:4533）
+                      <input class="inp" id="subUrl" placeholder="http://" autocomplete="off" spellcheck="false">
+                    </label>
+                    <label class="field">登录用户名
+                      <input class="inp" id="subUser" maxlength="128" placeholder="Navidrome 用户名" autocomplete="off" spellcheck="false">
+                    </label>
+                    <label class="field">登录密码（留空保持不变）
+                      <input class="inp" type="password" id="subPass" maxlength="128" placeholder="输入密码或留空保持不变" autocomplete="new-password">
+                    </label>
+                  </div>
+                  <div class="act-bar">
+                    <button class="btn sm tint" type="button" id="btnTestSubsonic">测试连接</button>
+                    <button class="btn solid sm" type="button" id="btnSaveSubsonic"><svg class="i s"><use href="#i-check"/></svg>保存 NAS 音乐</button>
+                    <span class="sv-d">有改动还没保存</span>
+                  </div>
+                </details>
+                <details class="cfg-adv sub-sec nas-fold" id="qqFnBox">
+                  <summary>
+                    <span class="nas-sum-title">飞牛音乐（fnOS Music 原生直连）</span>
+                    <span class="nas-sum-r"><span class="pill" id="fnStatePill"><i></i>未开启</span></span>
+                  </summary>
+                  <div class="note" id="fnStateNote" style="margin-top:8px">直连飞牛私有云官方「飞牛音乐」，支持歌单、专辑、收藏红心、LRC 歌词与音频流。</div>
+                  <div class="chk-grid" style="margin-top:10px;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))">
+                    <label class="chk-card"><input type="checkbox" id="fnEnabled">启用飞牛音乐（大屏「曲库」独立显示）</label>
+                  </div>
+                  <div class="cfg-grid sub-cfg-grid" style="margin-top:10px">
+                    <label class="field">曲库显示名称
+                      <input class="inp" id="fnName" maxlength="32" value="飞牛音乐" placeholder="飞牛音乐" autocomplete="off">
+                    </label>
+                    <label class="field">飞牛服务器地址（如 http://192.168.1.10:5666）
+                      <input class="inp" id="fnUrl" placeholder="http://" autocomplete="off" spellcheck="false">
+                    </label>
+                    <label class="field">飞牛账号用户名
+                      <input class="inp" id="fnUser" maxlength="128" placeholder="飞牛 fnOS 用户名" autocomplete="off" spellcheck="false">
+                    </label>
+                    <label class="field">飞牛账号密码（留空保持不变）
+                      <input class="inp" type="password" id="fnPass" maxlength="128" placeholder="输入密码或留空保持不变" autocomplete="new-password">
+                    </label>
+                  </div>
+                  <div class="act-bar">
+                    <button class="btn sm tint" type="button" id="btnTestFnmusic">测试连接</button>
+                    <button class="btn solid sm" type="button" id="btnSaveFnmusic"><svg class="i s"><use href="#i-check"/></svg>保存飞牛音乐</button>
+                    <span class="sv-d">有改动还没保存</span>
+                  </div>
+                </details>
+                <details class="cfg-adv sub-sec nas-fold" id="qqSmbBox">
+                  <summary>
+                    <span class="nas-sum-title">SMB 局域网共享文件夹</span>
+                    <span class="nas-sum-r"><span class="pill" id="smbStatePill"><i></i>未开启</span></span>
+                  </summary>
+                  <div class="note" id="smbStateNote" style="margin-top:8px">无需系统挂载，纯用户态直接浏览局域网 Windows / NAS 共享目录与内嵌封面、LRC 歌词。</div>
+                  <div class="chk-grid" style="margin-top:10px;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))">
+                    <label class="chk-card"><input type="checkbox" id="smbEnabled">启用 SMB 共享（大屏「曲库」独立显示）</label>
+                  </div>
+                  <div class="cfg-grid sub-cfg-grid" style="margin-top:10px">
+                    <label class="field">曲库显示名称
+                      <input class="inp" id="smbName" maxlength="32" value="SMB共享" placeholder="SMB共享" autocomplete="off">
+                    </label>
+                    <label class="field">SMB 共享地址（如 smb://192.168.1.10/music）
+                      <input class="inp" id="smbUrl" placeholder="smb://" autocomplete="off" spellcheck="false">
+                    </label>
+                    <label class="field">SMB 用户名（匿名共享可留空）
+                      <input class="inp" id="smbUser" maxlength="128" placeholder="可选，匿名共享可留空" autocomplete="off" spellcheck="false">
+                    </label>
+                    <label class="field">SMB 密码（匿名共享可留空）
+                      <input class="inp" type="password" id="smbPass" maxlength="128" placeholder="可选，匿名共享可留空" autocomplete="new-password">
+                    </label>
+                  </div>
+                  <div class="act-bar">
+                    <button class="btn sm tint" type="button" id="btnTestSmb">测试连接</button>
+                    <button class="btn solid sm" type="button" id="btnSaveSmb"><svg class="i s"><use href="#i-check"/></svg>保存 SMB 共享</button>
+                    <span class="sv-d">有改动还没保存</span>
+                  </div>
+                </details>
+              </div>
+              <div class="sub-sec" id="qqSleepBox">
+                <div class="lbl-row" style="flex-wrap:wrap">
+                  <h3>睡前助眠白噪音远程启停（自动切轻柔音量，明早自动恢复日常音量）</h3>
+                  <span class="muted small" id="qqSleepStatusNote">当前未开启助眠会话</span>
+                </div>
+                <div class="cfg-grid three" style="margin-top:8px">
+                  <label class="field">助眠环境音 / 混响配方
+                    <select class="sel" id="qqSleepSoundSel"></select>
+                  </label>
+                  <label class="field">播放时长
+                    <select class="sel" id="qqSleepDurSel">
+                      <option value="30">30 分钟</option>
+                      <option value="45" selected>45 分钟（推荐）</option>
+                      <option value="60">60 分钟</option>
+                      <option value="90">90 分钟</option>
+                      <option value="night">整夜播放（明早自动停）</option>
+                    </select>
+                  </label>
+                  <label class="field">助眠专属轻柔音量（5~60%，默认 25%）
+                    <input class="inp" type="number" id="qqSleepVolInp" min="5" max="60" step="5" value="25">
+                  </label>
+                </div>
+                <div class="act-bar">
+                  <button class="btn sm tint" type="button" id="btnStartQqSleep">启动大屏助眠轻音</button>
+                  <button class="btn sm" type="button" id="btnExtendQqSleep" hidden>延长 30 分钟</button>
+                  <button class="btn sm" type="button" id="btnDimQqSleep" hidden>立即熄灭背光</button>
+                  <button class="btn sm bad" type="button" id="btnStopQqSleep" hidden>停止助眠并恢复音量</button>
+                </div>
               </div>
             </div>
-            <div class="sub-sec" id="qqSleepBox">
-              <div class="lbl-row" style="flex-wrap:wrap">
-                <h3>睡前助眠白噪音远程启停（自动切轻柔音量，明早自动恢复日常音量）</h3>
-                <span class="muted small" id="qqSleepStatusNote">当前未开启助眠会话</span>
+          </div>
+
+          <div class="extra-sec" id="extraSec-system" hidden>
+            <div class="card" id="cfgSysUpdCard">
+              <div class="card-hd">
+                <h2>系统维护与服务热控</h2>
+                <span class="pill" id="sysHealthPill"><i></i>检测中</span>
               </div>
-              <div class="cfg-grid three" style="margin-top:8px">
-                <label class="field">助眠环境音 / 混响配方
-                  <select class="sel" id="qqSleepSoundSel"></select>
+              <p class="muted small" style="margin:6px 0 0">联想 View × 小智 终端服务维护：支持热重载配置、平滑重启语音服务或安全重启整机。</p>
+              <div class="stats" id="sysHwStats" hidden>
+                <div class="stat"><span>机身存储剩余</span><b id="hwDiskFree">—</b></div>
+                <div class="stat"><span>可用运行内存</span><b id="hwMemAvail">—</b></div>
+                <div class="stat"><span>处理器温度</span><b id="hwCpuTemp">—</b></div>
+                <div class="stat"><span>连续运行时长</span><b id="hwUptime">—</b></div>
+              </div>
+              <div class="sub-sec" id="sysStorageBox" hidden style="margin-top:12px">
+                <div class="lbl-row" style="flex-wrap:wrap">
+                  <h3 style="margin:0">eMMC 机身存储构成与备份自动轮转护盘</h3>
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <span class="pill" id="sysStoragePill"><i></i>正常</span>
+                    <button class="btn sm" type="button" id="btnStorageCleanup">清理旧备份与缓存</button>
+                  </div>
+                </div>
+                <div class="note warn" id="sysDiskLowWarn" hidden style="margin:8px 0 0">机身剩余可用存储已低于 800 MB 警戒线！建议点击右上角「清理旧备份与缓存」或在歌曲管理中移出大体积无损音频。</div>
+                <div class="disk-bar" id="sysDiskBar"></div>
+                <div class="disk-leg" id="sysDiskLegend"></div>
+              </div>
+              <div class="note" id="sysUpdNote" style="margin-top:10px">正在读取机身客户端与语音中枢状态…</div>
+              <div class="chips" id="hubEnvChecksBox" hidden style="margin-top:8px"></div>
+              <div class="act-bar">
+                <button class="btn sm tint" type="button" id="btnReloadHubSvc"><svg class="i s"><use href="#i-refresh"/></svg>热重载小智网关配置</button>
+                <button class="btn sm" type="button" id="btnRestartClientSvc">平滑重启语音客户端</button>
+                <button class="btn sm" type="button" id="btnRestartHubSvc">平滑重启语音网关</button>
+                <button class="btn sm bad" type="button" id="btnRebootDevice">整机安全重启</button>
+              </div>
+            </div>
+
+            <div class="card" id="cfgOtaCard">
+              <div class="card-hd">
+                <h2>GitHub 在线更新（稳定版）</h2>
+                <span class="pill" id="otaStatusPill"><i></i>读取中</span>
+              </div>
+              <p class="muted small" style="margin:6px 0 0">仅跟踪 GitHub 正式发布的稳定版 Release，更新前自动创建增量备份并保留用户配置与数据，健康自检失败自动回滚。</p>
+              <div class="note" style="margin-top:10px">
+                <div class="ota-ver" id="otaVerTxt">正在读取更新状态…</div>
+                <div class="ota-msg" id="otaMsgTxt"></div>
+                <div class="ota-err" id="otaErrTxt" hidden></div>
+                <div class="ota-bar" id="otaBarWrap" hidden><i id="otaBarFill" style="width:0%"></i></div>
+                <div class="ota-notes" id="otaNotesBox" hidden></div>
+                <div class="ota-logs" id="otaLogsBox" hidden></div>
+              </div>
+              <div class="act-bar">
+                <button class="btn solid sm" type="button" id="btnOtaCheck">检查更新</button>
+                <button class="btn tint sm" type="button" id="btnOtaApply" hidden>立即更新</button>
+              </div>
+              <details class="cfg-adv" style="margin-top:12px">
+                <summary><span>更新策略与历史回滚快照</span><span class="muted small">自动更新 / 代理 / 快照</span></summary>
+                <div class="cfg-grid" style="margin-top:0">
+                  <label class="field">正式发布仓库
+                    <input class="inp" id="otaRepoInp" value="fubin0478/thinksmart-view" readonly>
+                  </label>
+                  <label class="field">凌晨 03:30 后空闲自动更新
+                    <select class="sel" id="otaAutoSel">
+                      <option value="0">关闭（手动检查后更新，默认）</option>
+                      <option value="1">开启（播放、通话和专注等活动结束后检查）</option>
+                    </select>
+                  </label>
+                  <label class="field">优先尝试本机代理（127.0.0.1:7890）
+                    <select class="sel" id="otaProxySel">
+                      <option value="1">开启（代理失败后尝试直连 GitHub）</option>
+                      <option value="0">关闭（直连 GitHub）</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="act-bar">
+                  <button class="btn sm" type="button" id="btnOtaSaveCfg">保存更新设置</button>
+                </div>
+                <div class="sub-sec">
+                  <div class="muted small">历史回滚快照（最多保留 3 份，安装异常时自动回滚）</div>
+                  <div class="ota-bk-list" id="otaBkList"><div class="muted small">暂无回滚快照</div></div>
+                </div>
+              </details>
+            </div>
+
+            <div class="card" id="cfgBackupCard">
+              <div class="card-hd">
+                <h2>整机配置备份导出与恢复</h2>
+                <span class="pill ok" id="backupFmtPill"><i></i>安全校验</span>
+              </div>
+              <p class="muted small" style="margin:6px 0 0">「导出脱敏配置包」不含 API Key、密码和 QQ 登录态，适合分享或留档；「导出完整迁移备份」含密钥与对话数据库，适合整机换机迁移；恢复前自动留存旧配置。</p>
+              <div class="note" id="backupInfoNote" style="margin-top:10px">正在统计可备份配置与数据…</div>
+              <div class="act-bar">
+                <button class="btn solid sm" type="button" id="btnExportSanitized">导出脱敏配置包</button>
+                <button class="btn sm tint" type="button" id="btnExportFull">导出完整迁移备份</button>
+                <button class="btn sm" type="button" id="btnImportBackup">从备份包恢复</button>
+                <input type="file" id="backupFileInp" accept=".tar.gz,.tgz,application/gzip" hidden>
+              </div>
+            </div>
+          </div>
+
+          <div class="extra-sec" id="extraSec-security" hidden>
+            <div class="card" id="cfgPwCard">
+              <div class="card-hd">
+                <h2>访问安全与后台账号</h2>
+                <span class="pill" id="cfgPwPill"><i></i>读取中</span>
+              </div>
+              <div id="cfgPwBody" style="margin-top:10px"></div>
+            </div>
+
+            <div class="card" id="cfgNzCard">
+              <div class="card-hd">
+                <h2>哪吒服务器监控探针</h2>
+                <span class="pill acc" id="nzSrvPill"><i></i>服务器监控</span>
+              </div>
+              <div class="cfg-grid">
+                <label class="field">哪吒面板地址（nezha_host）
+                  <input class="inp" type="url" id="nzHost" placeholder="https://nezha.example.com" spellcheck="false">
                 </label>
-                <label class="field">播放时长
-                  <select class="sel" id="qqSleepDurSel">
-                    <option value="30">30 分钟</option>
-                    <option value="45" selected>45 分钟（推荐）</option>
-                    <option value="60">60 分钟</option>
-                    <option value="90">90 分钟</option>
-                    <option value="night">整夜播放（明早自动停）</option>
-                  </select>
-                </label>
-                <label class="field">助眠专属轻柔音量（5~60%，默认 25%）
-                  <input class="inp" type="number" id="qqSleepVolInp" min="5" max="60" step="5" value="25">
+                <label class="field">连接 HTTP 代理地址（留空直连；默认走本机 Clash :7890）
+                  <input class="inp" type="text" id="nzProxy" placeholder="http://127.0.0.1:7890" spellcheck="false">
                 </label>
               </div>
               <div class="act-bar">
-                <button class="btn sm tint" type="button" id="btnStartQqSleep">启动大屏助眠轻音</button>
-                <button class="btn sm" type="button" id="btnExtendQqSleep" hidden>延长 30 分钟</button>
-                <button class="btn sm" type="button" id="btnDimQqSleep" hidden>立即熄灭背光</button>
-                <button class="btn sm bad" type="button" id="btnStopQqSleep" hidden>停止助眠并恢复音量</button>
+                <button class="btn solid sm" type="button" id="btnSaveExtra"><svg class="i s"><use href="#i-check"/></svg>保存探针设置</button>
+                <button class="btn sm tint" type="button" id="btnTestNezha"><svg class="i s"><use href="#i-bolt"/></svg>测试探针面板连通</button>
+                <span class="test-msg" id="resTestNezha"></span>
+                <span class="sv-d">有改动还没保存</span>
               </div>
             </div>
-            <div class="sub-sec">
-              <div class="field">免扫码备用通道（粘贴 QQ 号或包含 qm_keyst 的 y.qq.com Cookie 直接绑定）
-                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                  <div class="sec-wrap" style="flex:1;min-width:200px">
-                    <input class="inp" type="password" id="qqBindInp" autocomplete="off" placeholder="输入 5~20 位 QQ 号或完整 Cookie" spellcheck="false">
-                    <button class="sec-eye" type="button" data-eye="qqBindInp" aria-label="显示或隐藏输入"><svg class="i s"><use href="#i-eye"/></svg></button>
-                  </div>
-                  <button class="btn sm" type="button" id="btnQqBind">直接绑定</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="card" id="cfgOtaCard">
-            <div class="card-hd">
-              <h2>GitHub 在线更新（稳定版）</h2>
-              <span class="pill" id="otaStatusPill"><i></i>读取中</span>
-            </div>
-            <p class="muted small" style="margin:6px 0 0">仅跟踪 GitHub 正式发布的稳定版 Release，更新前自动创建增量备份并保留用户配置与数据，健康自检失败自动回滚。</p>
-            <div class="note" style="margin-top:10px">
-              <div class="ota-ver" id="otaVerTxt">正在读取更新状态…</div>
-              <div class="ota-msg" id="otaMsgTxt"></div>
-              <div class="ota-err" id="otaErrTxt" hidden></div>
-              <div class="ota-bar" id="otaBarWrap" hidden><i id="otaBarFill" style="width:0%"></i></div>
-              <div class="ota-notes" id="otaNotesBox" hidden></div>
-              <div class="ota-logs" id="otaLogsBox" hidden></div>
-            </div>
-            <div class="act-bar">
-              <button class="btn solid sm" type="button" id="btnOtaCheck">检查更新</button>
-              <button class="btn tint sm" type="button" id="btnOtaApply" hidden>立即更新</button>
-            </div>
-            <div class="cfg-grid" style="margin-top:12px">
-              <label class="field">正式发布仓库
-                <input class="inp" id="otaRepoInp" value="fubin0478/thinksmart-view" readonly>
-              </label>
-              <label class="field">凌晨 03:30 后空闲自动更新
-                <select class="sel" id="otaAutoSel">
-                  <option value="0">关闭（手动检查后更新，默认）</option>
-                  <option value="1">开启（播放、通话和专注等活动结束后检查）</option>
-                </select>
-              </label>
-              <label class="field">优先尝试本机代理（127.0.0.1:7890）
-                <select class="sel" id="otaProxySel">
-                  <option value="1">开启（代理失败后尝试直连 GitHub）</option>
-                  <option value="0">关闭（直连 GitHub）</option>
-                </select>
-              </label>
-            </div>
-            <div class="act-bar">
-              <button class="btn sm" type="button" id="btnOtaSaveCfg">保存更新设置</button>
-            </div>
-            <div class="sub-sec">
-              <div class="muted small">历史回滚快照（最多保留 3 份，安装异常时自动回滚）</div>
-              <div class="ota-bk-list" id="otaBkList"><div class="muted small">暂无回滚快照</div></div>
-            </div>
-          </div>
-
-          <div class="card" id="cfgBackupCard">
-            <div class="card-hd">
-              <h2>整机配置备份导出与恢复</h2>
-              <span class="pill ok" id="backupFmtPill"><i></i>安全校验</span>
-            </div>
-            <p class="muted small" style="margin:6px 0 0">「导出脱敏配置包」不含 API Key、密码和 QQ 登录态，适合分享或留档；「导出完整迁移备份」含密钥与对话数据库，适合整机换机迁移；恢复前自动留存旧配置。</p>
-            <div class="note" id="backupInfoNote" style="margin-top:10px">正在统计可备份配置与数据…</div>
-            <div class="act-bar">
-              <button class="btn solid sm" type="button" id="btnExportSanitized">导出脱敏配置包</button>
-              <button class="btn sm tint" type="button" id="btnExportFull">导出完整迁移备份</button>
-              <button class="btn sm" type="button" id="btnImportBackup">从备份包恢复</button>
-              <input type="file" id="backupFileInp" accept=".tar.gz,.tgz,application/gzip" hidden>
-            </div>
-          </div>
-
-          <div class="card" id="cfgSysUpdCard">
-            <div class="card-hd">
-              <h2>系统维护与服务热控</h2>
-              <span class="pill" id="sysHealthPill"><i></i>检测中</span>
-            </div>
-            <p class="muted small" style="margin:6px 0 0">联想 View × 小智 终端服务维护：支持热重载配置、平滑重启语音服务或安全重启整机。</p>
-            <div class="stats" id="sysHwStats" hidden>
-              <div class="stat"><span>机身存储剩余</span><b id="hwDiskFree">—</b></div>
-              <div class="stat"><span>可用运行内存</span><b id="hwMemAvail">—</b></div>
-              <div class="stat"><span>处理器温度</span><b id="hwCpuTemp">—</b></div>
-              <div class="stat"><span>连续运行时长</span><b id="hwUptime">—</b></div>
-            </div>
-            <div class="sub-sec" id="sysStorageBox" hidden style="margin-top:12px">
-              <div class="lbl-row" style="flex-wrap:wrap">
-                <h3 style="margin:0">eMMC 机身存储构成与备份自动轮转护盘</h3>
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                  <span class="pill" id="sysStoragePill"><i></i>正常</span>
-                  <button class="btn sm" type="button" id="btnStorageCleanup">清理旧备份与缓存</button>
-                </div>
-              </div>
-              <div class="note warn" id="sysDiskLowWarn" hidden style="margin:8px 0 0">机身剩余可用存储已低于 800 MB 警戒线！建议点击右上角「清理旧备份与缓存」或在歌曲管理中移出大体积无损音频。</div>
-              <div class="disk-bar" id="sysDiskBar"></div>
-              <div class="disk-leg" id="sysDiskLegend"></div>
-            </div>
-            <div class="note" id="sysUpdNote" style="margin-top:10px">正在读取机身客户端与语音中枢状态…</div>
-            <div class="chips" id="hubEnvChecksBox" hidden style="margin-top:8px"></div>
-            <div class="act-bar">
-              <button class="btn sm tint" type="button" id="btnReloadHubSvc"><svg class="i s"><use href="#i-refresh"/></svg>热重载小智网关配置</button>
-              <button class="btn sm" type="button" id="btnRestartClientSvc">平滑重启语音客户端</button>
-              <button class="btn sm" type="button" id="btnRestartHubSvc">平滑重启语音网关</button>
-              <button class="btn sm bad" type="button" id="btnRebootDevice">整机安全重启</button>
-            </div>
-          </div>
-
-          <div class="card" id="cfgPwCard">
-            <div class="card-hd">
-              <h2>访问安全与后台账号</h2>
-              <span class="pill" id="cfgPwPill"><i></i>读取中</span>
-            </div>
-            <div id="cfgPwBody" style="margin-top:10px"></div>
           </div>
         </div>
 
@@ -2195,78 +2344,8 @@ button.chip { min-height: 40px; padding: 0 14px; font-size: 14px; }
 
         <!-- 6. Clash 代理 -->
         <div class="cfg-pane" id="cfgPane-clash" hidden>
-          <div id="clashMain">
-            <div class="card">
-              <div class="card-hd"><h2>Clash</h2><span class="pill" id="clState"><i></i>读取中</span></div>
-              <div class="route" id="clRoute">&nbsp;</div>
-              <div class="mode-row">
-                <div class="seg" id="modeSeg">
-                  <button type="button" data-mode="rule">规则</button>
-                  <button type="button" data-mode="global">全局</button>
-                  <button type="button" data-mode="direct">直连</button>
-                </div>
-                <span class="mode-hint" id="modeHint"></span>
-              </div>
-              <div class="stats">
-                <div class="stat"><span>下载</span><b id="stDown">—</b></div>
-                <div class="stat"><span>上传</span><b id="stUp">—</b></div>
-                <div class="stat"><span>连接</span><b id="stConn">—</b></div>
-                <div class="stat"><span>累计</span><b id="stTotal">—</b></div>
-              </div>
-              <div class="sheet-acts" style="margin-top:12px">
-                <button class="btn sm" type="button" id="closeConns">断开全部连接</button>
-                <button class="btn sm" type="button" id="flushClashCache">清 DNS / FakeIP 缓存</button>
-                <button class="btn sm" type="button" id="updClashGeo">更新 Geo 数据库</button>
-                <button class="btn sm" type="button" id="reloadClashCfg">重载配置</button>
-                <button class="btn sm" type="button" id="openFull"><svg class="i s"><use href="#i-gauge"/></svg>完整面板</button>
-              </div>
-              <div class="cfg-grid three" style="margin-top:12px;align-items:end">
-                <div class="field">Clash DNS 解析实测（排查域名分流或 FakeIP）
-                  <div style="display:flex;gap:8px">
-                    <input class="inp" type="text" id="clashDnsHost" placeholder="输入域名如 www.google.com" spellcheck="false" value="www.google.com">
-                    <button class="btn sm tint" type="button" id="btnTestClashDns"><svg class="i s"><use href="#i-bolt"/></svg>查询</button>
-                  </div>
-                  <span class="test-msg" id="resClashDns"></span>
-                </div>
-                <label class="field">内核运行日志级别（log-level）
-                  <select class="sel" id="clashLogLevel">
-                    <option value="info">info（标准默认）</option>
-                    <option value="warning">warning（仅警告与错误）</option>
-                    <option value="error">error（仅错误）</option>
-                    <option value="debug">debug（排障详细日志）</option>
-                    <option value="silent">silent（静默省资源）</option>
-                  </select>
-                </label>
-                <label class="field">进程匹配模式（find-process-mode）
-                  <select class="sel" id="clashFindProc">
-                    <option value="strict">strict（严格精准 · 默认）</option>
-                    <option value="always">always（全量识别进程）</option>
-                    <option value="off">off（关闭省 CPU）</option>
-                  </select>
-                </label>
-              </div>
-              <div class="cfg-grid" style="margin-top:10px">
-                <label class="chk-card"><input type="checkbox" id="clashTcpConc">TCP 并发优选连接（tcp-concurrent）</label>
-                <label class="chk-card"><input type="checkbox" id="clashUniDelay">统一握手延迟测速（unified-delay）</label>
-                <label class="chk-card"><input type="checkbox" id="clashSniffing">TLS / HTTP 域名嗅探（sniffing）</label>
-                <label class="chk-card"><input type="checkbox" id="clashIpv6">允许 IPv6 流量代理（ipv6）</label>
-              </div>
-            </div>
-            <div id="groupCards"></div>
-            <div class="card" id="proxyProvCard" hidden>
-              <div class="card-hd"><h2>机场节点订阅</h2><span class="sub" id="proxyProvSub"></span><button class="btn sm" type="button" id="updProxyProvs">更新订阅</button></div>
-            </div>
-            <div class="card">
-              <div class="card-hd"><h2>规则集</h2><span class="sub" id="ruleSub"></span><button class="btn sm" type="button" id="updRules">全部更新</button></div>
-              <div class="note">规则集决定哪些网站直连、哪些走代理，平时会自动更新。改节点只影响设备上需要走代理的功能（比如小智联网搜索），远程打开这个后台不受影响。</div>
-            </div>
-          </div>
+          <div class="note warn" id="clashDownNote" hidden></div>
           <div id="clashFull" hidden>
-            <div class="fullpanel-bar">
-              <button class="btn sm" type="button" id="closeFull"><svg class="i s"><use href="#i-back"/></svg>返回设置</button>
-              <b>完整面板（MetaCubeXD）</b>
-              <a class="btn sm ghost" href="clash-ui/" target="_blank" rel="noopener"><svg class="i s"><use href="#i-ext"/></svg>新窗口</a>
-            </div>
             <div class="frame-box" id="fb-clash"></div>
           </div>
         </div>
@@ -2442,6 +2521,35 @@ function armTap(btn, label, fn) {
 
 /* ---------------- 深浅色（和手机页共用同一套记忆） ---------------- */
 const darkMq = matchMedia('(prefers-color-scheme: dark)');
+const CLASH_LIGHT_THEME = 'cmyk', CLASH_DARK_THEME = 'night';
+function clashThemeFor(pref) {
+  return (pref === 'dark' || (pref === 'auto' && darkMq.matches)) ? CLASH_DARK_THEME : CLASH_LIGHT_THEME;
+}
+function syncClashThemeStorage(pref) {
+  const t = clashThemeFor(pref);
+  try {
+    localStorage.setItem('autoSwitchTheme', 'false');
+    localStorage.setItem('favDayTheme', CLASH_LIGHT_THEME);
+    localStorage.setItem('favNightTheme', CLASH_DARK_THEME);
+    localStorage.setItem('theme', t);
+  } catch (e) {}
+  return t;
+}
+function pushClashTheme(pref) {
+  const t = syncClashThemeStorage(pref);
+  const box = $('fb-clash');
+  const f = box ? box.querySelector('iframe') : null;
+  if (!f) return;
+  try {
+    const w = f.contentWindow;
+    if (w && typeof w.tsSetTheme === 'function') { w.tsSetTheme(pref); return; }
+    const d = f.contentDocument;
+    if (d && d.documentElement) {
+      d.documentElement.setAttribute('data-theme', t);
+      d.documentElement.style.colorScheme = t === CLASH_DARK_THEME ? 'dark' : 'light';
+    }
+  } catch (e) {}
+}
 function themePref() { try { const t = localStorage.getItem('ts-theme'); return t === 'light' || t === 'dark' ? t : 'auto'; } catch (e) { return 'auto'; } }
 function applyTheme(pref) {
   if (pref === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = pref;
@@ -2455,6 +2563,7 @@ function applyTheme(pref) {
   const lbl = '深浅色：' + (pref === 'light' ? '浅色' : pref === 'dark' ? '深色' : '跟随系统');
   for (const id of ['themeBtn', 'themeBtnSide']) { const b = $(id); b.innerHTML = ico(icon); b.setAttribute('aria-label', lbl); b.title = lbl; }
   for (const f of Object.values(frames)) pushTheme(f.el, pref);
+  pushClashTheme(pref);
 }
 function pushTheme(iframe, pref) {
   try {
@@ -2531,11 +2640,6 @@ function show(id) {
   }
   if (id !== 'call') { try { localStorage.setItem('ts-last-view', id); } catch (e) {} }
   const prev = cur;
-  if (id === 'cfg' && prev === 'cfg' && !$('clashFull').hidden) {
-    closeClashFull();
-    loadClash(true);
-    return;
-  }
   cur = id;
   const v = VIEWS.find(x => x.id === id);
   document.querySelectorAll('[data-view]').forEach(s => { s.hidden = s.dataset.view !== id; });
@@ -2580,9 +2684,20 @@ function leaveView(id) {
 function syncTopbar() {
   const h = $('topbar').getBoundingClientRect().height;
   if (h > 20) document.documentElement.style.setProperty('--tb', Math.round(h) + 'px');
+  const ct = $('cfgTabs');
+  if (ct && !ct.hidden) {
+    const ch = ct.getBoundingClientRect().height;
+    if (ch > 20) document.documentElement.style.setProperty('--ctabs', Math.round(ch) + 'px');
+  }
 }
 window.addEventListener('resize', syncTopbar);
-if (typeof ResizeObserver === 'function') { try { new ResizeObserver(syncTopbar).observe($('topbar')); } catch (e) {} }
+if (typeof ResizeObserver === 'function') {
+  try {
+    const ro = new ResizeObserver(syncTopbar);
+    ro.observe($('topbar'));
+    if ($('cfgTabs')) ro.observe($('cfgTabs'));
+  } catch (e) {}
+}
 window.addEventListener('hashchange', () => loggedIn && show(location.hash.slice(1)));
 
 /* ---------------- 嵌入的手机页 ---------------- */
@@ -2800,7 +2915,7 @@ $('libTabs').addEventListener('click', e => {
 });
 
 /* 选择模式：点歌名勾选，可以全选；下面一条操作栏一直跟着 */
-function selectedFiles() { return tabFiles(lib.tab).filter(f => lib.sel.has(keyOf(f))); }
+function selectedFiles() { return lib.files.filter(f => lib.sel.has(keyOf(f))); }
 function setSelecting(on) {
   lib.selecting = on;
   lib.sel.clear();
@@ -2820,8 +2935,12 @@ function syncSelBar() {
   $('selAll').textContent = allOn ? '全不选' : (lib.q.trim() ? '全选搜到的' : '全选');
   $('selPlay').hidden = false;
   $('selImport').hidden = lib.tab !== 'usb';
-  for (const id of ['selPlay', 'selImport', 'selDel']) $(id).disabled = !n;
+  const usbRo = lib.tab === 'usb' && !(songsCache && songsCache.roots && songsCache.roots.usb && songsCache.roots.usb.writable);
+  $('selPlay').disabled = !n;
+  $('selImport').disabled = !n;
   const del = $('selDel');
+  del.disabled = !n || usbRo;
+  del.title = usbRo ? 'U 盘为只读，无法删除' : '';
   if (del.dataset.armed === '1') { del.dataset.armed = ''; del.classList.remove('armed'); clearTimeout(del._armT); }
   del.innerHTML = `${ico('trash', 's')}删除${n ? ' ' + n + ' 首' : ''}`;
 }
@@ -2833,6 +2952,8 @@ $('selAll').addEventListener('click', () => {
   renderLib();
 });
 $('selDel').addEventListener('click', e => {
+  const usbRo = lib.tab === 'usb' && !(songsCache && songsCache.roots && songsCache.roots.usb && songsCache.roots.usb.writable);
+  if (usbRo) return;
   const sel = selectedFiles();
   if (!sel.length) return;
   armTap(e.currentTarget, `${ico('trash', 's')}再点一次，删除 ${sel.length} 首`, () => deleteSongs(sel));
@@ -3163,7 +3284,7 @@ libCard.addEventListener('drop', async e => {
   addFiles(out, entries.some(en => en.isDirectory));
 });
 function addFiles(list, fromDir) {
-  if (!songsCache) return;
+  if (!songsCache) { toast('正在读取曲库，请稍后再试'); return; }
   const exts = songsCache.exts || [];
   const skipped = [], files = [];
   const have = fromDir ? localSongSet() : null;
@@ -3175,6 +3296,7 @@ function addFiles(list, fromDir) {
     if (file.size > songsCache.max_upload) { skipped.push(file.name + '（超过 1 GB）'); continue; }
     if (have && have.has(file.name + ':' + file.size)) { dupCnt++; continue; }
     if (file.size > 0) files.push(file);
+    else skipped.push(file.name + '（空文件）');
   }
   if (skipped.length) toast(`这些不是能播放的歌，没有传：${skipped.slice(0, 3).join('、')}${skipped.length > 3 ? ` 等 ${skipped.length} 个` : ''}`);
   if (!files.length) {
@@ -3223,7 +3345,14 @@ function startUpload(q) {
     clearTimeout(stallT);
     let j = null;
     try { j = JSON.parse(xhr.responseText); } catch (e) {}
-    if (xhr.status === 401) { q.state = 'fail'; q.msg = '需要重新登录'; showLogin(); }
+    if (xhr.status === 401) {
+      q.state = 'fail'; q.msg = '需要重新登录';
+      for (const item of queue) if (item.state === 'wait') { item.state = 'fail'; item.msg = '需要重新登录'; }
+      q.xhr = null;
+      showLogin();
+      renderQueue();
+      return;
+    }
     else if (xhr.status >= 200 && xhr.status < 300 && j && j.ok) { q.state = 'done'; q.sent = q.file.size; q.msg = j.renamed ? `本机已有同名的，存成了 ${j.name}` : ''; }
     else { q.state = 'fail'; q.msg = (j && j.error) || `没传成功（${xhr.status}）`; }
     finishUpload(q);
@@ -3237,6 +3366,7 @@ let reloadT = 0;
 function finishUpload(q) {
   q.xhr = null;
   renderQueue();
+  if (!loggedIn) return;
   pumpQueue();
   const more = queue.some(x => x.state === 'up' || x.state === 'wait');
   clearTimeout(reloadT);
@@ -3346,343 +3476,77 @@ async function loadNowPlaying() {
     $('npPrev').disabled = $('npNext').disabled = !!j.live;
   } catch (e) { $('npCard').hidden = true; }
 }
+let npCtlBusy = false;
 async function npCtl(action) {
+  if (npCtlBusy) return;
+  npCtlBusy = true;
   try { await api('api/music/control', { method: 'POST', json: { action } }); setTimeout(loadNowPlaying, 600); }
   catch (e) { toast(e.message); }
+  finally { npCtlBusy = false; }
 }
 $('npToggle').addEventListener('click', () => npCtl(npState && npState.playing ? 'pause' : 'resume'));
 $('npPrev').addEventListener('click', () => npCtl('prev'));
 $('npNext').addEventListener('click', () => npCtl('next'));
 
 /* ---------------- Clash ---------------- */
-const MODE_NAME = { rule: '规则模式', global: '全局模式', direct: '直连模式' };
-const MODE_HINT = { rule: '国内网站直连，国外的走代理（推荐）', global: '所有连接都走选中的节点', direct: '全部不走代理' };
-const GROUP_TYPES = ['Selector', 'Fallback', 'URLTest', 'LoadBalance', 'Relay'];
-const TEST_URL = 'https://www.gstatic.com/generate_204';
-const clash = { cfg: null, P: {}, last: null, connT: 0, pxT: 0, testing: {} };
-function lastDelay(p) { const h = p && p.history; return h && h.length ? Number(h[h.length - 1].delay) || 0 : null; }
-function latCls(d) { return d == null ? '' : d === 0 ? 'bad' : d < 300 ? 'ok' : d < 800 ? 'warn' : 'bad'; }
-function latTxt(d) { return d == null ? '—' : d === 0 ? '超时' : d + ' ms'; }
-function routeChain(P, mode) {
-  const m = String(mode || '').toLowerCase();
-  if (m === 'direct') return ['直连'];
-  let start = m === 'global' ? 'GLOBAL' : (P['节点选择'] ? '节点选择' : Object.keys(P).find(k => P[k].type === 'Selector' && k !== 'GLOBAL'));
-  const chain = [];
-  let n = start;
-  for (let i = 0; i < 6 && n && P[n]; i++) { chain.push(n); if (!GROUP_TYPES.includes(P[n].type) || !P[n].now) break; n = P[n].now; }
-  if (n && !P[n] && n !== chain[chain.length - 1]) chain.push(n);
-  return chain;
-}
-function clashStopTimers() { clearInterval(clash.connT); clash.connT = 0; clearInterval(clash.pxT); clash.pxT = 0; clash.last = null; }
+let clashProbeSeq = 0, clashHideT = 0;
+function clashStopTimers() { clashProbeSeq++; clearTimeout(clashHideT); clashHideT = 0; }
 function isClashOn() { return cur === 'cfg' && cfgUi.tab === 'clash' && $('clashFull').hidden; }
 function closeClashFull() {
-  const f = $('fb-clash').querySelector('iframe');
+  clashProbeSeq++;
+  const box = $('fb-clash');
+  const f = box ? box.querySelector('iframe') : null;
   if (f) { try { f.src = 'about:blank'; } catch (e) {} f.remove(); }
-  $('fb-clash').innerHTML = '';
+  if (box) box.innerHTML = '';
   $('clashFull').hidden = true;
-  $('clashMain').hidden = false;
-  $('cfgTabs').hidden = false;
-  document.querySelector('[data-view="cfg"]').classList.remove('frame');
+  if ($('clashDownNote')) $('clashDownNote').hidden = true;
+  document.querySelector('[data-view="cfg"]')?.classList.remove('clash-mode');
 }
-function clashEnter() { loadClash(true); }
-function clashLeave() { clashStopTimers(); closeClashFull(); }
-async function loadClash(first) {
-  try {
-    const [ver, cfg, px] = await Promise.all([api('api/clash/version').catch(() => ({})), api('api/clash/configs'), api('api/clash/proxies')]);
-    clash.cfg = cfg; clash.P = px.proxies || {};
-    $('clState').className = 'pill ok';
-    $('clState').innerHTML = `<i></i>运行中${ver.version ? ' · ' + esc(ver.version) : ''}`;
-    renderClash();
-    if (first && loggedIn && isClashOn()) { loadRules(); loadProxyProviders(); pollConns(); }
-  } catch (e) {
-    $('clState').className = 'pill bad';
-    $('clState').innerHTML = `<i></i>${esc(e.message)}`;
-    $('groupCards').innerHTML = '';
-  }
-}
-function renderClash() {
-  const P = clash.P, mode = String(clash.cfg.mode || 'rule').toLowerCase();
-  $('modeSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
-  $('modeHint').textContent = MODE_HINT[mode] || '';
-  const lv = String(clash.cfg['log-level'] || 'info').toLowerCase();
-  if (['info', 'warning', 'error', 'debug', 'silent'].includes(lv)) $('clashLogLevel').value = lv;
-  const fp = String(clash.cfg['find-process-mode'] || 'strict').toLowerCase();
-  if (['strict', 'always', 'off'].includes(fp)) $('clashFindProc').value = fp;
-  $('clashTcpConc').checked = !!clash.cfg['tcp-concurrent'];
-  $('clashUniDelay').checked = !!clash.cfg['unified-delay'];
-  $('clashSniffing').checked = !!clash.cfg.sniffing;
-  $('clashIpv6').checked = !!clash.cfg.ipv6;
-  const chain = routeChain(P, mode);
-  const last = chain.length ? P[chain[chain.length - 1]] : null;
-  const noLat = last && ['Direct', 'Reject', 'RejectDrop', 'Pass'].includes(last.type);
-  const d = (last && !noLat) ? lastDelay(last) : null;
-  $('clRoute').innerHTML = chain.length ? `现在走：${chain.map((c, i) => i === chain.length - 1 ? `<b>${esc(c)}</b>` : esc(c)).join(' → ')}${d != null ? ` · <span class="lat ${latCls(d)}">${latTxt(d)}</span>` : ''}` : '&nbsp;';
-  const names = Object.keys(P).filter(k => GROUP_TYPES.includes(P[k].type) && (k !== 'GLOBAL' || mode === 'global') && !P[k].hidden);
-  const order = n => n === '节点选择' ? 0 : n === 'GLOBAL' ? 1 : P[n].type === 'Selector' ? 2 : 3;
-  names.sort((a, b) => order(a) - order(b));
-  const main = names.filter(n => order(n) <= 2 && !['全球直连', '广告拦截'].includes(n));
-  const more = names.filter(n => !main.includes(n));
-  let h = main.map(n => groupCard(n, false)).join('');
-  if (more.length) h += `<details class="card trash"><summary><h2>更多分组</h2><span class="sub muted small">${more.length} 个</span>${ico('chev', 's chev')}</summary>${more.map(n => groupCard(n, true)).join('')}</details>`;
-  $('groupCards').innerHTML = h;
-}
-function groupCard(name, inner) {
-  const g = clash.P[name];
-  const sel = g.type === 'Selector';
-  const typeTxt = { Selector: '手动选择', Fallback: '自动：按顺序用第一个能用的', URLTest: '自动：选最快的', LoadBalance: '自动：轮流使用', Relay: '链式' }[g.type] || g.type;
-  const nodes = (g.all || []).map(n => {
-    const p = clash.P[n];
-    const isGroup = p && GROUP_TYPES.includes(p.type);
-    let d = p ? lastDelay(p) : null;
-    if (d == null && isGroup && p.now && clash.P[p.now]) d = lastDelay(clash.P[p.now]);
-    const sub = isGroup ? `分组 · 现在：${p.now || '—'}` : (p ? p.type : '');
-    return `<button class="node${g.now === n ? ' on' : ''}" type="button" data-g="${esc(name)}" data-n="${esc(n)}" ${sel ? '' : 'disabled'}>
-      <span class="nm">${esc(n === 'DIRECT' ? '直连（DIRECT）' : n === 'REJECT' ? '拦截（REJECT）' : n)}<small>${esc(sub)}</small></span>
-      ${n === 'DIRECT' || n === 'REJECT' || n === 'REJECT-DROP' || n === 'PASS' ? '' : `<span class="lat ${latCls(d)}"${sel ? ` data-ndelay="${esc(n)}" title="点此单独测速该节点"` : ''}>${latTxt(d)}</span>`}</button>`;
-  }).join('');
-  return `<div class="${inner ? '' : 'card'}" style="${inner ? 'margin-top:14px' : ''}">
-    <div class="card-hd"><h2>${esc(name)}</h2><span class="sub">${esc(typeTxt)}</span>
-      <button class="btn sm" type="button" data-test="${esc(name)}" ${clash.testing[name] ? 'disabled' : ''}>${ico('bolt', 's')}${clash.testing[name] ? '测速中…' : '测速'}</button></div>
-    <div class="nodes">${nodes}</div></div>`;
-}
-async function testSingleNode(nd, badgeEl) {
-  if (!nd || clash.testing['node:' + nd]) return;
-  clash.testing['node:' + nd] = true;
-  if (badgeEl) badgeEl.textContent = '测速…';
-  try {
-    const j = await api(`api/clash/proxies/${encodeURIComponent(nd)}/delay?url=${encodeURIComponent(TEST_URL)}&timeout=5000`, { timeout: 8000 });
-    const ms = Number(j.delay) || 0;
-    if (clash.P[nd]) clash.P[nd].history = [{ delay: ms }];
-    toast(`「${nd}」延迟：${ms ? ms + ' ms' : '超时'}`);
-  } catch (e) {
-    if (clash.P[nd]) clash.P[nd].history = [{ delay: 0 }];
-    toast(`「${nd}」测速超时或不可达`);
-  } finally {
-    delete clash.testing['node:' + nd];
-    if (loggedIn && isClashOn()) renderClash();
-  }
-}
-$('groupCards').addEventListener('click', async e => {
-  const dl = e.target.closest('[data-ndelay]');
-  if (dl) { e.stopPropagation(); testSingleNode(dl.dataset.ndelay, dl); return; }
-  const t = e.target.closest('[data-test]');
-  if (t) { testGroup(t.dataset.test); return; }
-  const b = e.target.closest('.node');
-  if (!b || b.disabled || b.classList.contains('on')) return;
-  const g = b.dataset.g, n = b.dataset.n;
-  try {
-    await api('api/clash/proxies/' + encodeURIComponent(g), { method: 'PUT', json: { name: n } });
-    toast(`「${g}」改为：${n}`);
-    await loadClash(false);
-  } catch (err) { toast(err.message); }
-});
-async function testGroup(name) {
-  clash.testing[name] = true; renderClash();
-  try { await api(`api/clash/group/${encodeURIComponent(name)}/delay?url=${encodeURIComponent(TEST_URL)}&timeout=5000`, { timeout: 30000 }); }
-  catch (e) { toast('测速：' + e.message); }
-  delete clash.testing[name];
-  if (loggedIn && isClashOn()) await loadClash(false);
-}
-$('modeSeg').addEventListener('click', async e => {
-  const b = e.target.closest('[data-mode]');
-  if (!b || b.classList.contains('on')) return;
-  try { await api('api/clash/configs', { method: 'PATCH', json: { mode: b.dataset.mode } }); toast('已切到' + MODE_NAME[b.dataset.mode]); await loadClash(false); }
-  catch (err) { toast(err.message); }
-});
-async function pollConns() {
-  clearInterval(clash.connT);
-  const tick = async () => {
-    if (!isClashOn() || document.hidden || clash.connBusy) return;
-    clash.connBusy = true;
-    try {
-      const j = await api('api/clash/connections', { timeout: 8000 });
-      const now = performance.now();
-      const c = Array.isArray(j.connections) ? j.connections.length : 0;
-      $('stConn').textContent = c + ' 个';
-      $('stTotal').textContent = fmtSize((j.downloadTotal || 0) + (j.uploadTotal || 0));
-      if (clash.last) {
-        const dt = (now - clash.last.t) / 1000;
-        $('stDown').textContent = fmtSpeed(Math.max(0, (j.downloadTotal - clash.last.d) / dt));
-        $('stUp').textContent = fmtSpeed(Math.max(0, (j.uploadTotal - clash.last.u) / dt));
-      }
-      clash.last = { t: now, d: j.downloadTotal || 0, u: j.uploadTotal || 0 };
-    } catch (e) {} finally { clash.connBusy = false; }
-  };
-  tick();
-  clash.connT = setInterval(tick, 2000);
-  clearInterval(clash.pxT);
-  clash.pxT = setInterval(() => { if (isClashOn() && !document.hidden && !Object.keys(clash.testing).length) loadClash(false); }, 15000);
-}
-function parseIsoMs(s) {
-  if (!s) return 0;
-  return Date.parse(String(s).replace(/(\.\d{3})\d+/, '$1')) || 0;
-}
-async function loadRules() {
-  try {
-    const j = await api('api/clash/providers/rules');
-    const list = Object.values(j.providers || {});
-    const newest = list.reduce((a, p) => Math.max(a, parseIsoMs(p.updatedAt)), 0);
-    $('ruleSub').textContent = list.length ? `${list.length} 个${newest ? ' · 最近更新 ' + ago(newest / 1000) : ''}` : '没有规则集';
-    $('updRules').disabled = !list.length;
-    clash.rules = list.map(p => p.name);
-  } catch (e) { $('ruleSub').textContent = ''; }
-}
-$('updRules').addEventListener('click', async e => {
-  const b = e.currentTarget, all = (clash.rules || []).slice();
-  if (!all.length) return;
-  b.disabled = true;
-  let ok = 0, done = 0, idx = 0;
-  b.textContent = `更新中 0/${all.length}…`;
-  const worker = async () => {
-    while (idx < all.length) {
-      const n = all[idx++];
-      try { await api('api/clash/providers/rules/' + encodeURIComponent(n), { method: 'PUT', timeout: 45000 }); ok++; } catch (err) {}
-      done++;
-      b.textContent = `更新中 ${done}/${all.length}…`;
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(3, all.length) }, worker));
-  b.disabled = false; b.textContent = '全部更新';
-  toast(`规则集更新了 ${ok}/${all.length} 个`);
-  loadRules();
-});
-$('closeConns').addEventListener('click', e => armTap(e.currentTarget, '再点一次断开', async () => {
-  try { await api('api/clash/connections', { method: 'DELETE' }); toast('已断开全部连接，正在用的功能会自动重连'); } catch (err) { toast(err.message); }
-}));
-$('flushClashCache').addEventListener('click', async e => {
-  const b = e.currentTarget; b.disabled = true;
-  try {
-    await Promise.allSettled([
-      api('api/clash/cache/fakeip/flush', { method: 'POST', json: {} }),
-      api('api/clash/cache/dns/flush', { method: 'POST', json: {} }),
-    ]);
-    toast('已清理 Clash DNS 与 FakeIP 缓存');
-  } catch (err) { toast(err.message); }
-  finally { b.disabled = false; }
-});
-$('updClashGeo').addEventListener('click', async e => {
-  const b = e.currentTarget, orig = b.textContent;
-  b.disabled = true; b.textContent = '更新中…';
-  try {
-    await api('api/clash/upgrade/geo', { method: 'POST', json: {}, timeout: 45000 });
-    toast('Clash GeoIP / GeoSite 数据库已更新');
-  } catch (err) { toast(err.message); }
-  finally { b.disabled = false; b.textContent = orig; }
-});
-$('reloadClashCfg').addEventListener('click', e => armTap(e.currentTarget, '再点一次重载', async () => {
-  try {
-    await api('api/clash/configs', { method: 'PUT', json: {} });
-    toast('已重新加载 Clash 配置文件');
-    await loadClash(true);
-  } catch (err) { toast(err.message); }
-}));
-$('clashLogLevel').addEventListener('change', async () => {
-  const lv = $('clashLogLevel').value;
-  try {
-    await api('api/clash/configs', { method: 'PATCH', json: { 'log-level': lv } });
-    if (clash.cfg) clash.cfg['log-level'] = lv;
-    toast('Clash 日志级别已切换为 ' + lv);
-  } catch (err) { toast(err.message); }
-});
-$('clashFindProc').addEventListener('change', async () => {
-  const fp = $('clashFindProc').value;
-  try {
-    await api('api/clash/configs', { method: 'PATCH', json: { 'find-process-mode': fp } });
-    if (clash.cfg) clash.cfg['find-process-mode'] = fp;
-    toast('Clash 进程匹配模式已切换为 ' + fp);
-  } catch (err) { toast(err.message); }
-});
-for (const [elId, cfgKey, lbl] of [
-  ['clashTcpConc', 'tcp-concurrent', 'TCP 并发优选'],
-  ['clashUniDelay', 'unified-delay', '统一握手延迟测速'],
-  ['clashSniffing', 'sniffing', 'TLS / HTTP 域名嗅探'],
-  ['clashIpv6', 'ipv6', 'IPv6 流量代理'],
-]) {
-  $(elId).addEventListener('change', async e => {
-    const val = !!e.currentTarget.checked;
-    try {
-      await api('api/clash/configs', { method: 'PATCH', json: { [cfgKey]: val } });
-      if (clash.cfg) clash.cfg[cfgKey] = val;
-      toast(`${lbl}已${val ? '开启' : '关闭'}`);
-    } catch (err) {
-      e.currentTarget.checked = !val;
-      toast(err.message);
-    }
+function checkClashBackend(seq) {
+  const note = $('clashDownNote');
+  api('api/clash/version', { timeout: 6000 }).then(() => {
+    if (seq === clashProbeSeq && note) note.hidden = true;
+  }).catch(e => {
+    if (seq !== clashProbeSeq || cur !== 'cfg' || cfgUi.tab !== 'clash' || !note) return;
+    note.textContent = 'Clash (mihomo) 当前未响应：' + (e.message || '未在运行') + '，可到「功能插件」检查开关或点右上角刷新重试。';
+    note.hidden = false;
   });
 }
-async function runClashDnsTest() {
-  const host = $('clashDnsHost').value.trim().replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
-  if (!host) { toast('请输入要查询的域名'); return; }
-  const btn = $('btnTestClashDns');
-  btn.disabled = true;
-  setTestMsg('resClashDns', '正在解析…', '');
-  const t0 = performance.now();
-  try {
-    const j = await api(`api/clash/dns/query?name=${encodeURIComponent(host)}&type=A`, { timeout: 10000 });
-    const ms = Math.round(performance.now() - t0);
-    const ans = Array.isArray(j.Answer) ? j.Answer : [];
-    const ips = ans.filter(a => a && a.type === 1 && a.data).map(a => a.data);
-    const all = ips.length ? ips : ans.map(a => a && a.data).filter(Boolean);
-    if (all.length) {
-      setTestMsg('resClashDns', `✓ ${all.slice(0, 3).join(', ')}（${ms} ms）`, 'ok');
-    } else {
-      setTestMsg('resClashDns', `✕ 未解析到记录（Status=${j.Status != null ? j.Status : '—'} · ${ms} ms）`, 'bad');
-    }
-  } catch (err) {
-    setTestMsg('resClashDns', '✕ ' + err.message, 'bad');
-  } finally { btn.disabled = false; }
-}
-$('btnTestClashDns').addEventListener('click', runClashDnsTest);
-$('clashDnsHost').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); runClashDnsTest(); } });
-async function loadProxyProviders() {
-  try {
-    const j = await api('api/clash/providers/proxies');
-    const list = Object.values(j.providers || {}).filter(p => p && p.vehicleType && p.vehicleType !== 'Compatible');
-    $('proxyProvCard').hidden = !list.length;
-    if (!list.length) { clash.proxyProvs = []; return; }
-    const newest = list.reduce((a, p) => Math.max(a, parseIsoMs(p.updatedAt)), 0);
-    $('proxyProvSub').textContent = `${list.length} 个订阅${newest ? ' · 最近更新 ' + ago(newest / 1000) : ''}`;
-    clash.proxyProvs = list.map(p => p.name);
-  } catch (e) { $('proxyProvCard').hidden = true; }
-}
-$('updProxyProvs').addEventListener('click', async e => {
-  const b = e.currentTarget, all = (clash.proxyProvs || []).slice();
-  if (!all.length) return;
-  b.disabled = true; b.textContent = '更新中…';
-  let ok = 0;
-  for (const n of all) {
-    try { await api('api/clash/providers/proxies/' + encodeURIComponent(n), { method: 'PUT', timeout: 45000 }); ok++; } catch (err) {}
-  }
-  b.disabled = false; b.textContent = '更新订阅';
-  toast(`节点订阅已更新 ${ok}/${all.length} 个`);
-  await loadClash(true);
-});
-$('openFull').addEventListener('click', async () => {
+function openClashFull() {
+  const seq = ++clashProbeSeq;
+  const viewEl = document.querySelector('[data-view="cfg"]');
+  if (viewEl) viewEl.classList.add('clash-mode');
+  if ($('clashDownNote')) $('clashDownNote').hidden = true;
+  $('clashFull').hidden = false;
   const box = $('fb-clash');
+  syncClashThemeStorage(themePref());
   if (!box.querySelector('iframe')) {
-    try { await api('api/clash/version'); } catch (e) { return; }
-  }
-  clashStopTimers();
-  $('cfgTabs').hidden = true;
-  document.querySelector('[data-view="cfg"]').classList.add('frame');
-  $('clashMain').hidden = true; $('clashFull').hidden = false;
-  if (!box.querySelector('iframe')) {
-    box.innerHTML = `<div class="frame-wait"><div><div class="spin"></div>正在打开完整面板…</div></div>`;
+    box.innerHTML = `<div class="frame-wait"><div><div class="spin"></div>正在打开 Clash 面板…</div></div>`;
     const el = document.createElement('iframe');
     el.title = 'Clash 完整面板';
-    el.addEventListener('load', () => { const w = box.querySelector('.frame-wait'); if (w) w.classList.add('gone'); });
+    el.addEventListener('load', () => {
+      const w = box.querySelector('.frame-wait');
+      if (w) w.classList.add('gone');
+      pushClashTheme(themePref());
+    });
     el.src = 'clash-ui/';
     box.appendChild(el);
+  } else {
+    pushClashTheme(themePref());
   }
+  checkClashBackend(seq);
   requestAnimationFrame(syncTopbar);
-});
-$('closeFull').addEventListener('click', () => { closeClashFull(); loadClash(true); });
+}
+function clashEnter() { openClashFull(); }
+function clashLeave() { clashStopTimers(); closeClashFull(); }
 
 /* ---------------- 设置（统一配置中心） ---------------- */
 const CFG_TABS = ['llm', 'voice', 'apis', 'study', 'plugins', 'clash', 'extra'];
+const EXTRA_SUBS = ['device', 'music', 'system', 'security'];
 let cfgState = null;
 const cfgUi = {
   tab: 'llm',
+  extraSub: 'device',
   vendor: 'deepseek',
   tutTarget: 'tutFast',
   tts: 'EdgeTTS',
@@ -3713,6 +3577,7 @@ const cfgUi = {
 
 
 function stopQqQrPoll() {
+  cfgUi.qqQrSeq = (cfgUi.qqQrSeq || 0) + 1;
   if (cfgUi.qqQrTimer) {
     clearTimeout(cfgUi.qqQrTimer);
     cfgUi.qqQrTimer = null;
@@ -3802,6 +3667,33 @@ $('cfgTabs').addEventListener('click', e => {
   if (b && b.dataset.ctab !== cfgUi.tab) switchCfgTab(b.dataset.ctab, false);
 });
 
+function switchExtraSub(sub) {
+  if (!EXTRA_SUBS.includes(sub)) sub = 'device';
+  cfgUi.extraSub = sub;
+  try { sessionStorage.setItem('adm-extra-sub', sub); } catch (e) {}
+  $('extraSubTabs')?.querySelectorAll('[data-esub]').forEach(x => x.classList.toggle('on', x.dataset.esub === sub));
+  for (const k of EXTRA_SUBS) {
+    const sec = $('extraSec-' + k);
+    if (sec) sec.hidden = k !== sub;
+  }
+  if (sub !== 'music') {
+    stopQqQrPoll();
+    if ($('qqQrBox')) $('qqQrBox').hidden = true;
+  }
+  if (cur === 'cfg' && cfgUi.tab === 'extra' && sub === 'system') {
+    loadBackupInfo();
+    loadOta(true);
+  }
+}
+try {
+  const savedEsub = sessionStorage.getItem('adm-extra-sub');
+  if (savedEsub && EXTRA_SUBS.includes(savedEsub)) switchExtraSub(savedEsub);
+} catch (e) {}
+$('extraSubTabs')?.addEventListener('click', e => {
+  const b = e.target.closest('[data-esub]');
+  if (b && b.dataset.esub !== cfgUi.extraSub) switchExtraSub(b.dataset.esub);
+});
+
 async function loadSettings() {
   try {
     const j = await api('api/settings');
@@ -3830,13 +3722,20 @@ async function loadSettings() {
 /* 2026-11-21 Claude：设置页记住哪些分组改了还没保存——自动刷新不冲掉、保存栏吸底提示、导航上有小点 */
 const cfgDirty = new Set();
 let qwJwtDirty = false;
-const CFG_GROUP_NAMES = { llm: '大模型', memory: '长期记忆', voice: '语音', failover: '主备容灾线路', apis: '天气与搜索', study: '学习视觉', device: '大屏显示与声音', nezha: '探针', qqmusic: '音乐音质' };
+const CFG_GROUP_NAMES = {
+  llm: '大模型', memory: '长期记忆', voice: '语音', failover: '主备容灾线路',
+  apis: '天气与搜索', study: '学习视觉', device: '大屏显示与声音', nezha: '探针',
+  qqmusic: '音乐音质', nas_subsonic: 'NAS 音乐', nas_fnmusic: '飞牛音乐', nas_smb: 'SMB 共享',
+};
 function cfgGroupOf(el) {
   if (!el || !el.closest || el.closest('#cfgPwCard') || el.closest('#cfgSysUpdCard') || el.closest('#cfgOtaCard') || el.closest('#cfgBackupCard') || el.closest('#qwJwtBox')) return '';
   if (el.closest('#cfgMemCard')) return 'memory';
   if (el.closest('#cfgFailoverCard')) return 'failover';
   if (el.closest('#cfgDevCard')) return 'device';
   if (el.closest('#cfgNzCard')) return 'nezha';
+  if (el.closest('#qqSubBox')) return 'nas_subsonic';
+  if (el.closest('#qqFnBox')) return 'nas_fnmusic';
+  if (el.closest('#qqSmbBox')) return 'nas_smb';
   if (el.closest('#cfgQqCard')) return 'qqmusic';
   const p = el.closest('.cfg-pane');
   const k = p ? p.id.replace('cfgPane-', '') : '';
@@ -3845,7 +3744,7 @@ function cfgGroupOf(el) {
 function cfgDirtyNames() { return [...cfgDirty].map(g => CFG_GROUP_NAMES[g] || g).join('、'); }
 function syncCfgDirty() {
   const tabDirty = k => k === 'extra'
-    ? (cfgDirty.has('device') || cfgDirty.has('nezha') || cfgDirty.has('qqmusic'))
+    ? (cfgDirty.has('device') || cfgDirty.has('nezha') || cfgDirty.has('qqmusic') || cfgDirty.has('nas_subsonic') || cfgDirty.has('nas_fnmusic') || cfgDirty.has('nas_smb'))
     : (k === 'llm' ? (cfgDirty.has('llm') || cfgDirty.has('memory'))
       : (k === 'voice' ? (cfgDirty.has('voice') || cfgDirty.has('failover')) : cfgDirty.has(k)));
   document.querySelectorAll('#cfgTabs [data-ctab]').forEach(b => b.classList.toggle('dirty', tabDirty(b.dataset.ctab)));
@@ -3853,10 +3752,18 @@ function syncCfgDirty() {
     const g = cfgGroupOf(b);
     b.classList.toggle('dirty', g === 'llm' ? (cfgDirty.has('llm') || cfgDirty.has('memory')) : cfgDirty.has(g));
   });
-  for (const [id, g] of [['cfgMemCard', 'memory'], ['cfgFailoverCard', 'failover'], ['cfgDevCard', 'device'], ['cfgNzCard', 'nezha'], ['cfgQqCard', 'qqmusic']]) {
+  for (const [id, g] of [
+    ['cfgMemCard', 'memory'], ['cfgFailoverCard', 'failover'], ['cfgDevCard', 'device'],
+    ['cfgNzCard', 'nezha'], ['cfgQqCard', 'qqmusic'],
+    ['qqSubBox', 'nas_subsonic'], ['qqFnBox', 'nas_fnmusic'], ['qqSmbBox', 'nas_smb'],
+  ]) {
     const c = $(id);
     if (c) c.classList.toggle('dirty', cfgDirty.has(g));
   }
+  const esubDirty = k => k === 'device' ? cfgDirty.has('device')
+    : (k === 'music' ? (cfgDirty.has('qqmusic') || cfgDirty.has('nas_subsonic') || cfgDirty.has('nas_fnmusic') || cfgDirty.has('nas_smb'))
+      : (k === 'security' ? cfgDirty.has('nezha') : false));
+  $('extraSubTabs')?.querySelectorAll('[data-esub]').forEach(b => b.classList.toggle('dirty', esubDirty(b.dataset.esub)));
   document.querySelectorAll('[data-go="cfg"] .dot').forEach(d => { d.classList.add('warn'); d.hidden = !cfgDirty.size; });
 }
 function setCfgDirty(g, on) {
@@ -3866,8 +3773,8 @@ function setCfgDirty(g, on) {
 }
 (() => {
   const view = document.querySelector('[data-view="cfg"]');
-  const notSetting = new Set(['ttsPvText', 'qwAddCityInp', 'qwJwtPubKey', 'clashDnsHost', 'clashLogLevel', 'clashFindProc', 'clashTcpConc', 'clashUniDelay', 'clashSniffing', 'clashIpv6', 'callLearnTarget', 'focusMinInp', 'focusBreakInp', 'qqBindInp', 'qqSleepSoundSel', 'qqSleepDurSel', 'qqSleepVolInp', 'backupFileInp', 'otaRepoInp', 'otaMirrorInp', 'otaAutoSel', 'otaProxySel']);
-  const noDirtyBtns = new Set(['btnFetchModels', 'btnFetchTutorModels', 'btnCopyStudySec', 'btnClearMissedAlarms', 'btnCallLearn', 'btnStopCallLearn', 'btnRefreshAsrRecent', 'btnPreviewPrompt', 'btnPullHubTts', 'btnStudyCheckNow', 'btnPreviewAlarmTone', 'btnOpenAlarmMsgTab', 'btnOpenCallTab', 'btnJumpBackupCard', 'btnOpenSongsTab', 'btnOpenStudyTab', 'btnOpenTutorTab', 'btnOpenCdTab', 'btnJumpChatHist', 'btnExportSanitized', 'btnExportFull', 'btnImportBackup', 'btnRebootDevice', 'btnReloadChatHist', 'btnClearModelChat', 'btnStartFocus', 'btnStopFocus', 'btnStartQqSleep', 'btnExtendQqSleep', 'btnDimQqSleep', 'btnStopQqSleep', 'btnAbortVoice', 'btnStopDeskTimer', 'btnWakeScreen', 'btnClearFoDoubao', 'btnClearFoDeepseek', 'btnGenQwPubKey', 'btnCopyQwPubKey', 'btnSaveQwJwt', 'btnClearQwJwt', 'btnStorageCleanup', 'btnOtaCheck', 'btnOtaApply', 'btnOtaSaveCfg']);
+  const notSetting = new Set(['ttsPvText', 'qwAddCityInp', 'qwJwtPubKey', 'devTzFilter', 'devTzSel', 'devBri', 'devAutoBri', 'devVol', 'devAlarmVol', 'callLearnTarget', 'focusMinInp', 'focusBreakInp', 'qqBindInp', 'qqSleepSoundSel', 'qqSleepDurSel', 'backupFileInp', 'otaRepoInp', 'otaMirrorInp', 'otaAutoSel', 'otaProxySel']);
+  const noDirtyBtns = new Set(['btnFetchModels', 'btnFetchTutorModels', 'btnCopyStudySec', 'btnClearMissedAlarms', 'btnApplyTz', 'btnCallLearn', 'btnStopCallLearn', 'btnRefreshAsrRecent', 'btnPreviewPrompt', 'btnPullHubTts', 'btnStudyCheckNow', 'btnPreviewAlarmTone', 'btnOpenAlarmMsgTab', 'btnOpenCallTab', 'btnJumpBackupCard', 'btnOpenSongsTab', 'btnOpenStudyTab', 'btnOpenTutorTab', 'btnOpenCdTab', 'btnJumpChatHist', 'btnExportSanitized', 'btnExportFull', 'btnImportBackup', 'btnRebootDevice', 'btnReloadChatHist', 'btnClearModelChat', 'btnStartFocus', 'btnStopFocus', 'btnStartQqSleep', 'btnExtendQqSleep', 'btnDimQqSleep', 'btnStopQqSleep', 'btnAbortVoice', 'btnStopDeskTimer', 'btnWakeScreen', 'btnClearFoDoubao', 'btnClearFoDeepseek', 'btnGenQwPubKey', 'btnCopyQwPubKey', 'btnSaveQwJwt', 'btnClearQwJwt', 'btnStorageCleanup', 'btnOtaCheck', 'btnOtaApply', 'btnOtaSaveCfg']);
   const onEdit = e => {
     const t = e.target;
     if (t && t.matches && t.matches('input, select, textarea') && !notSetting.has(t.id)) setCfgDirty(cfgGroupOf(t), true);
@@ -4170,12 +4077,118 @@ $('asrModeGrid').addEventListener('click', e => {
 $('wkThreshold').addEventListener('input', () => {
   $('wkThresholdVal').textContent = Number($('wkThreshold').value).toFixed(2);
 });
+const liveDevState = {
+  timers: {},
+  seq: { bri: 0, vol: 0, avol: 0 },
+  holdUntil: { bri: 0, vol: 0, avol: 0 },
+  lastSent: { bri: '', vol: '', avol: '' },
+  fadeT: {},
+};
+const LIVE_DEV_DEF = {
+  bri: '拖动滑块或切换自动感光即时生效',
+  vol: '拖动即调音量，静默不发提示音',
+  avol: '闹钟、倒计时与定时提醒专用',
+};
+const LIVE_DEV_EL = { bri: 'devBriLive', vol: 'devVolLive', avol: 'devAlarmVolLive' };
+function liveDevHold(ch) { return Date.now() < (liveDevState.holdUntil[ch] || 0); }
+function setLiveDevHint(ch, msg, cls, autoReset) {
+  const el = $(LIVE_DEV_EL[ch]);
+  if (!el) return;
+  clearTimeout(liveDevState.fadeT[ch]);
+  el.textContent = msg;
+  el.className = 'live-st' + (cls ? ' ' + cls : '');
+  if (autoReset) {
+    liveDevState.fadeT[ch] = setTimeout(() => {
+      if (el.textContent === msg) {
+        el.textContent = LIVE_DEV_DEF[ch];
+        el.className = 'live-st';
+      }
+    }, 1800);
+  }
+}
+function scheduleDevLive(ch, payload, delayMs) {
+  liveDevState.holdUntil[ch] = Date.now() + 1800;
+  clearTimeout(liveDevState.timers[ch]);
+  const sig = JSON.stringify(payload);
+  if (delayMs === 0 && liveDevState.lastSent[ch] === sig) return;
+  setLiveDevHint(ch, '正在应用到大屏…', '', false);
+  liveDevState.timers[ch] = setTimeout(async () => {
+    delete liveDevState.timers[ch];
+    liveDevState.holdUntil[ch] = Date.now() + 1600;
+    if (liveDevState.lastSent[ch] === sig) {
+      setLiveDevHint(ch, '✓ 已生效', 'ok', true);
+      return;
+    }
+    const seq = ++liveDevState.seq[ch];
+    try {
+      const j = await api('api/settings/device', {
+        method: 'POST',
+        json: Object.assign({ action: 'live_adjust' }, payload),
+        timeout: 6000,
+      });
+      if (seq !== liveDevState.seq[ch]) return;
+      liveDevState.lastSent[ch] = sig;
+      const app = (j && j.applied) || {};
+      if (cfgState && cfgState.device) Object.assign(cfgState.device, app);
+      if (ch === 'bri') {
+        if (typeof app.auto_brightness === 'boolean') $('devAutoBri').checked = app.auto_brightness;
+        if (app.brightness != null) {
+          $('devBri').value = app.brightness;
+          $('devBriVal').textContent = app.brightness + '%';
+        }
+      }
+      if (j && j.warn) {
+        if (ch === 'bri' && payload.auto_brightness === true && app.auto_brightness === false) {
+          liveDevState.lastSent.bri = '';
+        }
+        setLiveDevHint(ch, '⚠ ' + j.warn, 'warn', false);
+        toast(j.warn);
+      } else {
+        setLiveDevHint(ch, '✓ 已生效', 'ok', true);
+      }
+    } catch (err) {
+      if (seq !== liveDevState.seq[ch]) return;
+      liveDevState.lastSent[ch] = '';
+      setLiveDevHint(ch, '✕ ' + (err.message || '调节失败'), 'bad', false);
+    }
+  }, delayMs);
+}
 $('devBri').addEventListener('input', () => {
-  $('devBriVal').textContent = $('devBri').value + '%';
+  const v = Number($('devBri').value);
+  $('devBriVal').textContent = v + '%';
   $('devAutoBri').checked = false;
+  scheduleDevLive('bri', { auto_brightness: false, brightness: v }, 110);
 });
-$('devVol').addEventListener('input', () => { $('devVolVal').textContent = $('devVol').value + '%'; });
-$('devAlarmVol').addEventListener('input', () => { $('devAlarmVolVal').textContent = $('devAlarmVol').value + '%'; });
+$('devBri').addEventListener('change', () => {
+  const v = Number($('devBri').value);
+  $('devBriVal').textContent = v + '%';
+  $('devAutoBri').checked = false;
+  scheduleDevLive('bri', { auto_brightness: false, brightness: v }, 0);
+});
+$('devAutoBri').addEventListener('change', () => {
+  const auto = !!$('devAutoBri').checked;
+  scheduleDevLive('bri', auto ? { auto_brightness: true } : { auto_brightness: false, brightness: Number($('devBri').value) }, 0);
+});
+$('devVol').addEventListener('input', () => {
+  const v = Number($('devVol').value);
+  $('devVolVal').textContent = v + '%';
+  scheduleDevLive('vol', { volume: v }, 110);
+});
+$('devVol').addEventListener('change', () => {
+  const v = Number($('devVol').value);
+  $('devVolVal').textContent = v + '%';
+  scheduleDevLive('vol', { volume: v }, 0);
+});
+$('devAlarmVol').addEventListener('input', () => {
+  const v = Number($('devAlarmVol').value);
+  $('devAlarmVolVal').textContent = v + '%';
+  scheduleDevLive('avol', { alarm_volume: v }, 110);
+});
+$('devAlarmVol').addEventListener('change', () => {
+  const v = Number($('devAlarmVol').value);
+  $('devAlarmVolVal').textContent = v + '%';
+  scheduleDevLive('avol', { alarm_volume: v }, 0);
+});
 
 $('wsEnabled').addEventListener('change', () => {
   const cb = $('intentPluginBox').querySelector('input[data-plug="web_search"]');
@@ -4919,17 +4932,26 @@ function renderSettings(j, keep) {
     dp.className = 'pill';
     dp.innerHTML = '<i></i>本地配置模式';
   }
+  if (!liveDevHold('bri')) {
+    $('devAutoBri').checked = dv.auto_brightness !== false;
+    const bri = dv.brightness != null ? dv.brightness : 80;
+    $('devBri').value = bri;
+    $('devBriVal').textContent = bri + '%';
+    liveDevState.lastSent.bri = '';
+  }
+  if (!liveDevHold('vol')) {
+    const vol = dv.volume != null ? dv.volume : 60;
+    $('devVol').value = vol;
+    $('devVolVal').textContent = vol + '%';
+    liveDevState.lastSent.vol = '';
+  }
+  if (!liveDevHold('avol')) {
+    const avol = dv.alarm_volume != null ? dv.alarm_volume : 70;
+    $('devAlarmVol').value = avol;
+    $('devAlarmVolVal').textContent = avol + '%';
+    liveDevState.lastSent.avol = '';
+  }
   if (!keep.has('device')) {
-  $('devAutoBri').checked = dv.auto_brightness !== false;
-  const bri = dv.brightness != null ? dv.brightness : 80;
-  $('devBri').value = bri;
-  $('devBriVal').textContent = bri + '%';
-  const vol = dv.volume != null ? dv.volume : 60;
-  $('devVol').value = vol;
-  $('devVolVal').textContent = vol + '%';
-  const avol = dv.alarm_volume != null ? dv.alarm_volume : 70;
-  $('devAlarmVol').value = avol;
-  $('devAlarmVolVal').textContent = avol + '%';
   const atones = dv.alarm_tones || [{ id: 'coffee', label: '咖啡时光' }];
   $('devAlarmTone').innerHTML = atones.map(t => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join('');
   $('devAlarmTone').value = dv.alarm_tone || 'coffee';
@@ -4939,6 +4961,7 @@ function renderSettings(j, keep) {
   $('devBtEn').checked = dv.bluetooth !== false;
   }
   const btd = dv.bluetooth_detail || {};
+  renderAdminTz(dv.timezone || null);
   const btDevs = Array.isArray(btd.devices) ? btd.devices : [];
   $('btnOpenBtWindow').textContent = btd.window > 0 ? `可搜索配对中（${btd.window}s）` : '开放手机搜索配对';
   $('devBtDevsBox').innerHTML = btDevs.map(d => {
@@ -5090,29 +5113,16 @@ function renderSettings(j, keep) {
     $('qqCacheMb').value = qq.max_cache_mb != null ? qq.max_cache_mb : 200;
     $('qqWakeEn').checked = qq.wake !== false;
     $('qqWakeTime').value = qq.wake_time || '06:30';
-    const sb = qq.subsonic || {};
-    $('subEnabled').checked = !!sb.enabled;
-    $('subRawStream').checked = sb.raw_stream !== false;
-    $('subUrl').value = sb.url || '';
-    $('subName').value = sb.name || 'NAS音乐';
-    $('subUser').value = sb.username || '';
-    $('subPass').value = '';
-    $('subPass').placeholder = sb.has_password ? '已保存（留空不变，输入则更新）' : '输入 Navidrome 登录密码';
   }
-  const sbMeta = qq.subsonic || {};
-  const sbPill = $('subStatePill');
-  if (sbMeta.active) {
-    sbPill.className = 'pill ok'; sbPill.innerHTML = `<i></i>已启用 · ${esc(sbMeta.name || 'NAS音乐')}`;
-  } else if (sbMeta.configured) {
-    sbPill.className = 'pill'; sbPill.innerHTML = '<i></i>已配置未启用';
-  } else {
-    sbPill.className = 'pill'; sbPill.innerHTML = '<i></i>未开启';
-  }
+  const nasMap = (qq.nas_sources && typeof qq.nas_sources === 'object')
+    ? qq.nas_sources
+    : { subsonic: qq.subsonic || {} };
+  renderAdminAllNas(nasMap, keep);
   const sSnds = Array.isArray(qq.sleep_sounds) && qq.sleep_sounds.length ? qq.sleep_sounds : [{ id: 'last', name: '沿用上次助眠声' }, { id: 'rain', name: '窗外细雨' }];
   const prevSlSnd = $('qqSleepSoundSel').value;
   $('qqSleepSoundSel').innerHTML = sSnds.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
   if (prevSlSnd && Array.from($('qqSleepSoundSel').options).some(o => o.value === prevSlSnd)) $('qqSleepSoundSel').value = prevSlSnd;
-  if (document.activeElement !== $('qqSleepVolInp')) {
+  if (!keep.has('qqmusic') && document.activeElement !== $('qqSleepVolInp')) {
     $('qqSleepVolInp').value = Math.max(5, Math.min(60, Number(qq.sleep_volume != null ? qq.sleep_volume : 25) || 25));
   }
   const slSess = qq.sleep_session;
@@ -5153,6 +5163,9 @@ async function runBtnSave(btn, path, payload) {
     cfgState = j;
     cfgDirty.delete(grp);
     renderSettings(j, new Set(cfgDirty));   // 只重画刚保存的分组，别的分组里没保存的改动留着
+    if (j.source && ADMIN_NAS_SPECS[j.source] && j.note && $(ADMIN_NAS_SPECS[j.source].note)) {
+      $(ADMIN_NAS_SPECS[j.source].note).textContent = j.note;
+    }
     toast(j.note || '配置已保存生效');
   } catch (e) {
     toast(e.message);
@@ -5703,6 +5716,114 @@ $('btnSaveDevice').addEventListener('click', e => runBtnSave(e.currentTarget, 'a
   bluetooth: $('devBtEn').checked,
 }));
 
+const adminTzState = { items: [], current: null, q: '', loadedAt: 0, timer: 0, seq: 0, userPicked: '' };
+function renderAdminTz(info) {
+  if (info && info.timezone) adminTzState.current = info;
+  const cur = adminTzState.current;
+  const pill = $('devTzCur'), note = $('devTzNote'), sel = $('devTzSel');
+  if (pill) {
+    pill.className = 'pill ' + (cur && cur.timezone ? 'ok' : '');
+    pill.innerHTML = cur && cur.timezone
+      ? `<i></i>${esc((cur.label && cur.label !== cur.timezone ? cur.label + ' · ' : '') + cur.timezone)} (${esc(cur.offset || '')})`
+      : '<i></i>读取中';
+  }
+  if (note) {
+    note.textContent = cur && cur.timezone
+      ? `当前当地时间 ${cur.local_time || '—'}${cur.dst ? ' · 夏令时生效' : ''}${cur.china_holiday === false ? ' · 海外工作日按周一至周五' : ''}`
+      : '';
+  }
+  if (sel) {
+    const curId = (cur && cur.timezone) || '';
+    const isSearching = !!adminTzState.q;
+    const list = adminTzState.items.slice();
+    if (!isSearching && curId && !list.some(x => x.timezone === curId)) {
+      list.unshift({
+        timezone: curId,
+        name: (cur && cur.label) || curId,
+        offset: (cur && cur.offset) || '',
+      });
+    }
+    if (!isSearching && !list.length && curId) {
+      list.push({ timezone: curId, name: (cur && cur.label) || curId, offset: (cur && cur.offset) || '' });
+    }
+    const wantVal = (adminTzState.userPicked && list.some(x => x.timezone === adminTzState.userPicked))
+      ? adminTzState.userPicked
+      : (isSearching ? ((list[0] && list[0].timezone) || '') : (curId || (list[0] && list[0].timezone) || ''));
+    const sig = adminTzState.q + '::' + list.map(x => `${x.timezone}|${x.offset || ''}`).join(';');
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = list.length
+        ? list.map(it => {
+            const lbl = it.name && it.name !== it.timezone ? `${it.name} (${it.timezone})` : it.timezone;
+            return `<option value="${esc(it.timezone)}">${esc(lbl)}${it.offset ? ' · ' + esc(it.offset) : ''}</option>`;
+          }).join('')
+        : `<option value="">${isSearching ? `未找到「${esc(adminTzState.q)}」匹配的时区` : '正在读取时区…'}</option>`;
+    }
+    if (wantVal && sel.value !== wantVal) sel.value = wantVal;
+  }
+  if (!adminTzState.loadedAt && cur) loadAdminTimezones('', false);
+}
+async function loadAdminTimezones(q, force) {
+  const query = String(q || '').trim();
+  if (!force && !query && adminTzState.items.length && Date.now() - adminTzState.loadedAt < 30000) {
+    renderAdminTz(null);
+    return;
+  }
+  const mySeq = ++adminTzState.seq;
+  try {
+    const j = await api('api/timezones?q=' + encodeURIComponent(query));
+    if (mySeq !== adminTzState.seq) return;
+    if (j && j.ok) {
+      adminTzState.q = query;
+      if (j.current) adminTzState.current = j.current;
+      adminTzState.items = Array.isArray(j.items) ? j.items : [];
+      if (!query) adminTzState.loadedAt = Date.now();
+      adminTzState.userPicked = adminTzState.items.length && query ? adminTzState.items[0].timezone : '';
+      renderAdminTz(null);
+    }
+  } catch (e) { /* keep current list */ }
+}
+let admTzComposing = false;
+$('devTzFilter').addEventListener('compositionstart', () => { admTzComposing = true; });
+$('devTzFilter').addEventListener('compositionend', () => {
+  admTzComposing = false;
+  clearTimeout(adminTzState.timer);
+  adminTzState.timer = setTimeout(() => loadAdminTimezones($('devTzFilter').value, true), 120);
+});
+$('devTzFilter').addEventListener('input', () => {
+  if (admTzComposing) return;
+  clearTimeout(adminTzState.timer);
+  const v = $('devTzFilter').value;
+  adminTzState.timer = setTimeout(() => loadAdminTimezones(v, true), 220);
+});
+$('devTzSel').addEventListener('change', () => {
+  adminTzState.userPicked = $('devTzSel').value;
+});
+$('btnApplyTz').addEventListener('click', async e => {
+  const tz = $('devTzSel').value.trim();
+  if (!tz) { toast('请先选择要切换的时区'); return; }
+  const curTz = (adminTzState.current && adminTzState.current.timezone) || '';
+  if (tz === curTz) { toast(`系统时区已经是 ${tz}`); return; }
+  const optTxt = ($('devTzSel').selectedOptions[0] || {}).textContent || tz;
+  if (!confirm(`把系统时区换成「${optTxt}」？\n闹钟按新时区重排，大屏会刷新一次（通话或投屏时等结束再刷新）。`)) return;
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const j = await api('api/settings/device', { method: 'POST', json: { action: 'set_timezone', timezone: tz }, timeout: 20000 });
+    cfgState = j;
+    if (j && j.timezone) adminTzState.current = j.timezone;
+    adminTzState.userPicked = '';
+    adminTzState.loadedAt = 0;
+    renderSettings(j, new Set(cfgDirty));
+    loadAdminTimezones($('devTzFilter').value, true);
+    toast(j.note || `已切换系统时区为 ${tz}`);
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 $('btnSaveExtra').addEventListener('click', e => runBtnSave(e.currentTarget, 'api/settings/extra', {
   nezha_host: $('nzHost').value.trim(),
   nezha_proxy: $('nzProxy').value.trim(),
@@ -5719,51 +5840,154 @@ $('btnSaveQqQuality').addEventListener('click', e => runBtnSave(e.currentTarget,
   sleep_volume: Math.max(5, Math.min(60, Math.round(numOr('qqSleepVolInp', 25)))),
 }));
 
-function _subsonicPayload(extra) {
+// 2026-12-10 Claude：地址栏先填好开头（http:// 或 smb://），只剩开头算没填；整条地址接在开头后面时以后面的为准
+const ADMIN_NAS_SPECS = {
+  subsonic: {
+    grp: 'nas_subsonic', head: 'http://', defName: 'NAS音乐', en: 'subEnabled', raw: 'subRawStream', name: 'subName', url: 'subUrl',
+    user: 'subUser', pass: 'subPass', pill: 'subStatePill', note: 'subStateNote',
+    testBtn: 'btnTestSubsonic', saveBtn: 'btnSaveSubsonic', passPh: '输入登录密码',
+    defNote: '支持 OpenSubsonic（Navidrome / Gonic / Jellyfin），与飞牛音乐、SMB 共享可同时独立启用并分别显示。',
+  },
+  fnmusic: {
+    grp: 'nas_fnmusic', head: 'http://', defName: '飞牛音乐', en: 'fnEnabled', raw: '', name: 'fnName', url: 'fnUrl',
+    user: 'fnUser', pass: 'fnPass', pill: 'fnStatePill', note: 'fnStateNote',
+    testBtn: 'btnTestFnmusic', saveBtn: 'btnSaveFnmusic', passPh: '输入飞牛登录密码',
+    defNote: '直连飞牛私有云官方「飞牛音乐」，支持歌单、专辑、收藏红心、LRC 歌词与音频流。',
+  },
+  smb: {
+    grp: 'nas_smb', head: 'smb://', defName: 'SMB共享', en: 'smbEnabled', raw: '', name: 'smbName', url: 'smbUrl',
+    user: 'smbUser', pass: 'smbPass', pill: 'smbStatePill', note: 'smbStateNote',
+    testBtn: 'btnTestSmb', saveBtn: 'btnSaveSmb', passPh: '可选，匿名共享可留空',
+    defNote: '无需系统挂载，纯用户态直接浏览局域网 Windows / NAS 共享目录与内嵌封面、LRC 歌词。',
+  },
+};
+
+function adminNasUrl(raw) {
+  const v = String(raw || '').trim().replace(/^(?:(?:https?|smb|cifs):[\/\\]*)+(?=(?:https?|smb|cifs):[\/\\]{2})/i, '');
+  return /^(?:https?|smb|cifs):[\/\\]*$/i.test(v) ? '' : v;
+}
+
+function syncAdminNasPwPh(src) {
+  const sp = ADMIN_NAS_SPECS[src];
+  if (!sp || !$(sp.pass)) return;
+  const curUrl = adminNasUrl($(sp.url) ? $(sp.url).value : '');
+  const curUser = ($(sp.user) ? $(sp.user).value : '').trim();
+  const sv = (cfgUi.nasSaved && cfgUi.nasSaved[src]) || { url: '', user: '', hasPw: false };
+  const canKeepPw = !!(sv.hasPw && curUrl === sv.url && curUser === sv.user);
+  $(sp.pass).placeholder = canKeepPw ? '已保存（留空不变，输入则更新）' : sp.passPh;
+}
+
+function renderAdminAllNas(nasMap, fillInputs) {
+  cfgUi.nasSaved = cfgUi.nasSaved || {};
+  const shouldFill = src => (fillInputs instanceof Set) ? !fillInputs.has(ADMIN_NAS_SPECS[src].grp) : !!fillInputs;
+  for (const [src, sp] of Object.entries(ADMIN_NAS_SPECS)) {
+    const info = (nasMap && nasMap[src]) || {};
+    const doFill = shouldFill(src);
+    if (doFill) {
+      cfgUi.nasSaved[src] = {
+        url: String(info.url || '').trim(),
+        user: String(info.username || '').trim(),
+        hasPw: !!info.has_password,
+      };
+      if ($(sp.en)) $(sp.en).checked = !!info.enabled;
+      if (sp.raw && $(sp.raw)) $(sp.raw).checked = info.raw_stream !== false;
+      if ($(sp.url)) $(sp.url).value = info.url || sp.head;
+      if ($(sp.name)) $(sp.name).value = info.name || sp.defName;
+      if ($(sp.user)) $(sp.user).value = info.username || '';
+      if ($(sp.pass)) $(sp.pass).value = '';
+      syncAdminNasPwPh(src);
+    }
+    const pillEl = $(sp.pill);
+    if (pillEl) {
+      if (info.active && info.ok === false) {
+        pillEl.className = 'pill warn';
+        pillEl.innerHTML = '<i></i>连接异常';
+      } else if (info.active) {
+        pillEl.className = 'pill ok';
+        pillEl.innerHTML = `<i></i>已启用 · ${esc(info.name || sp.defName)}`;
+      } else if (info.configured) {
+        pillEl.className = 'pill';
+        pillEl.innerHTML = '<i></i>已配置未启用';
+      } else {
+        pillEl.className = 'pill';
+        pillEl.innerHTML = '<i></i>未开启';
+      }
+    }
+    if (doFill && $(sp.note)) {
+      if (info.active) {
+        $(sp.note).textContent = `已启用「${info.name || sp.defName}」，可在大屏「曲库」与搜索中使用。`;
+      } else if (info.configured) {
+        $(sp.note).textContent = `已保存「${info.name || sp.defName}」配置但尚未勾选启用，勾选上方开关并保存即可使用。`;
+      } else {
+        $(sp.note).textContent = sp.defNote;
+      }
+    }
+  }
+}
+
+function _nasPayload(src, extra) {
+  const sp = ADMIN_NAS_SPECS[src];
   const out = {
-    enabled: $('subEnabled').checked,
-    raw_stream: $('subRawStream').checked,
-    url: $('subUrl').value.trim(),
-    name: $('subName').value.trim() || 'NAS音乐',
-    username: $('subUser').value.trim(),
+    source: src,
+    protocol: src,
+    enabled: !!($(sp.en) && $(sp.en).checked),
+    raw_stream: sp.raw && $(sp.raw) ? !!$(sp.raw).checked : true,
+    url: adminNasUrl($(sp.url).value),
+    name: $(sp.name).value.trim() || sp.defName,
+    username: $(sp.user).value.trim(),
     ...(extra || {}),
   };
-  const pw = $('subPass').value;
+  const pw = $(sp.pass).value;
   if (pw) out.password = pw;
   return out;
 }
 
-$('btnTestSubsonic').addEventListener('click', async e => {
-  const btn = e.currentTarget;
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '测试中…';
-  try {
-    const j = await api('api/qqmusic/subsonic', { method: 'POST', json: _subsonicPayload({ action: 'test' }), timeout: 12000 });
-    const ver = j.server_version ? `（${j.server_type || 'OpenSubsonic'} ${j.server_version}）` : '';
-    $('subStateNote').textContent = `连接成功${ver}，曲库可正常访问。`;
-    toast(`OpenSubsonic 连接成功${ver}`);
-  } catch (err) {
-    $('subStateNote').textContent = `连接测试失败：${err.message}`;
-    toast(err.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = orig;
+for (const [src, sp] of Object.entries(ADMIN_NAS_SPECS)) {
+  for (const fieldId of [sp.url, sp.user]) {
+    if ($(fieldId)) $(fieldId).addEventListener('input', () => syncAdminNasPwPh(src));
   }
-});
-
-$('btnSaveSubsonic').addEventListener('click', e => runBtnSave(e.currentTarget, 'api/qqmusic/subsonic', _subsonicPayload({
-  action: 'save',
-  test: $('subEnabled').checked,
-})));
+  if ($(sp.url)) $(sp.url).addEventListener('blur', e => {
+    const v = adminNasUrl(e.target.value);
+    e.target.value = !v ? sp.head : /^[a-z]+:[\/\\]{2}/i.test(v) ? v : sp.head + v.replace(/^[\/\\]+/, '');
+    syncAdminNasPwPh(src);
+  });
+  if ($(sp.testBtn)) {
+    $(sp.testBtn).addEventListener('click', async e => {
+      const btn = e.currentTarget;
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '测试中…';
+      try {
+        const j = await api('api/qqmusic/subsonic', { method: 'POST', json: _nasPayload(src, { action: 'test' }), timeout: 15000 });
+        const ver = j.server_version ? `（${j.server_type || sp.defName} ${j.server_version}）` : '';
+        if ($(sp.note)) $(sp.note).textContent = `连接成功${ver}，曲库可正常访问。`;
+        toast(`${j.server_type || sp.defName} 连接成功${ver}`);
+      } catch (err) {
+        if ($(sp.note)) $(sp.note).textContent = `连接测试失败：${err.message}`;
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    });
+  }
+  if ($(sp.saveBtn)) {
+    $(sp.saveBtn).addEventListener('click', e => runBtnSave(e.currentTarget, 'api/qqmusic/subsonic', _nasPayload(src, {
+      action: 'save',
+      test: !!($(sp.en) && $(sp.en).checked),
+    })));
+  }
+}
 
 async function startQqQrLogin(mode) {
   stopQqQrPoll();
+  const myQrSeq = cfgUi.qqQrSeq || 0;
   const box = $('qqQrBox'), stEl = $('qqQrStatus'), img = $('qqQrImg');
   stEl.textContent = mode === 'wx' ? '正在生成微信登录二维码…' : '正在生成 QQ 登录二维码…';
   box.hidden = false;
   try {
     const j = await api('api/settings/extra', { method: 'POST', json: { action: 'qq_qr_create', mode }, timeout: 12000 });
+    if (myQrSeq !== cfgUi.qqQrSeq) return;
     if (!j.qr_img || !j.qrsig) throw new Error('未能获取到有效登录二维码');
     img.src = j.qr_img;
     cfgUi.qqQrSig = j.qrsig;
@@ -5771,7 +5995,7 @@ async function startQqQrLogin(mode) {
     const qrStart = Date.now();
     stEl.textContent = mode === 'wx' ? '请用手机微信扫上方二维码' : '请用手机 QQ 或 QQ 音乐 App 扫上方二维码';
     const pollOnce = async () => {
-      if (!cfgUi.qqQrSig || box.hidden) return;
+      if (myQrSeq !== cfgUi.qqQrSeq || !cfgUi.qqQrSig || box.hidden) return;
       if (Date.now() - qrStart > 300000) {
         stopQqQrPoll();
         stEl.textContent = '二维码已过期，请再点一次扫码按钮刷新';
@@ -5787,6 +6011,7 @@ async function startQqQrLogin(mode) {
           json: { action: 'qq_qr_check', qrsig: cfgUi.qqQrSig, mode: cfgUi.qqQrMode },
           timeout: 10000,
         });
+        if (myQrSeq !== cfgUi.qqQrSeq) return;
         const qr = cj.qr_res || {};
         if (cj.done || qr.code === 0) {
           stopQqQrPoll();
@@ -5802,10 +6027,11 @@ async function startQqQrLogin(mode) {
         }
         if (qr.message) stEl.textContent = qr.message;
       } catch (_e) {}
-      if (cfgUi.qqQrSig && !box.hidden) cfgUi.qqQrTimer = setTimeout(pollOnce, 2200);
+      if (myQrSeq === cfgUi.qqQrSeq && cfgUi.qqQrSig && !box.hidden) cfgUi.qqQrTimer = setTimeout(pollOnce, 2200);
     };
     cfgUi.qqQrTimer = setTimeout(pollOnce, 2200);
   } catch (err) {
+    if (myQrSeq !== cfgUi.qqQrSeq) return;
     box.hidden = true;
     toast(err.message);
   }
@@ -6725,6 +6951,7 @@ $('btnJumpChatHist').addEventListener('click', () => {
 });
 $('btnJumpBackupCard').addEventListener('click', () => {
   switchCfgTab('extra', false);
+  switchExtraSub('system');
   const el = $('cfgBackupCard');
   if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 });
@@ -6992,10 +7219,11 @@ function syncTimers() {
 }
 function refreshCfgOrClash() {
   if (cfgUi.tab === 'clash') {
-    if (!$('clashFull').hidden) {
-      const f = $('fb-clash').querySelector('iframe');
-      if (f) { try { f.contentWindow.location.reload(); } catch (e) { f.src = 'clash-ui/'; } }
-    } else loadClash(false);
+    const f = !$('clashFull').hidden ? $('fb-clash').querySelector('iframe') : null;
+    if (f) {
+      try { f.contentWindow.location.reload(); } catch (e) { f.src = 'clash-ui/'; }
+      checkClashBackend(++clashProbeSeq);
+    } else openClashFull();
   } else if (cfgDirty.size) {
     toast(`「${cfgDirtyNames()}」改了还没保存，刷新会放弃这些改动`, '放弃改动并刷新', () => { cfgDirty.clear(); syncCfgDirty(); loadSettings(); }, 8000);
   } else {
@@ -7004,7 +7232,19 @@ function refreshCfgOrClash() {
 }
 document.addEventListener('visibilitychange', () => {
   syncTimers();
-  if (!document.hidden && loggedIn) {
+  clearTimeout(clashHideT); clashHideT = 0;
+  if (document.hidden) {
+    if (loggedIn && cur === 'cfg' && cfgUi.tab === 'clash' && !$('clashFull').hidden) {
+      clashHideT = setTimeout(() => {
+        clashHideT = 0;
+        if (document.hidden && loggedIn && cur === 'cfg' && cfgUi.tab === 'clash' && !$('clashFull').hidden) {
+          closeClashFull();
+        }
+      }, 45000);
+    }
+    return;
+  }
+  if (loggedIn) {
     if (cur === 'songs') { loadSongs(); loadNowPlaying(); }
     else if (cur === 'cfg') {
       if (cfgUi.tab === 'clash') { if ($('clashFull').hidden) refreshCfgOrClash(); }
@@ -7029,7 +7269,14 @@ function teardownBg() {
   stopPreview();
   stopCallLearnPoll();
   stopQqQrPoll();
+  if ($('qqQrBox')) $('qqQrBox').hidden = true;
   clearTimeout(jobT); jobT = 0;
+  clearTimeout(reloadT); reloadT = 0;
+  for (const q of queue) {
+    if (q.state === 'wait') { q.state = 'cancel'; q.msg = ''; }
+    else if (q.state === 'up' && q.xhr) { try { q.xhr.abort(); } catch (e) {} }
+  }
+  renderQueue();
   Object.keys(frames).forEach(dropFrame);
 }
 function showLogin() {

@@ -7,6 +7,8 @@
 3. 熄屏守护：关掉屏保时也要先告诉页面「要黑屏了」；没人听时和原来一样立刻停画面。
 4. 正在和小智对话时点「预览」要明说，不能等对话完了自己跳出屏保。
 5. 主页、讲题、音乐这几页和屏保之间的约定。
+6. 设置里的「屏保总开关」（原来叫「纯黑屏保」，容易当成打开纯黑样式）：只管开和关，不改样式；
+   打开后该显示时钟的样式照样显示时钟，只有样式选了「纯黑」才直接熄屏。
 
 JS 引擎：设备上用系统 python3 的 gi JavaScriptCore，Mac 上用系统自带的 jsc；都没有就跳过 1、2。
 """
@@ -167,7 +169,8 @@ function make(o = {}) {
     addEventListener: (t, f) => { (W[t] = W[t] || []).push(f); } };
   const addEventListener = window.addEventListener;
   const emit = (t, detail) => (W[t] || []).forEach(f => f({ type: t, detail }));
-  const fetch = (u, q) => { posts.push([u, q && q.body ? JSON.parse(q.body) : null]); return { catch() {} }; };
+  class AbortController { constructor() { this.signal = {}; } abort() {} }
+  const fetch = (u, q) => { posts.push([u, q && q.body ? JSON.parse(q.body) : null]); return Promise.resolve({ ok: true }); };
   const root = new El('html');
   const frame = { contentWindow: { postMessage: m => homeMsgs.push(m) } }, HOME = 'home';
   let saverShown = false, homeOk = true, subOpen = false, activeSub = null, applied = 0, busy = false, wxOn = true, unread = { n: 0, due: false };
@@ -542,20 +545,21 @@ class Blanker(unittest.TestCase):
                 pass
         return calls, bl[0]
 
-    def run_case(self, listen=True, saver_after=0):
+    def run_case(self, listen=True, saver_after=0, style=None, steps=((1, 0), (121.5, 0), (121.8, 0), (122.3, 0), (130, 1), (130.2, 0))):
         noon = time.mktime((2026, 12, 10, 14, 0, 5, 0, 0, -1))
         with tempfile.TemporaryDirectory(dir='/tmp') as d:
             td = pathlib.Path(d)
             m = self.load(td)
             m.HINT_PATH.write_text(json.dumps({'hold': False, 'dim': False, 'seq': 1, 'brightness': 80, 'idle': 120,
-                                               'saver_after': saver_after, 'saver_night_skip': False}))
+                                               'saver_after': saver_after, 'saver_night_skip': False,
+                                               **({'saver_style': style} if style else {})}))
             rx = None
             if listen:
                 rx = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
                 rx.bind(str(m.PHASE_SOCKET))
                 rx.setblocking(False)
             try:
-                calls, bl = self.drive(m, noon, [(1, 0), (121.5, 0), (121.8, 0), (122.3, 0), (130, 1), (130.2, 0)])
+                calls, bl = self.drive(m, noon, list(steps))
                 msgs = []
                 while rx is not None:
                     try:
@@ -579,9 +583,20 @@ class Blanker(unittest.TestCase):
         self.assertEqual(msgs, [])
         self.assertEqual([t for t, p in calls if p][0], 121.5)
 
+    def test_03_only_the_black_style_goes_black(self):
+        """6：总开关打开以后，大时钟、翻页时钟是亮着的屏保；「纯黑」样式才是到点直接熄屏。"""
+        steps = ((1, 0), (61.5, 0), (61.8, 0))
+        for style in ('classic', 'flip'):
+            m, _calls, bl, msgs = self.run_case(saver_after=60, style=style, steps=steps)
+            self.assertEqual(msgs, [('saver', 'idle')], style)
+            self.assertGreater(bl, m.BLANK_BRIGHTNESS, style)
+        m, _calls, bl, msgs = self.run_case(saver_after=60, style='black', steps=steps)
+        self.assertEqual(msgs, [('blank', 'black_saver')])
+        self.assertLessEqual(bl, m.BLANK_BRIGHTNESS)
+
 
 class Client(unittest.TestCase):
-    """4：对话时不给预览。"""
+    """4：对话时不给预览。6：总开关只管开和关。"""
 
     def test_01_preview_refused_while_talking(self):
         sys.path.insert(0, str(path_of('client')))
@@ -589,16 +604,42 @@ class Client(unittest.TestCase):
             import thinksmart_client.app as app
         except ImportError as e:
             self.skipTest(f'client deps unavailable here ({e})')
-        sent, asked = [], []
+        sent = []
+        asked = mock.Mock(return_value=True)
         me = types.SimpleNamespace(ring=None, state='speaking', screensaver={'style': 'flip'}, screen_phase='awake',
                                    events=types.SimpleNamespace(publish=lambda *a: sent.append(a)),
-                                   screen=types.SimpleNamespace(preview_screensaver=lambda: asked.append(1)))
+                                   screen=types.SimpleNamespace(preview_screensaver=asked))
         with self.assertRaisesRegex(ValueError, '正在和小智对话'):
             asyncio.run(app.Client.preview_screensaver(me))
-        self.assertEqual((sent, asked, me.screen_phase), ([], [], 'awake'))
+        asked.assert_not_called()
+        self.assertEqual((sent, me.screen_phase), ([], 'awake'))
         me.state = 'idle'
-        self.assertEqual(asyncio.run(app.Client.preview_screensaver(me)), {'phase': 'saver', 'style': 'flip'})
-        self.assertEqual((len(sent), len(asked), me.screen_phase), (1, 1, 'saver'))
+        me.screen.dimmed = True
+        self.assertEqual(asyncio.run(app.Client.preview_screensaver(me)), {'phase': 'saver', 'style': 'flip', 'night': True})
+        asked.assert_called_once_with('flip')
+        self.assertEqual((len(sent), me.screen_phase), (1, 'saver'))
+
+    def test_02_main_switch_keeps_the_style(self):
+        sys.path.insert(0, str(path_of('client')))
+        try:
+            import thinksmart_client.app as app
+        except ImportError as e:
+            self.skipTest(f'client deps unavailable here ({e})')
+        for style in ('classic', 'flip', 'black'):
+            saved, told = [], []
+            me = object.__new__(app.Client)
+            me.screensaver = {'enabled': True, 'minutes': 3, 'style': style, 'night_skip': True}
+            me.screen_off = {'enabled': True, 'minutes': 5}
+            me.screen_phase, me.screen_night, me.state = 'awake', False, 'idle'
+            me.set_state = lambda *_a, **_k: None
+            me.events = types.SimpleNamespace(publish=lambda *_a: None)
+            me.screen = types.SimpleNamespace(set_screensaver=lambda after, night, idle_seconds=None, style=None: told.append((after, style)))
+            with mock.patch.object(app.config, 'save', side_effect=lambda **k: saved.append(dict(k['screensaver']))):
+                for on in (False, True):
+                    got = asyncio.run(app.Client.set_screensaver(me, enabled=on))
+                    self.assertEqual(got, {'enabled': on, 'minutes': 3, 'style': style, 'night_skip': True})
+            self.assertEqual([x['style'] for x in saved], [style, style])
+            self.assertEqual(told, [(0, style), (180, style)])
 
 
 class Pages(unittest.TestCase):
@@ -628,6 +669,15 @@ class Pages(unittest.TestCase):
         js = read('v2js')
         self.assertIn("if (s.status && s.status.screen_phase) {", js)
         self.assertIn("reason: 'snapshot',", js)
+
+    def test_04_main_switch_is_called_that(self):
+        h, js = read('v2html'), read('v2js')
+        self.assertIn('<b>屏保总开关</b><span id="svNote"></span>', h)
+        self.assertIn('id="svSwitch" role="switch" aria-checked="true" aria-label="屏保总开关"', h)
+        self.assertNotIn('纯黑屏保', h)
+        self.assertIn("$('svSwitch').addEventListener('click', () => sendScreensaver({ enabled: !svSetting().enabled }));", js)
+        self.assertEqual(js.count('sendScreensaver({ style:'), 1, '样式只由「屏保样式」那一排改')
+        self.assertNotIn('保持纯黑屏保', js)
 
 
 if __name__ == '__main__':

@@ -554,7 +554,8 @@ $('orientSeg').addEventListener('click', e => {
 });
 addEventListener('ts-ui-sync', renderBright);
 
-/* ---- settings: pure-black clock screensaver (two-stage with screen-off) ---- */
+/* ---- settings: screensaver (two-stage with screen-off) ----
+   svSwitch is the main switch: it only sends `enabled`. The look (大时钟 / 翻页时钟 / 纯黑) is svStyleSeg's alone. */
 const svEdit = {};
 function svSetting() {
   return Object.assign({ enabled: true, minutes: 2, style: 'flip', night_skip: true }, ui.status.screensaver || {}, svEdit);
@@ -576,7 +577,7 @@ function renderScreensaver() {
   $('svNightSwitch').setAttribute('aria-checked', String(!!s.night_skip));
   $('svNightSwitch').disabled = !s.enabled;
   $('svNote').textContent = s.enabled
-    ? `${s.minutes} 分钟无操作进入${s.style === 'classic' ? '大时钟' : '翻页时钟'}`
+    ? (s.style === 'black' ? `${s.minutes} 分钟无操作进入纯黑屏保并同步熄屏` : `${s.minutes} 分钟无操作进入${s.style === 'classic' ? '大时钟' : '翻页时钟'}`)
     : '已关闭，无操作将按下方设置直接熄屏';
 }
 async function sendScreensaver(changes) {
@@ -609,23 +610,28 @@ for (const b of $('svMinutes').children) b.addEventListener('click', () => {
   if (!svSetting().enabled) return;
   sendScreensaver({ minutes: Number(b.dataset.m) });
 });
+let screenRevision = 0, svPreviewRequest = 0;
 $('svPreviewBtn').addEventListener('click', async () => {
   if (!svSetting().enabled) return;
   blurSheetInput();
   const style = svSetting().style;
+  const request = ++svPreviewRequest;
+  const revision = screenRevision;
+  const phase = ui.status.screen_phase;
   try {
-    const r = await (await fetch('/api/screensaver/preview', {
+    const response = await fetch('/api/screensaver/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ style }),
-    })).json();
-    if (r && r.ok === false) { toast(r.error || '暂时无法预览', 'error'); return; }
-    const nowD = new Date();
-    const hm = nowD.getHours() * 60 + nowD.getMinutes();
-    const nightNow = hm >= 23 * 60 || hm < 6 * 60 + 30;
-    handlers.screen({ phase: 'saver', style: (r && r.style) || style, night: nightNow, preview: true, reason: 'preview' });
+    });
+    const r = await response.json();
+    if (request !== svPreviewRequest) return;
+    if (!response.ok || !r?.ok) { toast(r?.error || '暂时无法预览', 'error'); return; }
+    if (revision === screenRevision && phase === ui.status.screen_phase) {
+      handlers.screen({ phase: 'saver', style: r.style || style, night: !!r.night, preview: true, reason: 'preview' });
+    }
   } catch (e) {
-    toast('预览失败：客户端没有响应', 'error');
+    if (request === svPreviewRequest && revision === screenRevision) toast('预览失败：客户端没有响应', 'error');
   }
 });
 
@@ -637,16 +643,20 @@ function offSetting() {
 let _lastOffSig = '';
 function renderScreenOff() {
   const s = offSetting();
-  const svOn = !!svSetting().enabled;
-  const sig = `${s.enabled?1:0}|${s.minutes}|${svOn?1:0}`;
+  const sv = svSetting();
+  const svOn = !!sv.enabled;
+  const svBlack = svOn && sv.style === 'black';
+  const sig = `${s.enabled?1:0}|${s.minutes}|${svOn?1:0}|${svBlack?1:0}`;
   if (sig === _lastOffSig) return;
   _lastOffSig = sig;
   $('offSwitch').setAttribute('aria-checked', String(s.enabled));
   $('offMinutes').classList.toggle('off', !s.enabled);
   for (const b of $('offMinutes').children) b.classList.toggle('on', Number(b.dataset.m) === s.minutes);
-  $('offNote').textContent = svOn
-    ? (s.enabled ? `进入屏保后再过 ${s.minutes} 分钟自动熄屏` : '保持纯黑屏保常亮，不自动熄屏')
-    : (s.enabled ? `${s.minutes} 分钟没人碰、也没在对话就熄屏` : '屏幕一直亮着');
+  $('offNote').textContent = svBlack
+    ? '当前为纯黑屏保，进入屏保即同步熄屏（无亮光）'
+    : svOn
+      ? (s.enabled ? `进入屏保后再过 ${s.minutes} 分钟自动熄屏` : '屏保会一直亮着，不自动熄屏')
+      : (s.enabled ? `${s.minutes} 分钟没人碰、也没在对话就熄屏` : '屏幕一直亮着');
 }
 async function sendScreenOff(changes) {
   Object.assign(offEdit, changes);
@@ -876,8 +886,17 @@ function showSection(name) {
   try { window.dispatchEvent(new CustomEvent('ts-settings-section', { detail: name })); } catch (e) { /* no settings.js */ }
 }
 function openSettingsSheet(section) {
+  let part = '';                       // 'music:smb'：开到「音乐」，并展开 SMB 那一项（音乐页的「设置」按钮）
+  if (typeof section === 'string' && section.includes(':')) [section, part] = section.split(':');
   clearWifiPaneTimer();
-  if ($('wifi')?.classList.contains('on') && wifi.busy) { ++wifiOpSeq; wifi.busy = false; wifi.connectId = null; }
+  if ($('wifi')?.classList.contains('on')) {
+    if (wifi.busy) { ++wifiOpSeq; wifi.busy = false; wifi.connectId = null; }
+    ++wifiDns.seq; wifiDns.busy = false;
+    ++wifiProxy.seq; wifiProxy.busy = false;
+    wifiProxy.password = '';
+    if ($('wProxyPass')) $('wProxyPass').value = '';
+    wifiProxy.showPw = false;
+  }
   $('wifi')?.classList.remove('on');
   $('sheet')?.classList.remove('on');
   const opened = !$('settings').classList.contains('on');
@@ -887,6 +906,7 @@ function openSettingsSheet(section) {
   else if (section === true || opened) showSection(section === true ? 'display' : setSection);
   renderBright();
   if (setSection === 'display') pollDisplayState();
+  if (part) try { window.dispatchEvent(new CustomEvent('ts-settings-part', { detail: { section, part } })); } catch (e) { /* no settings.js */ }
 }
 $('setNav').addEventListener('click', e => {
   const t = elTarget(e), b = t && t.closest && t.closest('button[data-sec]');
@@ -1481,19 +1501,23 @@ async function testWifiDns() {
     return;
   }
   blurSheetInput();
+  const seq = ++wifiDns.seq;
   wifiDns.busy = true;
   dnsMsg(`正在并发测试 ${servers.length} 个 DNS 响应速度…`, 'wait');
   renderWifiDns();
   try {
     const r = await shellCall('test_dns', { uuid: wifiDns.uuid, ssid: wifiDns.ssid, servers });
+    if (seq !== wifiDns.seq) return;
     if (r?.ok) dnsMsg(`DNS 测试通过：${r.summary}`, 'ok');
     else {
       if (r?.reason === 'not_active') wifiDns.uuid = '';
       dnsMsg(r?.error || 'DNS 连通测试未通过', 'bad');
     }
   } finally {
-    wifiDns.busy = false;
-    renderWifiDns();
+    if (seq === wifiDns.seq) {
+      wifiDns.busy = false;
+      renderWifiDns();
+    }
   }
 }
 async function saveWifiDns() {
@@ -1507,12 +1531,14 @@ async function saveWifiDns() {
     return;
   }
   blurSheetInput();
+  const seq = ++wifiDns.seq;
   wifiDns.busy = true;
   dnsMsg('正在保存并应用 DNS 设置…', 'wait');
   renderWifiDns();
   try { window.dispatchEvent(new CustomEvent('ts-settings-save', { detail: 'busy' })); } catch (e) {}
   try {
     const r = await shellCall('set_dns', { uuid: wifiDns.uuid, ssid: wifiDns.ssid, mode: wifiDns.mode, servers });
+    if (seq !== wifiDns.seq) return;
     if (r && r.ok) {
       ++wifiDetailReq;
       wifiDetail = r;
@@ -1527,8 +1553,10 @@ async function saveWifiDns() {
       try { window.dispatchEvent(new CustomEvent('ts-settings-save', { detail: '' })); } catch (e) {}
     }
   } finally {
-    wifiDns.busy = false;
-    renderWifiDns();
+    if (seq === wifiDns.seq) {
+      wifiDns.busy = false;
+      renderWifiDns();
+    }
   }
 }
 
@@ -1665,11 +1693,13 @@ async function testWifiProxy() {
     if (!payload) return;
   }
   blurSheetInput();
+  const seq = ++wifiProxy.seq;
   wifiProxy.busy = true;
   proxyMsg(wifiProxy.mode === 'pac' ? '正在获取并校验 PAC 脚本…' : '正在通过此代理测试 HTTPS 连接…', 'wait');
   renderWifiProxy();
   try {
     const r = await shellCall('test_proxy', payload);
+    if (seq !== wifiProxy.seq) return;
     if (r?.ok) {
       proxyMsg(wifiProxy.mode === 'pac' ? `PAC 脚本有效（${r.latency_ms} ms）` : `HTTPS 连接通过（${r.latency_ms} ms）`, 'ok');
     } else {
@@ -1677,8 +1707,10 @@ async function testWifiProxy() {
       proxyMsg(r?.error || '代理测试未连通', 'bad');
     }
   } finally {
-    wifiProxy.busy = false;
-    renderWifiProxy();
+    if (seq === wifiProxy.seq) {
+      wifiProxy.busy = false;
+      renderWifiProxy();
+    }
   }
 }
 async function saveWifiProxy() {
@@ -1697,12 +1729,14 @@ async function saveWifiProxy() {
     payload.pac_url = pacUrl;
   }
   blurSheetInput();
+  const seq = ++wifiProxy.seq;
   wifiProxy.busy = true;
   proxyMsg('正在应用代理配置并同步服务…', 'wait');
   renderWifiProxy();
   try { window.dispatchEvent(new CustomEvent('ts-settings-save', { detail: 'busy' })); } catch (e) {}
   try {
     const r = await shellCall('set_proxy', payload);
+    if (seq !== wifiProxy.seq) return;
     if (r && r.ok) {
       ++wifiDetailReq;
       wifiDetail = r;
@@ -1717,8 +1751,10 @@ async function saveWifiProxy() {
       try { window.dispatchEvent(new CustomEvent('ts-settings-save', { detail: '' })); } catch (e) {}
     }
   } finally {
-    wifiProxy.busy = false;
-    renderWifiProxy();
+    if (seq === wifiProxy.seq) {
+      wifiProxy.busy = false;
+      renderWifiProxy();
+    }
   }
 }
 
@@ -1984,6 +2020,11 @@ function closeBaseSheets() {
   blurSheetInput();
   clearWifiPaneTimer();
   if (wifi.busy) { ++wifiOpSeq; wifi.busy = false; wifi.connectId = null; }
+  ++wifiDns.seq; wifiDns.busy = false;
+  ++wifiProxy.seq; wifiProxy.busy = false;
+  wifiProxy.password = '';
+  if ($('wProxyPass')) $('wProxyPass').value = '';
+  wifiProxy.showPw = false;
   clearTimeout(dispPollTimer); dispPollTimer = 0;
   $('settings')?.classList.remove('on');
   $('wifi')?.classList.remove('on');
@@ -2267,13 +2308,15 @@ const handlers = {
       handlers.screen({
         phase: s.status.screen_phase,
         night: !!s.status.screen_night,
-        style: s.status.screensaver && s.status.screensaver.style,
+        style: s.status.screen_style || s.status.screensaver?.style,
+        preview: !!s.status.screen_preview,
         reason: 'snapshot',
       });
     }
   },
   screen(d) {
     if (!d || typeof d !== 'object') return;
+    screenRevision++;
     if (d.phase) ui.status.screen_phase = d.phase;
     ui.status.screen_night = !!d.night;
     if (d.phase === 'awake') _syncXzClockOnWake();

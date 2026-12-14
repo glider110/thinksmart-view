@@ -588,6 +588,9 @@ class ClashTests(Base):
         self.assertEqual(r.status, 204)
         r = await self.client.put('/admin/api/clash/configs?force=true', json={'path': '', 'payload': ''}, headers=self.hdr())
         self.assertEqual(r.status, 200)
+        r = await self.client.post('/admin/api/clash/configs/geo', json={}, headers=self.hdr())
+        self.assertEqual(r.status, 200)
+        self.assertEqual(self.seen[-1]['path'], '/configs/geo')
 
     async def test_wrong_secret_reported(self):
         self.admin.secret = 'wrong'
@@ -718,15 +721,20 @@ class IntercomProxyTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(I._peer_ok(ip), ip)
         for ip in ('8.8.8.8', '203.0.113.10', '2408:832a:1c4:31f0::1', '', None, 'x'):
             self.assertFalse(I._peer_ok(ip), ip)
-        hdr = {'Host': '192.168.1.88:18091', 'X-Real-IP': '1.2.3.4', 'X-Forwarded-For': '1.2.3.4', 'X-Forwarded-Proto': 'https',
+        hdr = {'Host': '192.168.1.88:18091', 'X-Real-IP': '192.168.1.99', 'X-Forwarded-For': '192.168.1.99', 'X-Forwarded-Proto': 'https',
                'Cookie': 'a=1', 'X-TS-Peer': 'spoof', 'X-TS-Orig-Host': 'spoof'}
         lan = I._admin_fwd_headers(hdr, '192.168.1.23')          # 局域网直连：不信它自己带的转发头
         self.assertNotIn('X-Real-IP', lan)
         self.assertNotIn('X-Forwarded-Proto', lan)
+        self.assertNotIn('X-TS-WAN', lan)
         self.assertEqual(lan['X-TS-Peer'], '192.168.1.23')
         self.assertEqual(lan['X-TS-Orig-Host'], '192.168.1.88:18091')
         self.assertEqual(lan['Cookie'], 'a=1')
-        tun = I._admin_fwd_headers(hdr, '127.0.0.1')              # 隧道来的：保留 nginx 加的访问者 IP
+        # 公网代理 IP 经局域网反代（Host 被改写成内网地址）时 fail-closed 打标 X-TS-WAN=1，仍剥离伪造 X-Real-IP
+        lan_wan_proxy = I._admin_fwd_headers({**hdr, 'X-Real-IP': '1.2.3.4'}, '192.168.1.23')
+        self.assertNotIn('X-Real-IP', lan_wan_proxy)
+        self.assertEqual(lan_wan_proxy.get('X-TS-WAN'), '1')
+        tun = I._admin_fwd_headers({**hdr, 'X-Real-IP': '1.2.3.4'}, '127.0.0.1')  # 隧道来的：保留 nginx 加的访问者 IP
         self.assertEqual(tun['X-Real-IP'], '1.2.3.4')
         self.assertEqual(tun['X-TS-Peer'], '127.0.0.1')
 
@@ -946,10 +954,15 @@ class Round65AdminAuditTests(Base):
         r_bad = await self.client.patch('/admin/api/clash/rules/disable', json={'evil': 'x'}, headers=self.hdr())
         self.assertEqual(r_bad.status, 403)
 
-        # config.js self-heals stale endpointList
+        # config.js self-heals stale endpointList, seeds raw selectedEndpoint + window.metacubexd, skips /setup, and syncs cmyk/night themes
         r_cfg = await self.client.get('/admin/clash-ui/config.js')
         cfg_txt = await r_cfg.text()
         self.assertIn("localStorage.removeItem('endpointList')", cfg_txt)
+        self.assertIn('window.metacubexd', cfg_txt)
+        self.assertIn("localStorage.setItem('selectedEndpoint', String(hit.id))", cfg_txt)
+        self.assertNotIn("JSON.stringify(hit.id)", cfg_txt)
+        for tok in ("'cmyk'", "'night'", 'window.tsSetTheme', 'StorageEvent', '#/setup'):
+            self.assertIn(tok, cfg_txt)
 
     async def test_ambient_sound_status_and_embed_ack_safety(self):
         await self.login()
@@ -967,8 +980,10 @@ class Round65AdminAuditTests(Base):
 
         # Verify page & intercom embed invariants
         adm_html = open(ADMIN_HTML, encoding='utf-8').read()
-        for tok in ('showConnErr', 'bootSession', 'closeClashFull', 'clashStopTimers'):
+        for tok in ('showConnErr', 'bootSession', 'closeClashFull', 'clashStopTimers',
+                    'openClashFull', 'pushClashTheme', "'cmyk'", "'night'"):
             self.assertIn(tok, adm_html)
+        self.assertNotIn('clashMain', adm_html)
         ic_src = open(INTERCOM_PY, encoding='utf-8').read()
         self.assertIn("$('msgBox').offsetParent !== null", ic_src)
         self.assertIn('_msgVisibleInEmbed()', ic_src)
@@ -2276,7 +2291,7 @@ class SettingsConsoleTests(Base):
             'ttsEdgeVolume', 'asrSherpaHwScore', 'sessStopNotifyEn', 'sessEndPromptAi',
             'studyShutterWarn', 'devShutterWarnNote', 'devDeskTimerBar', 'btnStopDeskTimer',
             'btnAbortVoice', 'qqSleepBox', 'qqSleepSoundSel', 'qqSleepVolInp',
-            'btnStartQqSleep', 'btnStopQqSleep', 'updClashGeo', 'clashFindProc',
+            'btnStartQqSleep', 'btnStopQqSleep', 'clashFull', 'fb-clash',
         ):
             self.assertIn(f'id="{dom_id}"', html, dom_id)
         self.assertIn('支持 10 家云端/兼容网关', html)
@@ -2439,8 +2454,8 @@ class SettingsConsoleTests(Base):
         for marker in (
             'id="btnTestVoiceWeather"',
             'id="qqPlayModeSel"', 'id="sysHwStats"', 'id="hwDiskFree"', 'id="hwMemAvail"',
-            'id="hwCpuTemp"', 'id="hwUptime"', 'id="tutStatsSub"', 'data-ndelay=',
-            'function getEffectiveVendorCfg(', 'function testSingleNode(',
+            'id="hwCpuTemp"', 'id="hwUptime"', 'id="tutStatsSub"', 'openClashFull',
+            'function getEffectiveVendorCfg(',
             'clear_metaso_key:', 'clear_amap_key:', 'clear_secret:', 'vendor_drafts:',
             "'btnPullHubTts'",
         ):
@@ -2767,6 +2782,92 @@ class SettingsConsoleTests(Base):
         self.assertEqual(disp_state['preview_calls'], [{'level': 75}])
         self.assertIs(j_wake['device']['screen_on'], True)
 
+    async def test_r80_live_adjust_and_extra_subtabs(self):
+        """即时亮度/主音量/闹钟音量调节接口 live_adjust 与设备与系统 4 分组子页签回归。"""
+        await self.login()
+        calls = []
+        dark_room = {'on': False}
+
+        mon_app = web.Application()
+        async def mon_disp(req):
+            body = await req.json()
+            calls.append(('display', body))
+            if body.get('auto') and dark_room['on']:
+                return web.json_response({'error': '暂时没有光线读数，请先手动调整'}, status=400)
+            return web.json_response({'ok': True, 'auto': bool(body.get('auto', False)), 'level': body.get('level', 66)})
+        mon_app.router.add_route('*', '/api/display', mon_disp)
+
+        cli_app = web.Application()
+        async def cli_post(req):
+            calls.append((req.path, await req.json()))
+            return web.json_response({'ok': True})
+        for p in ('/api/volume', '/api/alarm-volume', '/api/brightness', '/api/bluetooth'):
+            cli_app.router.add_post(p, cli_post)
+
+        A.MONITOR_API = await self.fake(mon_app)
+        A.CLIENT_API = await self.fake(cli_app)
+
+        # 1) Brightness only -> only display + CLIENT_CFG.brightness updated
+        r_b = await self.client.post('/admin/api/settings/device', json={
+            'action': 'live_adjust', 'auto_brightness': False, 'brightness': 42,
+        }, headers=self.hdr())
+        self.assertEqual(r_b.status, 200, await r_b.text())
+        jb = await r_b.json()
+        self.assertEqual(jb['applied'], {'auto_brightness': False, 'brightness': 42})
+        self.assertEqual(calls, [('display', {'level': 42})])
+        self.assertEqual(json.loads(A.CLIENT_CFG.read_text(encoding='utf-8'))['brightness'], 42)
+
+        # 2) Auto-brightness with ambient warning in dark room
+        calls.clear()
+        dark_room['on'] = True
+        r_a = await self.client.post('/admin/api/settings/device', json={
+            'action': 'live_adjust', 'auto_brightness': True,
+        }, headers=self.hdr())
+        self.assertEqual(r_a.status, 200, await r_a.text())
+        ja = await r_a.json()
+        self.assertFalse(ja['applied']['auto_brightness'])
+        self.assertIn('光线读数', ja['warn'])
+        self.assertEqual(calls, [('display', {'auto': True})])
+
+        # 3) Main volume only -> only /api/volume + CLIENT_CFG.volume
+        calls.clear()
+        r_v = await self.client.post('/admin/api/settings/device', json={
+            'action': 'live_adjust', 'volume': 38,
+        }, headers=self.hdr())
+        self.assertEqual(r_v.status, 200, await r_v.text())
+        self.assertEqual((await r_v.json())['applied'], {'volume': 38})
+        self.assertEqual(calls, [('/api/volume', {'volume': 38})])
+        self.assertEqual(json.loads(A.CLIENT_CFG.read_text(encoding='utf-8'))['volume'], 38)
+
+        # 4) Alarm volume only -> only /api/alarm-volume + CLIENT_CFG.alarm_volume
+        calls.clear()
+        r_av = await self.client.post('/admin/api/settings/device', json={
+            'action': 'live_adjust', 'alarm_volume': 88,
+        }, headers=self.hdr())
+        self.assertEqual(r_av.status, 200, await r_av.text())
+        self.assertEqual((await r_av.json())['applied'], {'alarm_volume': 88})
+        self.assertEqual(calls, [('/api/alarm-volume', {'volume': 88})])
+        self.assertEqual(json.loads(A.CLIENT_CFG.read_text(encoding='utf-8'))['alarm_volume'], 88)
+
+        # 5) Invalid payloads rejected cleanly
+        for bad in (
+            {'action': 'live_adjust'},
+            {'action': 'live_adjust', 'volume': True},
+            {'action': 'live_adjust', 'brightness': 'bad'},
+        ):
+            r_bad = await self.client.post('/admin/api/settings/device', json=bad, headers=self.hdr())
+            self.assertEqual(r_bad.status, 400, bad)
+
+        # 6) ADMIN_HTML structure & live slider wiring invariants
+        adm_html = open(ADMIN_HTML, encoding='utf-8').read()
+        for tok in (
+            'id="extraSubTabs"', 'id="extraSec-device"', 'id="extraSec-music"',
+            'id="extraSec-system"', 'id="extraSec-security"',
+            'switchExtraSub', "action: 'live_adjust'", 'scheduleDevLive',
+            "'devBri'", "'devAutoBri'", "'devVol'", "'devAlarmVol'",
+        ):
+            self.assertIn(tok, adm_html)
+
 
 class Round111AdminAuthAndWanGateTests(Base):
     """2026-11-23 R111：后台初始账号密码 admin/admin、专属 18443 隧道继续免密、公网外网访问默认关闭且受后台按钮+账号密码双重门控。"""
@@ -2955,9 +3056,13 @@ class Round111AdminAuthAndWanGateTests(Base):
                 r_m = await cli.get('/?embed=msg', headers={**wan_h, 'Cookie': f'ts_wan={tok}'})
                 self.assertEqual(r_m.status, 200)
 
-                # 验证 X-TS-WAN 防伪造头：局域网转发清空伪造头，直连非内网地址自动打标 X-TS-WAN=1
-                spoof = I._admin_fwd_headers({'Host': '192.168.1.88:18091', 'X-TS-WAN': '1', 'X-Real-IP': '8.8.8.8'}, '192.168.1.23')
+                # 验证 X-TS-WAN 防伪造头：局域网转发清空伪造头；带公网 X-Real-IP 的反代与直连非内网地址自动打标 X-TS-WAN=1
+                spoof = I._admin_fwd_headers({'Host': '192.168.1.88:18091', 'X-TS-WAN': '1', 'X-Real-IP': '192.168.1.99'}, '192.168.1.23')
                 self.assertNotIn('X-TS-WAN', spoof)
+                self.assertNotIn('X-Real-IP', spoof)
+                lan_proxy = I._admin_fwd_headers({'Host': '192.168.1.88:18091', 'X-TS-WAN': '1', 'X-Real-IP': '8.8.8.8'}, '192.168.1.23')
+                self.assertEqual(lan_proxy.get('X-TS-WAN'), '1')
+                self.assertNotIn('X-Real-IP', lan_proxy)
                 ext = I._admin_fwd_headers({'Host': 'panel.example.com', 'X-Forwarded-Proto': 'https'}, '203.0.113.5')
                 self.assertEqual(ext.get('X-TS-WAN'), '1')
             finally:

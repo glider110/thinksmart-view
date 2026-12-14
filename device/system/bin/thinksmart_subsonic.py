@@ -7,13 +7,17 @@ cover art proxy caching, synced lyrics parsing, and safe stream URL verification
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import re
 import secrets
 import socket
+import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -26,18 +30,39 @@ SUBSONIC_CLIENT_NAME = 'ThinkSmartView'
 MAX_API_BYTES = 2 * 1024 * 1024
 MAX_COVER_BYTES = 2 * 1024 * 1024
 _COVER_CACHE_MAX = 48
-_COVER_CACHE_BYTES = 8 * 1024 * 1024
+_COVER_CACHE_BYTES = 4 * 1024 * 1024
+_NEGATIVE_COVER_TTL = 300.0
 _RASTER_TYPES = frozenset({'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'image/bmp'})
 _STAR_CACHE_TTL = 20.0
 
+VALID_PROTOCOLS = frozenset({'subsonic', 'fnmusic', 'smb'})
+SOURCE_ORDER = ('subsonic', 'fnmusic', 'smb')
+DEFAULT_SOURCE_NAMES: dict[str, str] = {
+    'subsonic': 'NAS音乐',
+    'fnmusic': '飞牛音乐',
+    'smb': 'SMB共享',
+}
+
 DEFAULT_SUBSONIC_CONFIG: dict[str, object] = {
     'enabled': False,
+    'protocol': 'subsonic',
     'name': 'NAS音乐',
     'url': '',
     'username': '',
     'subsonic_password': '',
     'raw_stream': True,
 }
+
+
+def default_source_config(source: str = 'subsonic') -> dict[str, object]:
+    p = str(source or 'subsonic').strip().lower()
+    if p not in VALID_PROTOCOLS:
+        p = 'subsonic'
+    return {
+        **DEFAULT_SUBSONIC_CONFIG,
+        'protocol': p,
+        'name': DEFAULT_SOURCE_NAMES[p],
+    }
 
 _LOSSLESS_SUFFIXES = frozenset({'FLAC', 'WAV', 'ALAC', 'APE', 'AIFF', 'DSF', 'DFF', 'WV'})
 _COVER_ID_RE = re.compile(r'^[A-Za-z0-9_.:@%-]{1,180}$')
@@ -48,36 +73,90 @@ _VALID_ALBUM_TYPES = frozenset({
 })
 
 _COVER_LOCK = threading.Lock()
-_COVER_CACHE: dict[tuple[str, str, int], tuple[float, bytes, str]] = {}
+_COVER_CACHE: dict[tuple[str, str, int], tuple[float, bytes | None, str]] = {}
 _STAR_LOCK = threading.Lock()
 _STAR_CACHE: dict[str, tuple[float, set[str]]] = {}
 _PLAYLIST_LOCK = threading.Lock()
 _PLAYLIST_CACHE = {}
 
 
-def clear_caches() -> None:
-    with _COVER_LOCK:
-        _COVER_CACHE.clear()
-    with _STAR_LOCK:
-        _STAR_CACHE.clear()
-    with _PLAYLIST_LOCK:
-        _PLAYLIST_CACHE.clear()
+def _protocol_of(sub: dict) -> str:
+    p = str(sub.get('protocol') or 'subsonic').strip().lower()
+    return p if p in VALID_PROTOCOLS else 'subsonic'
 
 
-def _extract_sub_dict(cfg: object) -> dict:
+def clear_caches(source: str | None = None) -> None:
+    src = str(source).strip().lower() if source else ''
+    if not src or src == 'subsonic':
+        with _COVER_LOCK:
+            _COVER_CACHE.clear()
+        with _STAR_LOCK:
+            _STAR_CACHE.clear()
+        with _PLAYLIST_LOCK:
+            _PLAYLIST_CACHE.clear()
+    if not src or src == 'fnmusic':
+        fnm = sys.modules.get('thinksmart_fnmusic')
+        if fnm is not None and hasattr(fnm, 'clear_caches'):
+            with contextlib.suppress(Exception):
+                fnm.clear_caches()
+    if not src or src == 'smb':
+        smbm = sys.modules.get('thinksmart_smb_music')
+        if smbm is not None and hasattr(smbm, 'clear_caches'):
+            with contextlib.suppress(Exception):
+                smbm.clear_caches()
+
+
+def _extract_sub_dict(cfg: object, source: str | None = None) -> dict:
+    src = str(source).strip().lower() if source else ''
     if not isinstance(cfg, dict):
-        return {}
+        return default_source_config(src) if src in VALID_PROTOCOLS else {}
+    if src in VALID_PROTOCOLS:
+        slot = cfg.get(src)
+        if isinstance(slot, dict):
+            if src == 'subsonic':
+                if _protocol_of(slot) == 'subsonic':
+                    return {**slot, 'protocol': 'subsonic'}
+                return default_source_config('subsonic')
+            return {**slot, 'protocol': src}
+        # Auto-migrate legacy single-slot config where `subsonic` held `fnmusic` or `smb`
+        legacy_sub = cfg.get('subsonic')
+        if src in ('fnmusic', 'smb') and isinstance(legacy_sub, dict) and _protocol_of(legacy_sub) == src:
+            return {**legacy_sub, 'protocol': src}
+        if not any(k in cfg for k in VALID_PROTOCOLS) and any(k in cfg for k in ('url', 'username', 'subsonic_password', 'raw_stream', 'enabled', 'protocol')):
+            if _protocol_of(cfg) == src:
+                return cfg
+        return default_source_config(src)
     if isinstance(cfg.get('subsonic'), dict):
         return cfg['subsonic']
-    if any(k in cfg for k in ('url', 'username', 'subsonic_password', 'raw_stream', 'enabled')):
+    if any(k in cfg for k in ('url', 'username', 'subsonic_password', 'raw_stream', 'enabled', 'protocol')):
         return cfg
     return {}
+
+
+def extract_all_sources(cfg: object) -> dict[str, dict]:
+    return {src: _extract_sub_dict(cfg, source=src) for src in SOURCE_ORDER}
+
+
+def public_all_sources(cfg: object) -> dict[str, dict[str, object]]:
+    return {src: public_subsonic_config(cfg, source=src) for src in SOURCE_ORDER}
+
+
+def any_source_active(cfg: object) -> bool:
+    return any(is_subsonic_active(cfg, source=src) for src in SOURCE_ORDER)
 
 
 def _is_forbidden_ip(ip_obj) -> bool:
     mapped = getattr(ip_obj, 'ipv4_mapped', None)
     if mapped is not None:
-        ip_obj = mapped
+        return _is_forbidden_ip(mapped)
+    s64 = getattr(ip_obj, 'sixtofour', None)
+    if s64 is not None and _is_forbidden_ip(s64):
+        return True
+    trd = getattr(ip_obj, 'teredo', None)
+    if isinstance(trd, tuple):
+        for tip in trd:
+            if tip is not None and _is_forbidden_ip(tip):
+                return True
     if (
         ip_obj.is_loopback
         or ip_obj.is_link_local
@@ -103,6 +182,12 @@ def _is_allowed_subsonic_host(host: str, resolve_dns: bool = True) -> bool:
         return not _is_forbidden_ip(ip)
     except ValueError:
         pass
+    if ':' not in h:
+        try:
+            ip4 = ipaddress.IPv4Address(socket.inet_aton(h))
+            return not _is_forbidden_ip(ip4)
+        except OSError:
+            pass
     if not resolve_dns:
         return True
     try:
@@ -122,15 +207,21 @@ def _is_allowed_subsonic_host(host: str, resolve_dns: bool = True) -> bool:
     return True
 
 
+def tidy_address(raw: object) -> str:
+    """The settings pages fill in the start of an address (http:// or smb://): only that start means nothing was
+    entered, and of a whole address entered after it, its own start counts."""
+    s = str(raw if raw is not None else '').strip()
+    s = re.sub(r'^(?:(?:https?|smb|cifs):[/\\]*)+(?=(?:https?|smb|cifs):[/\\]{2})', '', s, flags=re.I)
+    return '' if re.fullmatch(r'(?:https?|smb|cifs):[/\\]*', s, flags=re.I) else s
+
+
 def validate_subsonic_url(raw_url: object, resolve_dns: bool = True) -> tuple[str | None, str | None]:
     """Normalize and validate an OpenSubsonic server base URL.
 
     Allows LAN RFC1918 / CGNAT (Tailscale) / mDNS hostnames and public HTTPS/HTTP domains.
     Rejects loopback, link-local metadata, multicast, unspecified, and malformed URLs.
     """
-    if raw_url is None:
-        return '', None
-    s = str(raw_url).strip()
+    s = tidy_address(raw_url)
     if not s:
         return '', None
     if len(s) > 512 or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in s):
@@ -141,6 +232,8 @@ def validate_subsonic_url(raw_url: object, resolve_dns: bool = True) -> tuple[st
         sp = urllib.parse.urlsplit(s)
         port = sp.port
     except ValueError:
+        return None, '服务器地址端口或格式无效'
+    if port is not None and not (1 <= port <= 65535):
         return None, '服务器地址端口或格式无效'
     if sp.scheme not in ('http', 'https'):
         return None, '服务器地址只支持 http:// 或 https://'
@@ -162,12 +255,23 @@ def validate_subsonic_url(raw_url: object, resolve_dns: bool = True) -> tuple[st
     return norm, None
 
 
-def normalize_subsonic_config(raw: object, prev: object = None) -> tuple[dict[str, object] | None, str | None]:
-    """Validate and merge incoming OpenSubsonic config update while preserving saved password if omitted."""
+def normalize_subsonic_config(raw: object, prev: object = None, *, source: str | None = None) -> tuple[dict[str, object] | None, str | None]:
+    """Validate and merge incoming NAS/OpenSubsonic/fnMusic/SMB config update while preserving saved password if omitted."""
     if not isinstance(raw, dict):
         return None, '配置参数必须是 JSON 对象'
-    prev_sub = dict(DEFAULT_SUBSONIC_CONFIG)
-    for k, v in _extract_sub_dict(prev).items():
+    src_norm = str(source).strip().lower() if source else ''
+    fixed_src = src_norm if src_norm in VALID_PROTOCOLS else ''
+    raw_proto = fixed_src or raw.get('protocol')
+    prev_hint = fixed_src or (str(raw.get('protocol') or '').strip().lower() if str(raw.get('protocol') or '').strip().lower() in VALID_PROTOCOLS else '')
+    prev_extracted = _extract_sub_dict(prev, source=prev_hint or None)
+    if not fixed_src:
+        raw_proto = raw.get('protocol', prev_extracted.get('protocol', 'subsonic'))
+    protocol = str(raw_proto if raw_proto is not None else 'subsonic').strip().lower() or 'subsonic'
+    if protocol not in VALID_PROTOCOLS:
+        return None, '协议类型仅支持 subsonic / fnmusic / smb'
+
+    prev_sub = default_source_config(protocol)
+    for k, v in prev_extracted.items():
         if k in prev_sub:
             prev_sub[k] = v
 
@@ -177,16 +281,22 @@ def normalize_subsonic_config(raw: object, prev: object = None) -> tuple[dict[st
     enabled = bool(raw.get('enabled')) if 'enabled' in raw else bool(prev_sub.get('enabled'))
     raw_stream = bool(raw.get('raw_stream')) if 'raw_stream' in raw else bool(prev_sub.get('raw_stream', True))
 
-    raw_name = raw.get('name', prev_sub.get('name', 'NAS音乐'))
-    name = str(raw_name if raw_name is not None else '').strip()[:32] or 'NAS音乐'
+    def_name = DEFAULT_SOURCE_NAMES.get(protocol, 'NAS音乐')
+    raw_name = raw.get('name', prev_sub.get('name', def_name))
+    name = str(raw_name if raw_name is not None else '').strip()[:32] or def_name
     if any(ord(c) < 0x20 or ord(c) == 0x7f for c in name):
         return None, '曲库名称包含非法字符'
 
     raw_url = raw.get('url', prev_sub.get('url', ''))
-    url, u_err = validate_subsonic_url(raw_url, resolve_dns=False)
+    if protocol == 'smb':
+        import thinksmart_smb_music as smbm
+        url, u_err = smbm.validate_smb_url(raw_url, resolve_dns=False)
+        saved_url, _ = smbm.validate_smb_url(prev_sub.get('url'), resolve_dns=False)
+    else:
+        url, u_err = validate_subsonic_url(raw_url, resolve_dns=False)
+        saved_url, _ = validate_subsonic_url(prev_sub.get('url'), resolve_dns=False)
     if u_err or url is None:
         return None, u_err or '服务器地址无效'
-    saved_url, _ = validate_subsonic_url(prev_sub.get('url'), resolve_dns=False)
 
     raw_user = raw.get('username', prev_sub.get('username', ''))
     username = str(raw_user if raw_user is not None else '').strip()[:128]
@@ -202,21 +312,27 @@ def normalize_subsonic_config(raw: object, prev: object = None) -> tuple[dict[st
             if len(pw_s) > 256 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in pw_s):
                 return None, '密码长度超限或包含非法控制字符'
             password = pw_s
-        elif url == saved_url and username == prev_sub.get('username'):
+        elif protocol == _protocol_of(prev_sub) and url == saved_url and username == prev_sub.get('username'):
             password = str(prev_sub.get('subsonic_password') or '')
         else:
             password = ''
 
     if enabled:
         if not url:
+            if protocol == 'smb':
+                return None, '启用前请先填写 SMB 共享地址（如 smb://192.168.1.10/music）'
+            if protocol == 'fnmusic':
+                return None, '启用前请先填写飞牛音乐服务器地址'
             return None, '启用前请先填写 Navidrome / OpenSubsonic 服务器地址'
-        if not username:
-            return None, '启用前请先填写登录用户名'
-        if not password:
-            return None, '启用前请先填写登录密码'
+        if protocol != 'smb':
+            if not username:
+                return None, '启用前请先填写登录用户名'
+            if not password:
+                return None, '启用前请先填写登录密码'
 
     return {
         'enabled': enabled,
+        'protocol': protocol,
         'name': name,
         'url': url,
         'username': username,
@@ -225,18 +341,22 @@ def normalize_subsonic_config(raw: object, prev: object = None) -> tuple[dict[st
     }, None
 
 
-def public_subsonic_config(cfg: object) -> dict[str, object]:
-    sub = _extract_sub_dict(cfg)
+def public_subsonic_config(cfg: object, source: str | None = None) -> dict[str, object]:
+    src_norm = str(source).strip().lower() if source else ''
+    sub = _extract_sub_dict(cfg, source=source)
+    protocol = src_norm if src_norm in VALID_PROTOCOLS else _protocol_of(sub)
+    def_name = DEFAULT_SOURCE_NAMES.get(protocol, 'NAS音乐')
     url = str(sub.get('url') or '').strip()
     user = str(sub.get('username') or '').strip()
     has_pw = bool(str(sub.get('subsonic_password') or ''))
     enabled = bool(sub.get('enabled'))
-    configured = bool(url and user and has_pw)
+    configured = bool(url) if protocol == 'smb' else bool(url and user and has_pw)
     return {
         'enabled': enabled,
+        'protocol': protocol,
         'configured': configured,
         'active': bool(enabled and configured),
-        'name': str(sub.get('name') or 'NAS音乐').strip() or 'NAS音乐',
+        'name': str(sub.get('name') or def_name).strip() or def_name,
         'url': url,
         'username': user,
         'has_password': has_pw,
@@ -244,13 +364,13 @@ def public_subsonic_config(cfg: object) -> dict[str, object]:
     }
 
 
-def is_subsonic_active(cfg: object) -> bool:
-    pub = public_subsonic_config(cfg)
+def is_subsonic_active(cfg: object, source: str | None = None) -> bool:
+    pub = public_subsonic_config(cfg, source=source)
     return bool(pub['active'])
 
 
 def _cfg_sig(sub: dict) -> str:
-    credentials = (sub.get('url'), sub.get('username'), sub.get('subsonic_password'))
+    credentials = (_protocol_of(sub), sub.get('url'), sub.get('username'), sub.get('subsonic_password'))
     return hashlib.sha256(repr(credentials).encode('utf-8')).hexdigest()
 
 
@@ -275,16 +395,22 @@ def _connect_checked(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_add
         _is_forbidden_ip(ipaddress.ip_address(entry[4][0].split('%', 1)[0])) for entry in addresses
     ):
         raise OSError('服务器解析到禁止访问的地址')
+    addresses.sort(key=lambda e: 0 if e[0] == socket.AF_INET else 1)
     last_error = None
-    deadline = None if timeout in (None, socket._GLOBAL_DEFAULT_TIMEOUT) else time.monotonic() + timeout
-    for family, kind, protocol, _, target in addresses:
+    # a long timeout is for slow answers (a NAS disk that has to spin up), not for an address that does not exist
+    deadline = None if timeout in (None, socket._GLOBAL_DEFAULT_TIMEOUT) else time.monotonic() + min(timeout, 8.0)
+    n_addrs = len(addresses)
+    for idx_a, (family, kind, protocol, _, target) in enumerate(addresses):
         conn = socket.socket(family, kind, protocol)
         try:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError('连接 NAS 超时')
-                conn.settimeout(remaining)
+                if n_addrs > 1 and idx_a < n_addrs - 1:
+                    conn.settimeout(min(remaining, max(1.5, remaining / (n_addrs - idx_a))))
+                else:
+                    conn.settimeout(remaining)
             if source_address is not None:
                 conn.bind(source_address)
             conn.connect(target)
@@ -364,6 +490,36 @@ def _redact_err_text(msg: object) -> str:
     return s[:180]
 
 
+def net_error_text(exc: BaseException, server: str = '服务器') -> str:
+    """Connection trouble in words that say what to check (the library texts are English)."""
+    reason = getattr(exc, 'reason', None)
+    if not isinstance(reason, (BaseException, str)) or not reason:
+        reason = exc
+    low = str(reason).lower()
+    if isinstance(reason, socket.gaierror):
+        return '找不到这个主机名，请改填 IP 地址'
+    if 'cross-origin redirect' in low:
+        return f'{server}要求改用另一个地址（多半是强制 https），请填写浏览器里最终打开的地址，或在 NAS 上关闭强制 https'
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return 'https 证书不受信任，请改用 http:// 地址，或填写证书对应的域名'
+    if isinstance(reason, ssl.SSLError):
+        return 'https 连接失败，这个端口可能只支持 http，请把地址改成 http:// 开头'
+    if isinstance(reason, ConnectionRefusedError):
+        return f'{server}拒绝连接，请检查端口是否正确、服务是否已启动'
+    if isinstance(reason, (ConnectionResetError, BrokenPipeError, http.client.HTTPException)):
+        return f'{server}中断了连接，请检查地址和端口是否正确'
+    if isinstance(reason, TimeoutError) or 'timed out' in low or '超时' in low:
+        return f'{server}没有回应，请检查地址是否正确、是否已开机、是否在同一个网络'
+    if isinstance(reason, OSError) and reason.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN, errno.ENETDOWN):
+        return f'连不上{server}，请检查地址是否正确、是否已开机、是否在同一个网络'
+    return _redact_err_text(reason) or type(reason).__name__
+
+
+class SongError(RuntimeError):
+    """The server answers, but not with this song: the next one may well play."""
+    song_only = True
+
+
 def _read_bounded(resp, max_bytes: int) -> bytes:
     buf = bytearray()
     while True:
@@ -400,9 +556,11 @@ def _api_get_json(cfg: object, endpoint: str, params: dict | None = None, timeou
         with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
             raw = _read_bounded(resp, MAX_API_BYTES)
     except urllib.error.HTTPError as he:
+        with contextlib.suppress(Exception):
+            he.close()
         raise RuntimeError(f'服务器返回 HTTP {he.code}') from None
-    except urllib.error.URLError as ue:
-        raise RuntimeError(f'无法连接服务器：{_redact_err_text(ue.reason)}') from None
+    except (OSError, http.client.HTTPException) as exc:      # URLError is an OSError
+        raise RuntimeError(f'无法连接服务器：{net_error_text(exc)}') from None
     except Exception as exc:
         raise RuntimeError(f'请求失败：{_redact_err_text(exc)}') from None
 
@@ -424,11 +582,20 @@ def _api_get_json(cfg: object, endpoint: str, params: dict | None = None, timeou
     return sr
 
 
-def ping(cfg: object, timeout: float = 5.0) -> dict[str, object]:
-    """Ping OpenSubsonic server and return compatibility info."""
-    sub = _extract_sub_dict(cfg)
+def ping(cfg: object, timeout: float = 5.0, *, source: str | None = None) -> dict[str, object]:
+    """Ping configured NAS music backend (OpenSubsonic / fnOS Music / SMB)."""
+    sub = _extract_sub_dict(cfg, source=source)
+    proto = _protocol_of(sub)
     if not str(sub.get('url') or '').strip():
         return {'ok': False, 'error': '请先填写服务器地址'}
+    if proto == 'fnmusic':
+        if not str(sub.get('username') or '').strip() or not str(sub.get('subsonic_password') or ''):
+            return {'ok': False, 'error': '请先填写飞牛音乐账号与密码'}
+        import thinksmart_fnmusic as fnm
+        return fnm.ping(sub, timeout=max(timeout, 6.0))
+    if proto == 'smb':
+        import thinksmart_smb_music as smbm
+        return smbm.ping(sub, timeout=max(timeout, 6.0))
     if not str(sub.get('username') or '').strip() or not str(sub.get('subsonic_password') or ''):
         return {'ok': False, 'error': '请先填写用户名与密码'}
     try:
@@ -438,6 +605,7 @@ def ping(cfg: object, timeout: float = 5.0) -> dict[str, object]:
             'server_version': str(sr.get('serverVersion') or sr.get('version') or ''),
             'server_type': str(sr.get('type') or 'OpenSubsonic'),
             'open_subsonic': bool(sr.get('openSubsonic')),
+            'detail': ' '.join(str(x)[:24] for x in (sr.get('type'), sr.get('serverVersion') or sr.get('version')) if x),
             'error': '',
         }
     except Exception as exc:
@@ -498,6 +666,7 @@ def format_song(song: dict, server_name: str = 'NAS音乐') -> dict:
         'is_local': False,
         'is_live': False,
         'is_subsonic': True,
+        'nas_source': 'subsonic',
     }
 
 
@@ -515,12 +684,19 @@ def _song_list_from(raw_list, server_name: str) -> list[dict]:
     return out
 
 
-def get_playlists(cfg: object, timeout: float = 4.0, force: bool = False) -> tuple[list[dict], str | None]:
+def get_playlists(cfg: object, timeout: float = 4.0, force: bool = False, *, source: str | None = None) -> tuple[list[dict], str | None]:
     """Return virtual NAS collections plus user playlists from OpenSubsonic."""
-    sub = _extract_sub_dict(cfg)
+    sub = _extract_sub_dict(cfg, source=source)
     pub = public_subsonic_config(sub)
     if not pub['active']:
         return [], None
+    proto = _protocol_of(sub)
+    if proto == 'fnmusic':
+        import thinksmart_fnmusic as fnm
+        return fnm.get_playlists(sub, timeout=max(timeout, 5.0), force=force)
+    if proto == 'smb':
+        import thinksmart_smb_music as smbm
+        return smbm.get_playlists(sub, timeout=max(timeout, 6.0), force=force)
     key = (_cfg_sig(sub), pub['name'])
     with _PLAYLIST_LOCK:
         cached = _PLAYLIST_CACHE.get(key)
@@ -536,9 +712,9 @@ def get_playlists(cfg: object, timeout: float = 4.0, force: bool = False) -> tup
     raw_pls = pls_node.get('playlist') if isinstance(pls_node.get('playlist'), list) else []
     sname = str(pub['name'])
     out: list[dict] = [
-        {'id': 'subsonic:random', 'name': f'{sname} · 随机漫游', 'count': None, 'cover': '', 'is_subsonic': True, 'kind': 'random'},
-        {'id': 'subsonic:starred', 'name': f'{sname} · 收藏红心', 'count': None, 'cover': '', 'is_subsonic': True, 'kind': 'starred'},
-        {'id': 'subsonic:albums', 'name': f'{sname} · 专辑列表', 'count': None, 'cover': '', 'is_subsonic': True, 'kind': 'albums'},
+        {'id': 'subsonic:random', 'name': f'{sname} · 随机漫游', 'count': None, 'cover': '', 'is_subsonic': True, 'nas_source': 'subsonic', 'kind': 'random'},
+        {'id': 'subsonic:starred', 'name': f'{sname} · 收藏红心', 'count': None, 'cover': '', 'is_subsonic': True, 'nas_source': 'subsonic', 'kind': 'starred'},
+        {'id': 'subsonic:albums', 'name': f'{sname} · 专辑列表', 'count': None, 'cover': '', 'is_subsonic': True, 'nas_source': 'subsonic', 'kind': 'albums'},
     ]
     for p in raw_pls:
         if not isinstance(p, dict):
@@ -557,6 +733,7 @@ def get_playlists(cfg: object, timeout: float = 4.0, force: bool = False) -> tup
             'count': cnt,
             'cover': cov,
             'is_subsonic': True,
+            'nas_source': 'subsonic',
             'kind': 'playlist',
         })
     res_pls, res_err = _cache_playlists(key, (out, None), 20)
@@ -570,11 +747,18 @@ def _cache_playlists(key, result, lifetime):
     return result
 
 
-def get_albums(cfg: object, album_type: str = 'newest', size: int = 40, offset: int = 0, timeout: float = 5.0) -> tuple[list[dict], str | None]:
-    sub = _extract_sub_dict(cfg)
+def get_albums(cfg: object, album_type: str = 'newest', size: int = 40, offset: int = 0, timeout: float = 5.0, *, source: str | None = None) -> tuple[list[dict], str | None]:
+    sub = _extract_sub_dict(cfg, source=source)
     pub = public_subsonic_config(sub)
     if not pub['active']:
         return [], '私有曲库未启用或配置不完整'
+    proto = _protocol_of(sub)
+    if proto == 'fnmusic':
+        import thinksmart_fnmusic as fnm
+        return fnm.get_albums(sub, album_type=album_type, size=size, offset=offset, timeout=timeout)
+    if proto == 'smb':
+        import thinksmart_smb_music as smbm
+        return smbm.get_albums(sub, album_type=album_type, size=size, offset=offset, timeout=timeout)
     at = album_type if album_type in _VALID_ALBUM_TYPES else 'newest'
     sz = max(1, min(100, int(size or 40)))
     off = max(0, int(offset or 0))
@@ -608,25 +792,51 @@ def get_albums(cfg: object, album_type: str = 'newest', size: int = 40, offset: 
             'song_count': sc,
             'year': yr if yr > 0 else None,
             'cover': th or cov,
+            'nas_source': 'subsonic',
         })
     return out, None
 
 
-def get_playlist_tracks(cfg: object, pl_id: str, timeout: float = 6.0) -> list[dict]:
-    return get_playlist_tracks_checked(cfg, pl_id, timeout)[0]
+def get_playlist_tracks(cfg: object, pl_id: str, timeout: float = 6.0, *, source: str | None = None) -> list[dict]:
+    return get_playlist_tracks_checked(cfg, pl_id, timeout, source=source)[0]
 
 
-def get_playlist_tracks_checked(cfg: object, pl_id: str, timeout: float = 6.0) -> tuple[list[dict], str | None]:
+def get_playlist_tracks_checked(cfg: object, pl_id: str, timeout: float = 6.0, *, source: str | None = None) -> tuple[list[dict], str | None]:
     """2026-12-08 Claude r27: like get_playlist_tracks, plus the error text, so the 本地曲库 page can tell
     "NAS 连不上" apart from an empty list (it used to show 0 首 when the NAS was asleep)."""
-    sub = _extract_sub_dict(cfg)
+    pid_s = str(pl_id or '').strip()
+    eff_source = source
+    if eff_source is None and pid_s.startswith(('fnmusic:', 'smb:')):
+        eff_source = pid_s.split(':', 1)[0]
+    sub = _extract_sub_dict(cfg, source=eff_source)
     pub = public_subsonic_config(sub)
     if not pub['active']:
         return [], '私有曲库未启用或配置不完整'
+    proto = _protocol_of(sub)
+    if proto == 'fnmusic':
+        import thinksmart_fnmusic as fnm
+        return fnm.get_playlist_tracks_checked(sub, str(pl_id or '').strip(), timeout=timeout)
+    if proto == 'smb':
+        import thinksmart_smb_music as smbm
+        return smbm.get_playlist_tracks_checked(sub, str(pl_id or '').strip(), timeout=timeout)
     try:
         return _playlist_tracks(sub, pub, str(pl_id or '').strip(), timeout), None
     except Exception as exc:
         return [], _redact_err_text(exc) or 'NAS 曲库读取失败'
+
+
+def get_cue_range(cfg: object, song_id: str, timeout: float = 6.0, *, source: str | None = None,
+                  album_id: str = '', probe_duration=None) -> dict | None:
+    """Start/duration of a track inside a whole-image CUE album (fnOS Music only)."""
+    sub = _extract_sub_dict(cfg, source=source)
+    if not is_subsonic_active(sub) or _protocol_of(sub) != 'fnmusic':
+        return None
+    sid = str(song_id or '').strip()
+    aid = str(album_id or '').strip()
+    if not sid or not aid or not _SONG_ID_RE.fullmatch(sid) or not _SONG_ID_RE.fullmatch(aid):
+        return None
+    import thinksmart_fnmusic as fnm
+    return fnm.get_cue_range(sub, sid, aid, timeout=timeout, probe_duration=probe_duration)
 
 
 def _playlist_tracks(sub: dict, pub: dict, pid: str, timeout: float) -> list[dict]:
@@ -639,18 +849,26 @@ def _playlist_tracks(sub: dict, pub: dict, pid: str, timeout: float) -> list[dic
         sr = _api_get_json(sub, 'getStarred2', timeout=timeout)
         node = sr.get('starred2') if isinstance(sr.get('starred2'), dict) else {}
         tracks = _song_list_from(node.get('song'), sname)
+        sig = _cfg_sig(sub)
         with _STAR_LOCK:
-            _STAR_CACHE[_cfg_sig(sub)] = (time.monotonic(), {t['subsonic_id'] for t in tracks})
+            if len(_STAR_CACHE) >= 8 and sig not in _STAR_CACHE:
+                _STAR_CACHE.clear()
+            _STAR_CACHE[sig] = (time.monotonic(), {t['subsonic_id'] for t in tracks})
         return tracks
     if pid == 'subsonic:recent':
-        albs, err = get_albums(sub, 'newest', size=8, timeout=timeout)
+        rec_deadline = time.monotonic() + max(2.0, float(timeout or 6.0))
+        albs, err = get_albums(sub, 'newest', size=8, timeout=min(float(timeout or 6.0), max(1.5, rec_deadline - time.monotonic())))
         if err:
             raise RuntimeError(err)
         tracks = []
         for alb in albs[:6]:
-            sr_a = _api_get_json(sub, 'getAlbum', {'id': alb['id']}, timeout=timeout)
-            anode = sr_a.get('album') if isinstance(sr_a.get('album'), dict) else {}
-            tracks.extend(_song_list_from(anode.get('song'), sname))
+            rem_a = rec_deadline - time.monotonic()
+            if rem_a <= 0.4:
+                break
+            with contextlib.suppress(Exception):
+                sr_a = _api_get_json(sub, 'getAlbum', {'id': alb['id']}, timeout=min(float(timeout or 6.0), max(1.0, rem_a)))
+                anode = sr_a.get('album') if isinstance(sr_a.get('album'), dict) else {}
+                tracks.extend(_song_list_from(anode.get('song'), sname))
             if len(tracks) >= 60:
                 break
         return tracks[:60]
@@ -671,16 +889,23 @@ def _playlist_tracks(sub: dict, pub: dict, pid: str, timeout: float) -> list[dic
     return []
 
 
-def search_songs(cfg: object, query: str, limit: int = 30, offset: int = 0, timeout: float = 5.0) -> list[dict]:
-    tracks, _ = search_songs_checked(cfg, query, limit, offset, timeout)
+def search_songs(cfg: object, query: str, limit: int = 30, offset: int = 0, timeout: float = 5.0, *, source: str | None = None) -> list[dict]:
+    tracks, _ = search_songs_checked(cfg, query, limit, offset, timeout, source=source)
     return tracks
 
 
-def search_songs_checked(cfg: object, query: str, limit: int = 30, offset: int = 0, timeout: float = 5.0) -> tuple[list[dict], str | None]:
-    sub = _extract_sub_dict(cfg)
+def search_songs_checked(cfg: object, query: str, limit: int = 30, offset: int = 0, timeout: float = 5.0, *, source: str | None = None) -> tuple[list[dict], str | None]:
+    sub = _extract_sub_dict(cfg, source=source)
     pub = public_subsonic_config(sub)
     if not pub['active']:
         return [], 'NAS 曲库未启用或配置不完整'
+    proto = _protocol_of(sub)
+    if proto == 'fnmusic':
+        import thinksmart_fnmusic as fnm
+        return fnm.search_songs_checked(sub, query, limit=limit, offset=offset, timeout=timeout)
+    if proto == 'smb':
+        import thinksmart_smb_music as smbm
+        return smbm.search_songs_checked(sub, query, limit=limit, offset=offset, timeout=timeout)
     q = str(query or '').strip()[:80]
     if not q:
         return [], None
@@ -707,32 +932,66 @@ def _clean_lrc_text(txt: str) -> str:
     return ' '.join(cleaned.split())
 
 
-def _parse_lrc_lines(raw_text: str) -> list[dict]:
+_LRC_OFFSET_RE = re.compile(r'^\s*\[offset:\s*([+-]?\d{1,6})\s*\]', re.I | re.M)
+_LRC_TS_TAG_RE = re.compile(r'\[(\d+):(\d+(?:[.:]\d+)?)\]')
+_LRC_LEAD_TS_RE = re.compile(r'^((?:\s*\[\d+:\d+(?:[.:]\d+)?\])+)\s*(.*)$')
+
+
+def _parse_lrc_lines(raw_text: str, early_ms: int = 0) -> list[dict]:
+    """early_ms, like a positive [offset:] tag in the text, shows every line that much earlier."""
     raw = str(raw_text or '').replace('\r\n', '\n').replace('\r', '\n')
+    tag = _LRC_OFFSET_RE.search(raw)
+    shift = (int(tag.group(1)) if tag else 0) / 1000 + early_ms / 1000
     parsed = []
     for line in raw.splitlines():
         s = line.strip()
-        tags = re.findall(r'\[(\d+):(\d+(?:[.:]\d+)?)\]', s)
+        m_lead = _LRC_LEAD_TS_RE.match(s)
+        if not m_lead:
+            continue
+        tags = _LRC_TS_TAG_RE.findall(m_lead.group(1))
         if not tags:
             continue
-        txt = _clean_lrc_text(re.sub(r'^(?:\[\d+:\d+(?:[.:]\d+)?\])+', '', s))
+        txt = _clean_lrc_text(_LRC_TS_TAG_RE.sub(' ', m_lead.group(2)))
         if txt and not txt.startswith('offset:'):
             for mm, ss in tags:
-                parsed.append({'time': round(int(mm) * 60 + float(ss.replace(':', '.')), 2), 'text': txt})
+                parsed.append({'time': round(max(0.0, int(mm) * 60 + float(ss.replace(':', '.')) - shift), 2), 'text': txt})
     parsed.sort(key=lambda x: x['time'])
     return parsed
 
 
-def get_lyrics(cfg: object, song_id: str, artist: str = '', title: str = '', timeout: float = 4.0) -> list[dict]:
+def _plain_lyric_lines(lines) -> list[dict]:
+    """Lyrics without times: the page shows them as one unsynchronised block."""
+    texts = [t for t in (_clean_lrc_text(ln) for ln in lines) if t]
+    return [{'time': 0.0 if i == 0 else 99999.0, 'text': t, 'unsynced': True} for i, t in enumerate(texts[:120])]
+
+
+def lyric_lines(text: str, early_ms: int = 0) -> list[dict]:
+    raw = str(text or '')
+    lines = _parse_lrc_lines(raw, early_ms)
+    if lines or re.search(r'\[\d+:\d', raw):          # times without any words: an empty or broken file, not plain text
+        return lines
+    return _plain_lyric_lines(ln for ln in raw.splitlines() if not re.match(r'\s*\[[a-z#]+:[^\]]*\]\s*$', ln, re.I))
+
+
+def get_lyrics(cfg: object, song_id: str, artist: str = '', title: str = '', timeout: float = 4.0, *, source: str | None = None) -> list[dict]:
     """Fetch synced lyrics via OpenSubsonic getLyricsBySongId with getLyrics fallback."""
-    sub = _extract_sub_dict(cfg)
+    sub = _extract_sub_dict(cfg, source=source)
     if not is_subsonic_active(sub):
         return []
+    proto = _protocol_of(sub)
+    if proto == 'fnmusic':
+        import thinksmart_fnmusic as fnm
+        return fnm.get_lyrics(sub, song_id, timeout=timeout)
+    if proto == 'smb':
+        import thinksmart_smb_music as smbm
+        return smbm.get_lyrics(sub, song_id, timeout=timeout)
     sid = str(song_id or '').strip()
+    deadline = time.monotonic() + max(1.0, float(timeout or 4.0))
     plain_fallback: list[str] = []
     if sid and _SONG_ID_RE.fullmatch(sid):
         with contextlib.suppress(Exception):
-            sr = _api_get_json(sub, 'getLyricsBySongId', {'id': sid}, timeout=timeout)
+            rem1 = max(1.0, deadline - time.monotonic())
+            sr = _api_get_json(sub, 'getLyricsBySongId', {'id': sid}, timeout=rem1)
             ll = sr.get('lyricsList') if isinstance(sr.get('lyricsList'), dict) else {}
             items = ll.get('structuredLyrics') if isinstance(ll.get('structuredLyrics'), list) else []
             # Prefer synced structured lyrics first
@@ -740,6 +999,10 @@ def get_lyrics(cfg: object, song_id: str, artist: str = '', title: str = '', tim
                 if not isinstance(item, dict):
                     continue
                 lines = item.get('line') if isinstance(item.get('line'), list) else []
+                off_raw = item.get('offset')
+                off_ms = 0
+                if isinstance(off_raw, (int, float)) and not isinstance(off_raw, bool) and math.isfinite(float(off_raw)) and abs(float(off_raw)) < 600000:
+                    off_ms = int(round(float(off_raw)))
                 if item.get('synced'):
                     parsed = []
                     for ln in lines:
@@ -749,14 +1012,14 @@ def get_lyrics(cfg: object, song_id: str, artist: str = '', title: str = '', tim
                         if not val:
                             continue
                         st_ms = ln.get('start')
-                        if isinstance(st_ms, (int, float)) and not isinstance(st_ms, bool):
-                            parsed.append({'time': round(max(0.0, float(st_ms)) / 1000.0, 2), 'text': val})
+                        if isinstance(st_ms, (int, float)) and not isinstance(st_ms, bool) and math.isfinite(float(st_ms)):
+                            parsed.append({'time': round(max(0.0, float(st_ms) - off_ms) / 1000.0, 2), 'text': val})
                     if parsed:
                         parsed.sort(key=lambda x: x['time'])
                         return parsed
                 else:
                     raw_blob = '\n'.join(str(ln.get('value') or '') for ln in lines if isinstance(ln, dict))
-                    lrc = _parse_lrc_lines(raw_blob)
+                    lrc = _parse_lrc_lines(raw_blob, early_ms=off_ms)
                     if lrc:
                         return lrc
                     if not plain_fallback:
@@ -765,32 +1028,31 @@ def get_lyrics(cfg: object, song_id: str, artist: str = '', title: str = '', tim
                             if isinstance(ln, dict) and (cleaned := _clean_lrc_text(ln.get('value') or ''))
                         ]
 
-    if artist or title:
+    rem2 = deadline - time.monotonic()
+    if (artist or title) and rem2 > 0.5:
         with contextlib.suppress(Exception):
-            sr2 = _api_get_json(sub, 'getLyrics', {'artist': str(artist or '').strip(), 'title': str(title or '').strip()}, timeout=timeout)
+            sr2 = _api_get_json(sub, 'getLyrics', {'artist': str(artist or '').strip(), 'title': str(title or '').strip()}, timeout=max(1.0, rem2))
             lyr = sr2.get('lyrics') if isinstance(sr2.get('lyrics'), dict) else {}
             val = str(lyr.get('value') or '')
-            lrc = _parse_lrc_lines(val)
-            if lrc:
-                return lrc
-            if not plain_fallback and val.strip():
-                plain_fallback = [
-                    cleaned for x in val.replace('\r\n', '\n').splitlines()
-                    if (cleaned := _clean_lrc_text(x))
-                ]
+            lines2 = lyric_lines(val)
+            if lines2 and not lines2[0].get('unsynced'):
+                return lines2
+            if not plain_fallback and lines2:
+                plain_fallback = [ln['text'] for ln in lines2 if ln.get('text')]
 
-    if plain_fallback:
-        return [
-            {'time': 0.0 if i == 0 else 99999.0, 'text': txt, 'unsynced': True}
-            for i, txt in enumerate(plain_fallback[:120])
-        ]
-    return []
+    return _plain_lyric_lines(plain_fallback)
 
 
-def is_starred(cfg: object, song_id: str, timeout: float = 4.0) -> bool | None:
-    sub = _extract_sub_dict(cfg)
+def is_starred(cfg: object, song_id: str, timeout: float = 4.0, *, source: str | None = None) -> bool | None:
+    sub = _extract_sub_dict(cfg, source=source)
     if not is_subsonic_active(sub):
         return None
+    proto = _protocol_of(sub)
+    if proto == 'fnmusic':
+        import thinksmart_fnmusic as fnm
+        return fnm.is_starred(sub, song_id, timeout=timeout)
+    if proto == 'smb':
+        return False
     sid = str(song_id or '').strip()
     if not _SONG_ID_RE.fullmatch(sid):
         return None
@@ -814,10 +1076,16 @@ def is_starred(cfg: object, song_id: str, timeout: float = 4.0) -> bool | None:
         return None
 
 
-def set_star(cfg: object, song_id: str, on: bool, timeout: float = 4.0) -> dict[str, object]:
-    sub = _extract_sub_dict(cfg)
+def set_star(cfg: object, song_id: str, on: bool, timeout: float = 4.0, *, source: str | None = None) -> dict[str, object]:
+    sub = _extract_sub_dict(cfg, source=source)
     if not is_subsonic_active(sub):
         return {'ok': False, 'error': '私有曲库未启用'}
+    proto = _protocol_of(sub)
+    if proto == 'fnmusic':
+        import thinksmart_fnmusic as fnm
+        return fnm.set_star(sub, song_id, on, timeout=timeout)
+    if proto == 'smb':
+        return {'ok': False, 'error': '共享文件夹里的歌不能收藏'}
     sid = str(song_id or '').strip()
     if not _SONG_ID_RE.fullmatch(sid):
         return {'ok': False, 'error': '无效歌曲 ID'}
@@ -839,9 +1107,9 @@ def set_star(cfg: object, song_id: str, on: bool, timeout: float = 4.0) -> dict[
     return {'ok': True, 'liked': bool(on), 'message': '已收藏到 NAS 曲库' if on else '已取消 NAS 收藏'}
 
 
-def scrobble(cfg: object, song_id: str, submission: bool = True, timeout: float = 3.0) -> bool:
-    sub = _extract_sub_dict(cfg)
-    if not is_subsonic_active(sub):
+def scrobble(cfg: object, song_id: str, submission: bool = True, timeout: float = 3.0, *, source: str | None = None) -> bool:
+    sub = _extract_sub_dict(cfg, source=source)
+    if _protocol_of(sub) != 'subsonic' or not is_subsonic_active(sub):
         return False
     sid = str(song_id or '').strip()
     if not _SONG_ID_RE.fullmatch(sid):
@@ -860,7 +1128,7 @@ def scrobble(cfg: object, song_id: str, submission: bool = True, timeout: float 
 
 def build_stream_url(cfg: object, song_id: str, quality_level: str = 'lossless', *, resolve_dns: bool = True) -> str | None:
     sub = _extract_sub_dict(cfg)
-    if not is_subsonic_active(sub):
+    if _protocol_of(sub) != 'subsonic' or not is_subsonic_active(sub):
         return None
     sid = str(song_id or '').strip()
     if not _SONG_ID_RE.fullmatch(sid):
@@ -882,10 +1150,13 @@ def build_stream_url(cfg: object, song_id: str, quality_level: str = 'lossless',
 
 def is_valid_configured_stream_url(cfg: object, url: object) -> bool:
     """Verify URL matches the currently configured Subsonic server origin and /rest/stream path."""
-    if not isinstance(url, str) or not url.strip():
+    if not isinstance(url, str):
+        return False
+    u_s = url.strip()
+    if not u_s or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in u_s):
         return False
     sub = _extract_sub_dict(cfg)
-    if not is_subsonic_active(sub):
+    if _protocol_of(sub) != 'subsonic' or not is_subsonic_active(sub):
         return False
     base, err = validate_subsonic_url(sub.get('url') or '', resolve_dns=True)
     if err or not base:
@@ -903,58 +1174,151 @@ def is_valid_configured_stream_url(cfg: object, url: object) -> bool:
     return _is_allowed_subsonic_host(u_sp.hostname or '', resolve_dns=True)
 
 
-def open_stream(cfg: object, song_id: str, quality: str, byte_range: str = '', timeout: float = 8.0):
+def prepare_source(cfg: object, *, source: str | None = None) -> None:
+    """Shared folders only: read the file list in the background, before somebody opens it."""
+    sub = _extract_sub_dict(cfg, source=source)
+    if _protocol_of(sub) == 'smb' and is_subsonic_active(sub):
+        with contextlib.suppress(Exception):
+            import thinksmart_smb_music as smbm
+            smbm.start_scan(sub)
+
+
+def source_state(cfg: object, *, source: str | None = None) -> dict[str, object]:
+    """Shared folders only: {'scanning', 'found', 'note'} for the library page."""
+    sub = _extract_sub_dict(cfg, source=source)
+    if _protocol_of(sub) == 'smb' and is_subsonic_active(sub):
+        with contextlib.suppress(Exception):
+            import thinksmart_smb_music as smbm
+            return smbm.scan_state(sub)
+    return {}
+
+
+def cache_track_duration(cfg: object, song_id: str, duration_sec: int, *, source: str | None = None) -> None:
+    sub = _extract_sub_dict(cfg, source=source)
+    if _protocol_of(sub) == 'smb':
+        with contextlib.suppress(Exception):
+            import thinksmart_smb_music as smbm
+            smbm.cache_track_duration(sub, song_id, duration_sec)
+
+
+def open_stream(cfg: object, song_id: str, quality: str, byte_range: str = '', timeout: float = 20.0, *, source: str | None = None):
     """Open the authenticated NAS stream without exposing credentials to the decoder."""
-    url = build_stream_url(cfg, song_id, quality, resolve_dns=False)
+    sub = _extract_sub_dict(cfg, source=source)
+    if not is_subsonic_active(sub):
+        raise ValueError('NAS 曲库未启用或配置不完整')
+    sid = str(song_id or '').strip()
+    if not _SONG_ID_RE.fullmatch(sid):
+        raise ValueError('无效歌曲编号')
+    proto = _protocol_of(sub)
+    if proto == 'fnmusic':
+        import thinksmart_fnmusic as fnm
+        return fnm.open_stream(sub, sid, byte_range=byte_range, timeout=timeout)
+    if proto == 'smb':
+        import thinksmart_smb_music as smbm
+        return smbm.open_stream(sub, sid, byte_range=byte_range, timeout=timeout)
+    url = build_stream_url(sub, sid, quality, resolve_dns=False)
     if not url:
         raise ValueError('NAS 曲库未启用或曲目编号无效')
     headers = {'User-Agent': 'ThinkSmart-View-Music/1.0', 'Accept-Encoding': 'identity'}
-    if byte_range and re.fullmatch(r'bytes=\d{1,20}-\d{0,20}', byte_range):
+    if byte_range and re.fullmatch(r'bytes=(?:\d{1,20}-\d{0,20}|-\d{1,20})', byte_range):
         headers['Range'] = byte_range
-    upstream = _DIRECT_OPENER.open(urllib.request.Request(url, headers=headers), timeout=timeout)
+    try:
+        upstream = _DIRECT_OPENER.open(urllib.request.Request(url, headers=headers), timeout=timeout)
+    except urllib.error.HTTPError as he:
+        if he.code == 416:
+            return he
+        he.close()
+        if he.code in (404, 410):
+            raise SongError('NAS 上找不到这首歌了，请刷新曲库') from None
+        raise RuntimeError(f'服务器返回 HTTP {he.code}') from None
+    except (OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(net_error_text(exc)) from None
     ctype = upstream.headers.get_content_type() if 'Content-Type' in upstream.headers else 'application/octet-stream'
     if upstream.status not in (200, 206) or not (
         ctype.startswith('audio/') or ctype in ('application/octet-stream', 'binary/octet-stream', 'application/ogg', 'application/x-ogg', 'video/mp4')
     ):
+        body = b''
+        with contextlib.suppress(Exception):
+            body = upstream.read(4096)
         upstream.close()
-        raise RuntimeError('NAS 未返回可播放的音频流')
+        code = next((int(a or b) for a, b in re.findall(rb'"code"\s*:\s*(\d{1,4})|\bcode="(\d{1,4})"', body)), 0)
+        if code and code != 70:             # 70 = this song is gone; the others concern the account or the server
+            raise RuntimeError(_friendly_subsonic_error(code, ''))
+        raise SongError('NAS 上找不到这首歌了，请刷新曲库' if code == 70 else 'NAS 未返回可播放的音频流')
     return upstream
 
 
-def fetch_cover(cfg: object, cover_id: str, size: int = 500, timeout: float = 5.0) -> tuple[bytes, str] | None:
-    sub = _extract_sub_dict(cfg)
+def fetch_cover(cfg: object, cover_id: str, size: int = 500, timeout: float = 5.0, *, source: str | None = None) -> tuple[bytes, str] | None:
+    sub = _extract_sub_dict(cfg, source=source)
     if not is_subsonic_active(sub):
         return None
     cid = str(cover_id or '').strip()
     if not _COVER_ID_RE.fullmatch(cid):
         return None
+    proto = _protocol_of(sub)
+    if proto == 'fnmusic':
+        import thinksmart_fnmusic as fnm
+        return fnm.fetch_cover(sub, cid, timeout=timeout, size=size)
+    if proto == 'smb':
+        import thinksmart_smb_music as smbm
+        return smbm.fetch_cover(sub, cid, timeout=timeout, size=size)
     sz = max(64, min(1000, int(size or 500)))
     ckey = (_cfg_sig(sub), cid, sz)
     now_m = time.monotonic()
     with _COVER_LOCK:
         hit = _COVER_CACHE.get(ckey)
-        if hit is not None and (now_m - hit[0]) < 1800.0:
-            return hit[1], hit[2]
+        if hit is not None:
+            if hit[1] is None:
+                if (now_m - hit[0]) < _NEGATIVE_COVER_TTL:
+                    return None
+            elif (now_m - hit[0]) < 1800.0:
+                return hit[1], hit[2]
     try:
         url = _build_rest_url(sub, 'getCoverArt', {'id': cid, 'size': sz}, resolve_dns=False)
     except Exception:
         return None
     req = urllib.request.Request(url, headers={'User-Agent': 'ThinkSmart-View-Music/1.0'}, method='GET')
+    neg_cache = False
     try:
         with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
             ctype = str(resp.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            if ctype == 'image/jpg':
+                ctype = 'image/jpeg'
             if ctype not in _RASTER_TYPES:
-                return None
-            data = _read_bounded(resp, MAX_COVER_BYTES)
-            if not data:
-                return None
+                neg_cache = True
+                data = b''
+            else:
+                cl = str(resp.headers.get('Content-Length') or '').strip()
+                if cl.isdigit() and int(cl) > MAX_COVER_BYTES:
+                    neg_cache = True
+                    data = b''
+                else:
+                    raw = resp.read(MAX_COVER_BYTES + 1)
+                    if not raw or len(raw) > MAX_COVER_BYTES:
+                        neg_cache = True
+                        data = b''
+                    else:
+                        data = raw
+    except urllib.error.HTTPError as he:
+        he.close()
+        if he.code in (404, 410):
+            neg_cache = True
+        data = b''
+        ctype = ''
     except Exception:
+        return None
+    if not data:
+        if neg_cache:
+            with _COVER_LOCK:
+                while len(_COVER_CACHE) >= _COVER_CACHE_MAX:
+                    _COVER_CACHE.pop(next(iter(_COVER_CACHE)), None)
+                _COVER_CACHE[ckey] = (time.monotonic(), None, '')
         return None
     with _COVER_LOCK:
         _COVER_CACHE.pop(ckey, None)
-        resident = sum(len(entry[1]) for entry in _COVER_CACHE.values())
+        resident = sum(len(entry[1] or b'') for entry in _COVER_CACHE.values())
         while _COVER_CACHE and (len(_COVER_CACHE) >= _COVER_CACHE_MAX or resident + len(data) > _COVER_CACHE_BYTES):
-            resident -= len(_COVER_CACHE[next(iter(_COVER_CACHE))][1])
+            resident -= len(_COVER_CACHE[next(iter(_COVER_CACHE))][1] or b'')
             _COVER_CACHE.pop(next(iter(_COVER_CACHE)), None)
         _COVER_CACHE[ckey] = (time.monotonic(), data, ctype)
     return data, ctype

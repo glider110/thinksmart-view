@@ -1,6 +1,8 @@
 """The page the kiosk shows (127.0.0.1 only): static files, an event stream and button actions."""
+from __future__ import annotations
 import asyncio
 import contextlib
+import datetime
 import gzip
 import hashlib
 import json
@@ -134,7 +136,8 @@ def make_app(client: Client, display_ctl=None):
             if ctype in ('application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'):
                 return web.json_response({'ok': False, 'error': '不支持的 Content-Type'}, status=415)
         resp = await handler(request)
-        resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
+        if not getattr(resp, 'prepared', False):
+            resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
         return resp
 
     app = web.Application(client_max_size=32768, middlewares=[_security_mw])
@@ -322,7 +325,10 @@ def make_app(client: Client, display_ctl=None):
                 hdrs['Access-Control-Allow-Origin'] = req_origin
             return web.Response(body=body, headers=hdrs)
         resp = web.StreamResponse(headers={'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache'})
-        await resp.prepare(request)
+        try:
+            await resp.prepare(request)
+        except (ConnectionError, OSError, RuntimeError):
+            return resp
         q = asyncio.Queue()
         no_lvl_set = getattr(client.events, 'no_level_queues', None)
         while len(client.events.queues) >= 16:
@@ -502,7 +508,7 @@ def make_app(client: Client, display_ctl=None):
         """What a rich card needs besides the words (the capsule's cards, home_overlay.js): only this
         device's own services are asked, read-only, and only for the card's kind."""
         kind = str(request.query.get('kind') or 'all').strip().lower()
-        city = str(request.query.get('city') or '').strip()[:24]
+        city = str(request.query.get('city') or '').strip()[:40]
         need_bright = kind in ('device', 'brightness', 'all')
         alarm_v = client.alarm_view() if kind in ('device', 'schedule', 'all') else {'items': []}
         b_snap = None
@@ -655,6 +661,8 @@ def make_app(client: Client, display_ctl=None):
             res = await client.preview_screensaver(style=style)
         except (TypeError, ValueError) as e:
             return web.json_response({'ok': False, 'error': str(e)}, status=400)
+        except OSError as e:
+            return web.json_response({'ok': False, 'error': str(e)}, status=503)
         return web.json_response({'ok': True, **res})
 
     async def screensaver_wake(request):
@@ -682,6 +690,8 @@ def make_app(client: Client, display_ctl=None):
             res = await client.set_screensaver_hold(raw_hold)
         except ValueError as e:
             return web.json_response({'ok': False, 'error': str(e)}, status=400)
+        except OSError as e:
+            return web.json_response({'ok': False, 'error': str(e)}, status=503)
         return web.json_response({'ok': True, **res})
 
     async def volume(request):
@@ -743,9 +753,34 @@ def make_app(client: Client, display_ctl=None):
         client.clear_missed()
         return web.json_response({'ok': True})
 
+    async def alarm_refresh(request):
+        if not _local_origin_ok(request):
+            return web.json_response({'ok': False, 'error': '仅限本机服务操作'}, status=403)
+        changed = False
+        if alarms._tz_mod is not None:
+            alarms._tz_mod.invalidate_cache()
+            alarms._tz_mod.get_local_tz()
+        if getattr(client, 'alarms', None) is not None and callable(getattr(client.alarms, 'recompute_for_timezone', None)):
+            changed = bool(client.alarms.recompute_for_timezone(force=True))
+        _alarms_memo['key'] = None
+        if callable(getattr(client, 'publish_alarms', None)):
+            client.publish_alarms()
+        return web.json_response({'ok': True, 'changed': changed}, headers={'Cache-Control': 'no-store'})
+
     _alarms_memo = {'key': None, 'etag': '', 'raw': b''}
 
     async def alarms_list(request):
+        day = request.query.get('day')
+        if day is not None:
+            offsets = {'all': None, 'today': 0, 'tomorrow': 1}
+            if day not in offsets:
+                return web.json_response({'ok': False, 'error': '无效的闹钟日期'}, status=400)
+            synced = bool(client.clock_ok)
+            items = client.alarms.scheduled_alarms(offsets[day]) if synced else []
+            if items is None:
+                return web.json_response({'ok': False, 'error': '暂时无法读取闹钟'}, status=503)
+            return web.json_response({'ok': True, 'synced': synced, 'items': items},
+                                     headers={'Cache-Control': 'no-store'})
         fast_key = None
         if (
             isinstance(client, Client)
@@ -756,7 +791,8 @@ def make_app(client: Client, display_ctl=None):
             al_obj = client.alarms
             al_obj._sync_external()
             now_s = time.time()
-            day_ord = int((now_s + 28800) // 86400)
+            tz_cur = alarms._local_tz()
+            day_ord = (getattr(tz_cur, 'key', str(tz_cur)), datetime.datetime.fromtimestamp(now_s, tz_cur).date().toordinal())
             item_key = tuple(
                 (i['id'], i.get('at'), i.get('snooze'), i.get('label'), i.get('kind'),
                  max(0, round(t - now_s)) if t - now_s < 301 else round(t - now_s) // 60)
@@ -1098,6 +1134,7 @@ def make_app(client: Client, display_ctl=None):
     app.router.add_post('/api/alarms/snooze', alarm_snooze)
     app.router.add_post('/api/alarms/stop', alarm_stop)
     app.router.add_post('/api/alarms/missed/clear', alarm_missed_clear)
+    app.router.add_post('/api/alarms/refresh', alarm_refresh)
     app.router.add_post('/api/history/clear', clear_history)
     app.router.add_post('/api/bluetooth', bluetooth)
     app.router.add_get('/api/airplay', airplay_get)

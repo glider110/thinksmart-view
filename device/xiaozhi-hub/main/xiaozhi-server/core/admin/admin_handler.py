@@ -1,5 +1,6 @@
 """统一后台接管后的精简 Kiosk HTTP 接口：仅保留 /admin/ 引导跳转页、410 停用占位和本机 /kiosk/* 内部控制接口。"""
 
+from __future__ import annotations
 import asyncio
 import atexit
 import copy
@@ -862,7 +863,7 @@ class AdminHandler:
                     conn = connections.get(item["session_id"])
                     if conn is None:
                         continue
-                    cur_m_name = getattr(conn, "llm_model_name", None) or (getattr(conn, "hub_route", None) or {}).get("current")
+                    cur_m_name = (getattr(conn, "hub_route", None) or {}).get("current") or getattr(conn, "llm_model_name", None)
                     try:
                         if cur_m_name and cur_m_name in evicted_llm_names and cur_m_name in avail_llms:
                             await self._blocking(llm_router.switch, conn, cur_m_name, remember=False)
@@ -880,8 +881,8 @@ class AdminHandler:
                 if conn is None:
                     continue
                 cur_m = (
-                    getattr(conn, "llm_model_name", None)
-                    or (getattr(conn, "hub_route", None) or {}).get("current")
+                    (getattr(conn, "hub_route", None) or {}).get("current")
+                    or getattr(conn, "llm_model_name", None)
                     or llm_router.default_name(conn)
                 )
                 if cur_m:

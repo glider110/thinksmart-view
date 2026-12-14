@@ -37,7 +37,7 @@
       const prev = !body ? getCache[path] : null;
       const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal, keepalive: !!opts.keepalive }
                                        : { cache: 'no-store', headers: prev ? { 'If-None-Match': prev.etag } : {}, signal: ctl.signal });
-      if (body) {
+      if (body && !opts.readOnly) {
         for (const k in getCache) delete getCache[k];
       } else if (r.status === 304 && prev) {
         return prev.json;
@@ -135,6 +135,8 @@
   };
   const row = (title, sub, ctl, cls = '') => `<div class="rw ${cls}"><div class="lb"><b>${esc(title)}</b>${sub ? `<span>${esc(sub)}</span>` : ''}</div>${ctl}</div>`;
   const grp = (t, small) => `<div class="grp">${esc(t)}${small ? `<small>${esc(small)}</small>` : ''}</div>`;
+  // 标题右边带一颗按钮的（和插件中心的分组标题一个样式）
+  const grpBtn = (t, small, btn) => `<div class="grp plg-grp"><div class="plg-grp-l">${esc(t)}${small ? `<small>${esc(small)}</small>` : ''}</div><div class="plg-grp-r">${btn}</div></div>`;
   const box = inner => `<div class="box">${inner}</div>`;
   const adv = (key, title, summary, inner) => `<button type="button" class="adv-toggle" data-c="adv" data-v="${key}" aria-expanded="${!!advOpen[key]}"><span>${esc(title)}<small>${esc(summary)}</small></span>${chev(!!advOpen[key])}</button><div class="adv-body${advOpen[key] ? ' open' : ''}">${inner}</div>`;
   const put = (id, html) => { const el = $(id); if (el && el.__html !== html) { el.__html = html; el.innerHTML = html; } };
@@ -518,10 +520,10 @@
   }
   function thrLabel(t) { $('thrTxt').textContent = thrWord(t) + (t <= .14 ? '，可能会误醒' : ''); $('thrNum').textContent = thrToPct(t); }
 
-  /* ---- 天气：输入搜索找城市（拼音 / 中文均可，不重建输入框以保住焦点与虚拟键盘） ---- */
+  /* ---- 天气：输入搜索找城市（拼音 / 中英文均可，不重建输入框以保住焦点与虚拟键盘） ---- */
   const wxSearch = {
-    main: { q: '', items: [], busy: false, err: '', seq: 0, timer: 0 },
-    extra: { q: '', items: [], busy: false, err: '', seq: 0, timer: 0 },
+    main: { q: '', items: [], source: '', reason: '', busy: false, err: '', seq: 0, timer: 0 },
+    extra: { q: '', items: [], source: '', reason: '', busy: false, err: '', seq: 0, timer: 0 },
   };
   async function runCitySearch(slot, immediate) {
     const st = wxSearch[slot];
@@ -534,6 +536,8 @@
     if (!q) {
       ++st.seq;
       st.items = [];
+      st.source = '';
+      st.reason = '';
       st.busy = false;
       st.err = '';
       paintWeatherResults(slot);
@@ -549,9 +553,19 @@
       st.busy = false;
       if (j && j.ok) {
         st.items = Array.isArray(j.items) ? j.items : [];
-        st.err = st.items.length ? '' : `没找到与「${q}」匹配的城市，可试试拼音（如 beijing）或区县名`;
+        st.source = j.source || '';
+        st.reason = j.reason || '';
+        if (st.items.length) {
+          st.err = '';
+        } else if (st.source === 'builtin' || j.qweather_configured === false) {
+          st.err = `当前未配置或暂无法连接和风天气，仅可在内置 50 个中国城市中搜索，未找到「${q}」。请在网页管理后台 → 天气与搜索 API 配置和风天气，即可搜索多伦多等海外城市。`;
+        } else {
+          st.err = `没找到与「${q}」匹配的城市，可试试英文名或拼音（如 Toronto / beijing）`;
+        }
       } else {
         st.items = [];
+        st.source = '';
+        st.reason = '';
         st.err = (j && j.error) || '搜索失败，请稍后再试';
       }
       paintWeatherResults(slot);
@@ -565,6 +579,8 @@
     ++st.seq;
     st.q = '';
     st.items = [];
+    st.source = '';
+    st.reason = '';
     st.busy = false;
     st.err = '';
     const inp = $(slot === 'main' ? 'wxMainInp' : 'wxExtraInp');
@@ -578,6 +594,7 @@
     if (!h0) return;
     const city = val('home', 'city', h0.city) || '';
     const ex = val('home', 'extra_cities', h0.extra_cities) || [];
+    const ids = (h0.city_ids && typeof h0.city_ids === 'object') ? h0.city_ids : {};
     const st = wxSearch[slot];
     const resId = slot === 'main' ? 'wxMainRes' : 'wxExtraRes';
     if (st.busy) {
@@ -593,13 +610,18 @@
       return;
     }
     const act = slot === 'main' ? 'pick-main-city' : 'add-extra-city';
-    const html = st.items.map(it => {
+    const noteHtml = st.source === 'builtin'
+      ? '<div class="city-empty" style="grid-column:1 / -1">当前仅在内置中国城市列表中搜索；在网页管理后台 → 天气与搜索 API 配置和风天气后，即可搜索多伦多等全球城市。</div>'
+      : '';
+    const html = noteHtml + st.items.map(it => {
       const name = String(it.name || '');
-      const on = slot === 'main' ? (name === city) : (ex.includes(name) || name === city);
+      const cid = String(it.id || '');
+      const idMatch = !cid || !ids[name] || ids[name] === cid;
+      const on = slot === 'main' ? (name === city && idMatch) : ((ex.includes(name) || name === city) && idMatch);
       const sub = slot === 'main'
-        ? (name === city ? '当前主城市' : (it.sub || '点击设为主页天气'))
-        : (name === city ? '已是主页城市' : ex.includes(name) ? '已在常看列表' : (it.sub ? '＋ ' + it.sub : '＋ 点击添加'));
-      return `<button type="button" class="city-hit${on ? ' on' : ''}" data-c="${act}" data-v="${esc(name)}"><b>${esc(name)}</b><small>${esc(sub)}</small></button>`;
+        ? (on ? '当前主城市' : (it.sub || '点击设为主页天气'))
+        : (name === city && idMatch ? '已是主页城市' : on ? '已在常看列表' : (it.sub ? '＋ ' + it.sub : '＋ 点击添加'));
+      return `<button type="button" class="city-hit${on ? ' on' : ''}" data-c="${act}" data-v="${esc(name)}" data-id="${esc(cid)}"><b>${esc(name)}</b><small>${esc(sub)}</small></button>`;
     }).join('');
     put(resId, html);
   }
@@ -634,6 +656,24 @@
         }).join('')
       : '<span class="city-empty">还没有常看城市，在下方输入搜索即可添加</span>';
     put('wxExtraTags', tagsHtml);
+    const tzh = (h0.city_tz_hint && typeof h0.city_tz_hint === 'object' && h0.city_tz_hint.timezone) ? h0.city_tz_hint : null;
+    const tzRow = $('wxTzHint');
+    if (tzRow) {
+      tzRow.hidden = !tzh;
+      if (tzh) {
+        const sub = `${tzh.label || tzh.timezone} ${tzh.offset || ''}，本机 ${tzh.device || ''} ${tzh.device_offset || ''}。设备搬到那边了，可以把系统时区也换过去`;
+        if ($('wxTzHintSub').textContent !== sub) $('wxTzHintSub').textContent = sub;
+        $('wxTzHintBtn').dataset.v = tzh.timezone;
+      }
+    }
+    const hintEl = $('wxSourceHint');
+    if (hintEl) {
+      const noQw = h0.qweather_configured === false;
+      hintEl.hidden = !noQw;
+      hintEl.textContent = noQw
+        ? '当前未配置和风天气 API，仅支持搜索内置 50 个中国城市；如需搜索多伦多等海外城市并获取实况与预报，请先在网页管理后台 → 天气与搜索 API 中填写和风天气。'
+        : '';
+    }
     paintWeatherResults('main');
     paintWeatherResults('extra');
   }
@@ -652,175 +692,287 @@
     $(clrId).addEventListener('click', () => clearCitySearch(slot));
   }
 
-  /* ---- 音乐（独立一栏） ---- */
-  const subDraft = {
-    dirty: false, enabled: false, name: 'NAS音乐', url: '', username: '',
-    password: '', hasPassword: false, rawStream: true, passVisible: false,
-    busy: false, statusMsg: '', statusKind: '',
+  /* ---- 音乐：播放设置，和自己的三种曲库（NAS音乐 / 飞牛音乐 / SMB共享，各管各的） ----
+     2026-12-10 Claude 重排：三种曲库合成一张卡，一种一行，点名字展开填写，右边是开关；一次只展开一种。
+     地址栏先填好开头（http:// 或 smb://），光标停在后面接着输，键盘先出数字，回车跳到下一格；
+     没打开时按钮是「保存并打开」，不用回头再按开关。行里的小圆点是服务器当时真实的连接情况。 */
+  const NAS_ORDER = ['subsonic', 'fnmusic', 'smb'];
+  const NAS_META = {
+    subsonic: {
+      defName: 'NAS音乐', what: 'Navidrome 等音乐服务器', head: 'http://', eg: '例如 http://192.168.1.10:4533', userPh: '登录用户名', passPh: '登录密码',
+      ico: '<rect x="3.5" y="4" width="17" height="6.5" rx="2"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="2"/><path d="M7.5 7.2h.01M7.5 16.8h.01M12 7.2h4.5M12 16.8h4.5"/>',
+    },
+    fnmusic: {
+      defName: '飞牛音乐', what: '飞牛 NAS 自带的「音乐」', head: 'http://', eg: '例如 http://192.168.1.10:5666', userPh: '飞牛用户名', passPh: '飞牛密码',
+      ico: '<path d="M6.5 18.5h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.7 9a3.8 3.8 0 0 0-1.2 9.5z"/><path d="M10.8 11.8v4.2M10.8 11.8l3.6-.8v3.6"/><circle cx="9.6" cy="16" r="1.2"/><circle cx="13.2" cy="14.7" r="1.2"/>',
+    },
+    smb: {
+      defName: 'SMB共享', what: 'NAS 或电脑上的共享文件夹', head: 'smb://', eg: '例如 smb://192.168.1.10/music，最后是共享文件夹名', userPh: '没有就留空', passPh: '没有就留空',
+      ico: '<path d="M3.5 7a2 2 0 0 1 2-2h3.8l1.8 2h7.4a2 2 0 0 1 2 2v5.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M12 16.5v3M7.5 19.5h9"/>',
+    },
   };
-  let subInputsBuilt = false;
-  function syncSubDraftFromData(sub) {
-    const s = sub && typeof sub === 'object' ? sub : {};
-    if (!subDraft.dirty && !subDraft.busy) {
-      subDraft.enabled = !!s.enabled;
-      subDraft.name = s.name || 'NAS音乐';
-      subDraft.url = s.url || '';
-      subDraft.username = s.username || '';
-      subDraft.password = '';
-      subDraft.hasPassword = !!s.has_password;
-      subDraft.rawStream = s.raw_stream !== false;
-    } else {
-      subDraft.hasPassword = !!s.has_password;
+  const nasDrafts = Object.fromEntries(NAS_ORDER.map(src => [src, {
+    dirty: false, enabled: false, name: NAS_META[src].defName, url: '', username: '',
+    password: '', hasPassword: false, savedUrl: '', savedUsername: '',
+    rawStream: true, passVisible: false, busy: '', expanded: false, statusMsg: '', statusKind: '',
+  }]));
+  const nasLive = {};        // src -> { ok, error, detail, at }：服务器最近一次的回答（打开这一栏时问一次，测试和保存也算）
+  let nasInputsBuilt = false;
+  let nasWant = '';          // 音乐页点「设置」过来的：数据到了就展开这一种
+  // 只剩开头算没填；把整条地址接在开头后面输的，以后面那个开头为准
+  function nasUrlValue(raw) {
+    const v = String(raw || '').trim().replace(/^(?:(?:https?|smb|cifs):[\/\\]*)+(?=(?:https?|smb|cifs):[\/\\]{2})/i, '');
+    return /^(?:https?|smb|cifs):[\/\\]*$/i.test(v) ? '' : v;
+  }
+  function nasUrlShown(src, raw) {
+    const v = nasUrlValue(raw), head = NAS_META[src].head;
+    return !v ? head : /^[a-z]+:/i.test(v) && /^[a-z]+:[\/\\]{2}/i.test(v) ? v : head + v.replace(/^[\/\\]+/, '');
+  }
+  const nasErr = r => String((r && r.error) || '没有回应，请检查地址和密码').replace(/^无法连接服务器[：:]\s*/, '');
+  const nasSaved = src => {
+    const map = D.music && D.music.nas_sources;
+    return (map && typeof map === 'object' ? map[src] : src === 'subsonic' && D.music && D.music.subsonic) || {};
+  };
+  function nasRead(src) {    // 输入框 → 草稿；改回原样就不算改过
+    const d = nasDrafts[src], s = nasSaved(src), def = NAS_META[src].defName;
+    if (!$('nasUrl_' + src)) return d;
+    d.url = nasUrlValue($('nasUrl_' + src).value);
+    d.name = $('nasName_' + src).value;
+    d.username = $('nasUser_' + src).value;
+    d.password = $('nasPass_' + src).value;
+    d.dirty = !!d.password || d.url !== (s.url || '') || d.username.trim() !== (s.username || '')
+      || (d.name.trim() || def) !== (s.name || def) || d.rawStream !== (s.raw_stream !== false);
+    return d;
+  }
+  function nasCanKeepSavedPw(src) {
+    const d = nasDrafts[src];
+    return !!(d.hasPassword && d.url.trim() === d.savedUrl.trim() && d.username.trim() === d.savedUsername.trim());
+  }
+  const nasPassPh = src => nasCanKeepSavedPw(src) ? '已保存，不改就留空' : NAS_META[src].passPh;
+  const nasReady = src => {
+    const d = nasDrafts[src];
+    return src === 'smb' ? !!d.url : !!(d.url && d.username.trim() && (d.password || nasCanKeepSavedPw(src)));
+  };
+  function syncNasDraftsFromData() {
+    for (const src of NAS_ORDER) {
+      const d = nasDrafts[src], s = nasSaved(src);
+      d.savedUrl = s.url || '';
+      d.savedUsername = s.username || '';
+      d.hasPassword = !!s.has_password;
+      if (!d.dirty && !d.busy) {
+        d.enabled = !!s.enabled;
+        d.name = s.name || NAS_META[src].defName;
+        d.url = s.url || '';
+        d.username = s.username || '';
+        d.password = '';
+        d.rawStream = s.raw_stream !== false;
+      }
     }
+  }
+  function nasRowState(src) {       // [圆点颜色, 一句话]
+    const s = nasSaved(src), live = nasLive[src], meta = NAS_META[src];
+    const as = s.name && s.name !== meta.defName ? `，显示为「${s.name}」` : '';
+    if (s.active) return live && live.ok === false ? ['bad', '已打开，现在连不上'] : live && live.ok ? ['ok', '连接正常' + as] : ['', '已打开' + as];
+    return s.configured ? ['', '填好了，没打开'] : ['none', meta.what];
+  }
+  function nasMsgText(src) {
+    const d = nasDrafts[src], s = nasSaved(src), live = nasLive[src];
+    if (d.statusMsg) return [d.statusKind, d.statusMsg];
+    if (d.dirty) return ['', !d.url && s.url ? '清除后，要听得重新填写' : '改了还没保存'];
+    if (s.active && live && live.ok === false) return ['bad', live.error];
+    if (s.active) return live && live.ok ? ['ok', '连接正常' + (live.detail ? ' · ' + live.detail : '')] : ['', '已打开'];
+    return ['', s.configured ? '打开后在音乐页「本地曲库」里听' : src === 'smb' ? '填好地址就能打开' : '填好这三项就能打开'];
+  }
+  // 右边那颗主按钮跟着情况变：改过是保存，连不上是重新连接，都好就直接去听；地址删空了是清掉这一项
+  function nasMainBtn(src) {
+    const d = nasDrafts[src], live = nasLive[src];
+    if (d.busy === 'save') return ['nas-save', '请稍等…'];
+    if (!d.url && nasSaved(src).url) return ['nas-clear', '清除这项设置'];
+    if (d.enabled && !d.dirty) return live && live.ok === false ? ['nas-save', '重新连接'] : ['nas-play', '去听歌'];
+    return ['nas-save', d.enabled ? '保存' : '保存并打开'];
+  }
+  const nasField = (src, pfx, label, attrs, cls = '', extra = '') => `<div class="sub-field ${cls}"><small>${label}</small>${extra ? '<div class="sub-pass-wrap">' : ''}<input class="sub-inp" id="${pfx}${src}" autocomplete="off" spellcheck="false" ${attrs}>${extra ? extra + '</div>' : ''}</div>`;
+  function nasRowHtml(src) {
+    const meta = NAS_META[src];
+    return `<div class="rw nas-row" id="nasCard_${src}">`
+      + `<button type="button" class="nas-open" id="nasExpBtn_${src}" data-c="nas-exp" data-src="${src}" aria-expanded="false"><i class="nas-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${meta.ico}</svg></i>`
+      + `<span class="lb"><b>${esc(meta.defName)}</b><span class="nas-st" id="nasHdSub_${src}"><i></i><em></em></span></span><span class="nas-set"><em>设置</em>${chev(false)}</span></button>`
+      + `<button type="button" class="switch" id="nasEnSw_${src}" role="switch" aria-checked="false" aria-label="打开${esc(meta.defName)}" data-c="nas-en" data-src="${src}"><i></i></button></div>`
+      + `<div class="nas-body" id="nasBody_${src}" hidden>`
+      + nasField(src, 'nasUrl_', `服务器地址<em>${esc(meta.eg)}</em>`, `type="text" inputmode="decimal" maxlength="256" enterkeyhint="next" placeholder="${meta.head}"`, 'full')
+      + nasField(src, 'nasUser_', '用户名', `type="text" maxlength="128" data-kb-lang="en" enterkeyhint="next" placeholder="${esc(meta.userPh)}"`)
+      + nasField(src, 'nasPass_', '密码', 'type="password" maxlength="128" data-kb-lang="en" data-kb-enter="连接"', '', `<button type="button" class="sub-eye" id="nasEyeBtn_${src}">显示</button>`)
+      + nasField(src, 'nasName_', '曲库里显示的名字', `type="text" maxlength="32" data-kb-lang="zh" enterkeyhint="done" placeholder="${esc(meta.defName)}"`, 'wide')
+      + (src === 'subsonic' ? `<div class="nas-raw full"><div class="lb"><b>原样播放无损</b><span>FLAC、WAV 不让服务器转码，音质最好</span></div><button type="button" class="switch" id="nasRawSw_subsonic" role="switch" aria-checked="true" aria-label="原样播放无损" data-c="nas-raw" data-src="subsonic"><i></i></button></div>` : '')
+      + `<div class="sub-foot full"><span class="sub-msg" id="nasMsg_${src}" role="status"></span><div class="sub-acts"><button type="button" class="bt" id="nasTestBtn_${src}" data-c="nas-test" data-src="${src}">测试连接</button><button type="button" class="bt solid" id="nasSaveBtn_${src}" data-c="nas-save" data-src="${src}">保存并打开</button></div></div></div>`;
+  }
+  function bindNasInputs(src) {
+    const d = nasDrafts[src], u = $('nasUrl_' + src), usr = $('nasUser_' + src), pw = $('nasPass_' + src), nm = $('nasName_' + src);
+    for (const el of [u, usr, pw, nm]) el.addEventListener('input', () => {
+      nasRead(src);
+      d.statusMsg = '';
+      paintSubsonic();
+    });
+    const toEnd = () => { if (!nasUrlValue(u.value)) u.setSelectionRange(u.value.length, u.value.length); };
+    u.addEventListener('focus', () => { if (!u.value) u.value = NAS_META[src].head; requestAnimationFrame(toEnd); });
+    u.addEventListener('click', toEnd);
+    u.addEventListener('blur', () => {
+      u.value = nasUrlShown(src, u.value);
+      nasRead(src);
+      paintSubsonic();
+    });
+    const onEnter = (el, go) => el.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
+    onEnter(u, () => usr.focus());
+    onEnter(usr, () => pw.focus());
+    onEnter(pw, () => nasSave(src));
+    onEnter(nm, () => blurSheetInput());
+    $('nasEyeBtn_' + src).addEventListener('pointerdown', e => {
+      e.preventDefault();
+      d.passVisible = !d.passVisible;
+      paintSubsonic();
+    });
   }
   function paintSubsonic() {
     const host = $('musicSubBox');
     if (!host) return;
-    const m = D.music;
-    if (!m) { host.innerHTML = ''; subInputsBuilt = false; return; }
-    syncSubDraftFromData(m.subsonic);
-    const s = m.subsonic || {};
-    const statusTxt = subDraft.statusMsg || (s.active ? `已连接启用 · ${s.name || 'NAS音乐'}` : (s.configured ? '已填写，开启总开关后生效' : '支持群晖 Navidrome / Gonic / Jellyfin'));
-    if (!subInputsBuilt || !$('subUrl')) {
-      subInputsBuilt = true;
-      host.innerHTML = grp('本地曲库 · NAS（OpenSubsonic / Navidrome）', s.active ? `已启用 · ${s.name || 'NAS音乐'}` : '在音乐页「本地曲库」直连 NAS 无损音乐')
-        + `<div class="box" id="subCard">`
-        + `<div class="rw"><div class="lb"><b>启用 NAS 曲库</b><span>打开后在音乐页「本地曲库」与搜索里直接播 NAS 歌曲</span></div>`
-        + `<button type="button" class="switch" id="subEnSw" role="switch" aria-checked="${subDraft.enabled ? 'true' : 'false'}" aria-label="启用 NAS 曲库" data-c="sub-en" data-next="${subDraft.enabled ? '0' : '1'}"><i></i></button></div>`
-        + `<div class="rw col"><div class="sub-grid">`
-        + `<div class="sub-field full"><small>服务器地址（如 http://192.168.50.10:4533）</small><input class="sub-inp" id="subUrl" type="text" maxlength="256" data-kb-lang="en" enterkeyhint="done" data-kb-enter="完成" autocomplete="off" spellcheck="false" placeholder="http://群晖IP:4533"></div>`
-        + `<div class="sub-field"><small>曲库显示名称</small><input class="sub-inp" id="subName" type="text" maxlength="32" data-kb-lang="zh" enterkeyhint="done" data-kb-enter="完成" autocomplete="off" spellcheck="false" placeholder="NAS音乐"></div>`
-        + `<div class="sub-field"><small>登录用户名</small><input class="sub-inp" id="subUser" type="text" maxlength="128" data-kb-lang="en" enterkeyhint="done" data-kb-enter="完成" autocomplete="off" spellcheck="false" placeholder="Navidrome 用户名"></div>`
-        + `<div class="sub-field full"><small>登录密码（与系统相同安全存储，留空保持已保存密码）</small><div class="sub-pass-wrap"><input class="sub-inp" id="subPass" type="${subDraft.passVisible ? 'text' : 'password'}" maxlength="128" data-kb-lang="en" enterkeyhint="done" data-kb-enter="完成" autocomplete="off" spellcheck="false" placeholder="${subDraft.hasPassword ? '已保存（留空不变，输入则更新）' : '输入 Navidrome 密码'}"><button type="button" class="sub-eye" id="subEyeBtn" data-c="sub-eye">${subDraft.passVisible ? '隐藏' : '显示'}</button></div></div>`
-        + `</div></div>`
-        + `<div class="rw"><div class="lb"><b>无损原盘直出（format=raw）</b><span>推荐开启，FLAC/WAV 不经服务器转码直通设备解码</span></div>`
-        + `<button type="button" class="switch" id="subRawSw" role="switch" aria-checked="${subDraft.rawStream ? 'true' : 'false'}" aria-label="无损原盘直出" data-c="sub-raw" data-next="${subDraft.rawStream ? '0' : '1'}"><i></i></button></div>`
-        + `<div class="rw"><div class="sub-foot"><span class="sub-msg${subDraft.statusKind ? ' ' + subDraft.statusKind : ''}" id="subStatusMsg">${esc(statusTxt)}</span>`
-        + `<div class="sub-acts"><button type="button" class="bt" id="subTestBtn" data-c="sub-test">测试连接</button><button type="button" class="bt solid" id="subSaveBtn" data-c="sub-save">保存配置</button></div></div></div>`
-        + `</div>`;
-      $('subUrl').value = subDraft.url;
-      $('subName').value = subDraft.name;
-      $('subUser').value = subDraft.username;
-      $('subPass').value = subDraft.password;
-      const onSubInp = () => {
-        subDraft.url = $('subUrl').value;
-        subDraft.name = $('subName').value;
-        subDraft.username = $('subUser').value;
-        subDraft.password = $('subPass').value;
-        subDraft.dirty = true;
-      };
-      for (const id of ['subUrl', 'subName', 'subUser', 'subPass']) {
-        $(id).addEventListener('input', onSubInp);
-      }
-      return;
+    if (!D.music) { host.innerHTML = ''; nasInputsBuilt = false; return; }
+    syncNasDraftsFromData();
+    if (!nasInputsBuilt || !$('nasUrl_' + NAS_ORDER[0])) {
+      nasInputsBuilt = true;
+      host.innerHTML = '<div id="nasGrp"></div>' + box(NAS_ORDER.map(nasRowHtml).join(''));
+      for (const src of NAS_ORDER) bindNasInputs(src);
     }
-    const card = $('subCard');
-    const grpSpan = host.querySelector('.grp small');
-    if (grpSpan) grpSpan.textContent = s.active ? `已启用 · ${s.name || 'NAS音乐'}` : '在音乐页「本地曲库」直连 NAS 无损音乐';
-    const enSw = $('subEnSw'), rawSw = $('subRawSw');
-    if (enSw) {
-      enSw.setAttribute('aria-checked', subDraft.enabled ? 'true' : 'false');
-      enSw.dataset.next = subDraft.enabled ? '0' : '1';
-      enSw.disabled = subDraft.busy;
-    }
-    if (rawSw) {
-      rawSw.setAttribute('aria-checked', subDraft.rawStream ? 'true' : 'false');
-      rawSw.dataset.next = subDraft.rawStream ? '0' : '1';
-      rawSw.disabled = subDraft.busy;
-    }
-    if (card) card.classList.toggle('off', subDraft.busy);
-    if ($('subTestBtn')) $('subTestBtn').disabled = subDraft.busy;
-    if ($('subSaveBtn')) {
-      $('subSaveBtn').disabled = subDraft.busy;
-      $('subSaveBtn').textContent = subDraft.busy ? '处理中…' : '保存配置';
-    }
-    const passEl = $('subPass'), eyeEl = $('subEyeBtn');
-    if (passEl) {
-      const wantType = subDraft.passVisible ? 'text' : 'password';
-      if (passEl.type !== wantType) passEl.type = wantType;
-      passEl.placeholder = subDraft.hasPassword ? '已保存（留空不变，输入则更新）' : '输入 Navidrome 密码';
-    }
-    if (eyeEl) eyeEl.textContent = subDraft.passVisible ? '隐藏' : '显示';
+    const anyOn = NAS_ORDER.some(src => nasSaved(src).active);
+    put('nasGrp', grpBtn('NAS 和共享文件夹', (anyOn ? '' : '打开后') + '在音乐页「本地曲库」里听', anyOn ? '<button type="button" class="plg-grp-btn" data-c="nas-play">打开曲库</button>' : ''));
     const ae = document.activeElement;
-    const editingHere = !!(ae && ae.closest && ae.closest('#musicSubBox'));
-    if (!subDraft.dirty && !editingHere) {
-      if ($('subUrl') && $('subUrl').value !== subDraft.url) $('subUrl').value = subDraft.url;
-      if ($('subName') && $('subName').value !== subDraft.name) $('subName').value = subDraft.name;
-      if ($('subUser') && $('subUser').value !== subDraft.username) $('subUser').value = subDraft.username;
-      if (passEl && passEl.value !== subDraft.password) passEl.value = subDraft.password;
+    const setVal = (id, v) => { const el = $(id); if (el && el !== ae && el.value !== v) el.value = v; };
+    const setText = (el, v) => { if (el && el.textContent !== v) el.textContent = v; };
+    const setSw = (el, on, busy) => { el.setAttribute('aria-checked', on ? 'true' : 'false'); el.dataset.next = on ? '0' : '1'; el.disabled = !!busy; };
+    for (const src of NAS_ORDER) {
+      const d = nasDrafts[src], [dot, line] = nasRowState(src), [kind, msg] = nasMsgText(src), [act, label] = nasMainBtn(src);
+      const st = $('nasHdSub_' + src), exp = $('nasExpBtn_' + src), save = $('nasSaveBtn_' + src), pw = $('nasPass_' + src);
+      $('nasCard_' + src).classList.toggle('on', !!nasSaved(src).active);
+      st.className = 'nas-st ' + dot;
+      setText(st.lastElementChild, line);
+      exp.setAttribute('aria-expanded', d.expanded ? 'true' : 'false');
+      setText(exp.querySelector('.nas-set em'), d.expanded ? '收起' : '设置');
+      $('nasBody_' + src).hidden = !d.expanded;
+      setSw($('nasEnSw_' + src), d.enabled, d.busy);
+      if (src === 'subsonic') setSw($('nasRawSw_subsonic'), d.rawStream, d.busy);
+      setVal('nasUrl_' + src, nasUrlShown(src, d.url));
+      setVal('nasName_' + src, d.name);
+      setVal('nasUser_' + src, d.username);
+      setVal('nasPass_' + src, d.password);
+      if (pw.type !== (d.passVisible ? 'text' : 'password')) pw.type = d.passVisible ? 'text' : 'password';
+      if (pw.placeholder !== nasPassPh(src)) pw.placeholder = nasPassPh(src);
+      setText($('nasEyeBtn_' + src), d.passVisible ? '隐藏' : '显示');
+      $('nasMsg_' + src).className = 'sub-msg ' + kind;
+      setText($('nasMsg_' + src), msg);
+      $('nasTestBtn_' + src).hidden = act === 'nas-clear' || label === '重新连接';
+      $('nasTestBtn_' + src).disabled = !!d.busy;
+      setText($('nasTestBtn_' + src), d.busy === 'test' ? '测试中…' : '测试连接');
+      save.disabled = !!d.busy;
+      save.dataset.c = act;
+      setText(save, label);
     }
-    const msgEl = $('subStatusMsg');
-    if (msgEl) {
-      msgEl.className = 'sub-msg' + (subDraft.statusKind ? ' ' + subDraft.statusKind : '');
-      msgEl.textContent = statusTxt;
+    if (nasWant) { const src = nasWant; nasWant = ''; openNasForm(src); }
+  }
+  // 展开一种，别的收起来；横屏放不下整张表单时把这一行滚到最上面
+  function openNasForm(src, on = true) {
+    if (!D.music || !nasInputsBuilt) { nasWant = on ? src : ''; return; }
+    for (const k of NAS_ORDER) nasDrafts[k].expanded = on && k === src;
+    paintSubsonic();
+    if (on) requestAnimationFrame(() => {
+      const p = $('settingsPanel'), y = el => el.offsetTop - p.offsetTop, body = $('nasBody_' + src);
+      if (y(body) + body.offsetHeight > p.scrollTop + p.clientHeight) p.scrollTop = y($('nasCard_' + src)) - 8;
+    });
+  }
+  addEventListener('ts-settings-part', e => {
+    const { section, part } = (e && e.detail) || {};
+    if (section === 'music' && nasDrafts[part]) openNasForm(part);
+  });
+  function nasPlay(src) {
+    $('settingsClose').click();
+    if (window.__tsOpenSub) window.__tsOpenSub('http://127.0.0.1:8091/', src ? 'openLib-' + src : 'openLib');
+  }
+  // 打开这一栏时，开着的曲库各问一次：圆点说的是现在的情况，不是上次保存时的
+  function nasCheckLive() {
+    if (cur !== 'music' || !D.music) return;
+    for (const src of NAS_ORDER) {
+      const s = nasSaved(src), d = nasDrafts[src], live = nasLive[src];
+      if (!s.active || d.busy || d.dirty || (live && Date.now() - live.at < 60000)) continue;
+      const seq = { ...live, at: Date.now() };
+      nasLive[src] = seq;
+      api('/api/settings/music/subsonic', { action: 'test', source: src, protocol: src, url: s.url, username: s.username }, { readOnly: true }).then(j => {
+        if (nasLive[src] !== seq || nasDrafts[src].busy || nasDrafts[src].dirty) return;
+        nasLive[src] = { ok: !!j.ok, error: nasErr(j), detail: j.detail || '', at: Date.now() };
+        paintSubsonic();
+      });
     }
   }
-  async function postSubsonic(action, revertEnabled = undefined) {
-    if (subDraft.busy) return;
-    blurSheetInput();
-    if ($('subUrl')) subDraft.url = $('subUrl').value;
-    if ($('subName')) subDraft.name = $('subName').value;
-    if ($('subUser')) subDraft.username = $('subUser').value;
-    if ($('subPass')) subDraft.password = $('subPass').value;
-    subDraft.busy = true;
-    subDraft.statusKind = '';
-    subDraft.statusMsg = action === 'test' ? '正在测试连接 OpenSubsonic…' : '正在保存配置…';
-    setSaveBadge('busy');
+  function nasValidateOrFocus(src) {
+    const d = nasRead(src);
+    if (nasReady(src)) return true;
+    const miss = !d.url ? 'nasUrl_' : !d.username.trim() ? 'nasUser_' : 'nasPass_';
+    d.statusKind = 'bad';
+    d.statusMsg = miss === 'nasUrl_' ? '还没填服务器地址' : miss === 'nasUser_' ? '还没填用户名' : '还没填密码';
     paintSubsonic();
-    const payload = {
-      action,
-      enabled: !!subDraft.enabled,
-      name: (subDraft.name || '').trim() || 'NAS音乐',
-      url: (subDraft.url || '').trim(),
-      username: (subDraft.username || '').trim(),
-      raw_stream: !!subDraft.rawStream,
-      test: action === 'save' && !!subDraft.enabled,
+    $(miss + src).focus();
+    return false;
+  }
+  function nasSave(src) {
+    const d = nasRead(src);
+    if (d.busy) return;
+    if (!nasValidateOrFocus(src)) return;
+    const was = d.enabled;
+    d.enabled = true;
+    postNasSource(src, 'save', was);
+  }
+  async function postNasSource(src, action, revertEnabled = undefined, toggleOffOnly = false) {
+    const d = nasRead(src), meta = NAS_META[src], s = nasSaved(src);
+    if (d.busy) return;
+    blurSheetInput();
+    d.busy = action === 'test' ? 'test' : 'save';
+    d.statusKind = '';
+    d.statusMsg = action === 'save' && !d.enabled ? '正在关闭…' : '正在连接…';
+    if (action === 'save') setSaveBadge('busy');
+    paintSubsonic();
+    const keepSavedOnDisable = toggleOffOnly && !d.enabled && !!s.url;
+    const payload = keepSavedOnDisable ? {
+      action: 'save', source: src, protocol: src, enabled: false, name: s.name || meta.defName,
+      url: s.url, username: s.username || '', raw_stream: s.raw_stream !== false, test: false,
+    } : {
+      action, source: src, protocol: src, enabled: !!d.enabled, name: (d.name || '').trim() || meta.defName,
+      url: d.url, username: d.username.trim(), raw_stream: !!d.rawStream, test: action === 'save' && !!d.enabled,
     };
-    if (subDraft.password) payload.password = subDraft.password;
-    try {
-      const j = await api('/api/settings/music/subsonic', payload);
-      subDraft.busy = false;
-      if (j && j.ok) {
-        if (action === 'test') {
-          const ver = j.server_version ? ` (${j.server_type || 'OpenSubsonic'} ${j.server_version})` : '';
-          subDraft.statusKind = 'ok';
-          subDraft.statusMsg = `连接成功${ver}`;
-          setSaveBadge('');
-          toast(subDraft.statusMsg);
-        } else {
-          if (j.music) { D.music = j.music; loadedAt.music = Date.now(); }
-          subDraft.dirty = false;
-          subDraft.password = '';
-          if ($('subPass')) $('subPass').value = '';
-          const tRes = j.test;
-          if (tRes && !tRes.ok) {
-            subDraft.statusKind = 'bad';
-            subDraft.statusMsg = `配置已保存，但连通测试失败：${tRes.error || '请检查地址或密码'}`;
-            setSaveBadge('ok');
-            toast(subDraft.statusMsg, 'error');
-          } else {
-            subDraft.statusKind = 'ok';
-            subDraft.statusMsg = subDraft.enabled
-              ? (tRes && tRes.ok ? `已保存并连通 (${tRes.server_type || 'OpenSubsonic'} ${tRes.server_version || ''})`.trim() : '已启用 NAS 曲库')
-              : '配置已保存（NAS 曲库当前已关闭）';
-            setSaveBadge('ok');
-            toast(subDraft.statusMsg);
-          }
-        }
-      } else {
-        if (typeof revertEnabled === 'boolean') subDraft.enabled = revertEnabled;
-        subDraft.statusKind = 'bad';
-        subDraft.statusMsg = (j && j.error) || '操作失败';
-        setSaveBadge('');
-        toast(subDraft.statusMsg, 'error');
-      }
-    } catch (e) {
-      subDraft.busy = false;
-      if (typeof revertEnabled === 'boolean') subDraft.enabled = revertEnabled;
-      subDraft.statusKind = 'bad';
-      subDraft.statusMsg = '请求失败，稍后再试';
+    if (!keepSavedOnDisable && !d.url && action === 'save') Object.assign(payload, { username: '', clear_password: true });
+    if (!keepSavedOnDisable && d.password) payload.password = d.password;
+    const wasDirty = d.dirty, reqUrl = d.url, reqUser = d.username, reqPass = d.password;
+    const j = await api('/api/settings/music/subsonic', payload, { readOnly: action === 'test' });
+    const test = action === 'test' ? j : j.ok && j.test;
+    d.busy = '';
+    d.statusMsg = d.statusKind = '';
+    if (test && (action === 'save' || (!d.dirty && d.enabled))) nasLive[src] = { ok: !!test.ok, error: nasErr(test), detail: test.detail || '', at: Date.now() };
+    if (!j.ok) {
+      if (typeof revertEnabled === 'boolean') d.enabled = revertEnabled;
+      d.statusKind = 'bad';
+      d.statusMsg = nasErr(j);
       setSaveBadge('');
-      toast(subDraft.statusMsg, 'error');
+    } else if (action === 'test') {
+      d.statusKind = 'ok';
+      d.statusMsg = '能连上' + (j.detail ? ' · ' + j.detail : '') + (d.dirty || !d.enabled ? '，点右边保存' : '');
+    } else {
+      if (j.music) { D.music = j.music; loadedAt.music = Date.now(); }
+      if (!d.enabled || !payload.url) delete nasLive[src];
+      if ((!keepSavedOnDisable || !wasDirty) && d.url === reqUrl && d.username === reqUser && d.password === reqPass) {
+        d.dirty = false;
+        d.password = '';
+      }
+      setSaveBadge('ok');
+      if (test && !test.ok) {
+        d.statusKind = 'bad';
+        d.statusMsg = '保存了，但连不上：' + nasErr(test);
+      } else toast(d.enabled ? `${payload.name}已打开，在音乐页「本地曲库」里听` : payload.url ? `${payload.name}已关闭` : '已清除');
     }
     paintSubsonic();
   }
@@ -829,12 +981,12 @@
     if (m === undefined) return;
     let h = '';
     if (m) {
-      h += grp('播放与音质', m.logged_in ? (m.vip ? 'QQ 音乐已登录 · 会员' : 'QQ 音乐已登录') : '还没登录 QQ 音乐');
+      h += grpBtn('播放与音质', m.logged_in ? (m.vip ? 'QQ 音乐已登录 · 会员' : 'QQ 音乐已登录') : '还没登录 QQ 音乐',
+        `<button type="button" class="plg-grp-btn" data-c="open-music"${m.logged_in ? '>打开音乐' : ' data-v="openAccount">扫码登录'}</button>`);
       h += box(row('在线音质', '', seg('music', 'quality_level', m.quality_level, [['lossless', '无损'], ['hq', '高品质'], ['standard', '标准']]))
         + row('播放顺序', '', seg('music', 'play_mode', m.play_mode, [['loop', '列表循环'], ['single', '单曲'], ['shuffle', '随机']]))
         + row('电台和听书', '', seg('music', 'radio_audio_mode', m.radio_audio_mode, [['hifi', '高保真'], ['voice', '听人声'], ['raw', '原声']]))
-        + row('缓存上限', '超过就清掉最早的', step('music', 'max_cache_mb', m.max_cache_mb, 50, 500, 50, x => x + ' MB'))
-        + `<button type="button" class="rw tap" data-c="open-music"><div class="lb"><b>QQ 音乐、电台与本地曲库</b><span>${m.logged_in ? '打开在线歌单、76 台广播、本地曲库与助眠声景' : '打开扫码登录 QQ 音乐，或前往「本地曲库」播歌'}</span></div><span class="val">${m.logged_in ? '打开音乐' : '扫码登录'}<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></span></button>`);
+        + row('缓存上限', '超过就清掉最早的', step('music', 'max_cache_mb', m.max_cache_mb, 50, 500, 50, x => x + ' MB')));
     } else if ((failedPart.music && m === null) || (loadedAt.music && m === null)) h += down('音乐服务');
     put('musicBody', h || '<div class="loading">正在读取…</div>');
     paintSubsonic();
@@ -902,6 +1054,123 @@
       + f('地址', s.ip || '没有联网') + f('开机', up)
       + f('存储', diskText, '', diskBar)
       + f('内存 · 温度', `${s.mem ? '空闲 ' + gb(s.mem.available) : '—'}${s.temp != null ? ` · ${s.temp}°` : ''}`));
+    const sysTz = s.timezone && s.timezone.timezone;
+    if (cur === 'sys' && $('settings').classList.contains('on') && !tzSearch.q && !tzSearch.busy && sysTz && tzSearch.items.length === 1 && tzSearch.items[0].timezone !== sysTz) {
+      loadTimezones(true, true);
+    }
+    paintTz();
+  }
+
+  /* ---- 时间与地区（系统时区选择与实时同步） ---- */
+  const tzSearch = { q: '', items: [], current: null, busy: false, saving: false, err: '', seq: 0, timer: 0, loadedAt: 0 };
+  let tzArmed = null;   // 换时区要点两下：第一下只是选中（误触一下就重开屏幕、闹钟全挪，太容易了）
+  function paintTz() {
+    const info = (D.system && D.system.timezone) || tzSearch.current;
+    if ($('tzCur')) {
+      $('tzCur').textContent = info ? `${info.label || info.timezone}（${info.timezone}）` : '—';
+    }
+    if ($('tzSub')) {
+      $('tzSub').textContent = info
+        ? `当前本地时间 ${info.local_time || '—'}${info.dst ? ' · 夏令时生效中' : ''}${info.china_holiday === false ? ' · 工作日闹钟按周一至周五' : ''}`
+        : '正在读取当前系统时区…';
+    }
+    if ($('tzOffset')) {
+      $('tzOffset').textContent = info ? (info.offset || '—') : '—';
+    }
+    const resEl = $('tzResults');
+    if (!resEl) return;
+    if (tzSearch.busy && !tzSearch.items.length) {
+      resEl.classList.remove('tz-single');
+      put('tzResults', '<div class="city-empty">正在检索时区列表…</div>');
+      return;
+    }
+    if (tzSearch.err) {
+      resEl.classList.remove('tz-single');
+      put('tzResults', `<div class="city-empty">${esc(tzSearch.err)}</div>`);
+      return;
+    }
+    if (!tzSearch.items.length) {
+      resEl.classList.remove('tz-single');
+      put('tzResults', '');
+      return;
+    }
+    const curTz = (info && info.timezone) || '';
+    const armedTz = tzArmed && Date.now() < tzArmed.until ? tzArmed.tz : '';
+    const isSingleDefault = !tzSearch.q && tzSearch.items.length === 1;
+    resEl.classList.toggle('tz-single', isSingleDefault);
+    const html = tzSearch.items.map(it => {
+      const tzId = String(it.timezone || '');
+      const on = tzId === curTz;
+      const armed = !on && tzId === armedTz;
+      const title = it.name && it.name !== tzId ? `${it.name}` : tzId;
+      const sub = on ? `当前使用 · ${it.offset || tzId}` : (armed ? `再点一下换成这个时区 · ${it.offset || ''}` : (it.sub || tzId));
+      return `<button type="button" class="city-hit${on ? ' on' : ''}${armed ? ' armed' : ''}" data-c="pick-tz" data-v="${esc(tzId)}"${tzSearch.saving ? ' disabled' : ''}><b>${esc(title)}</b><small>${esc(sub)}</small></button>`;
+    }).join('') + (isSingleDefault ? '<span class="tz-hint-inline">其他时区请在上方直接搜索城市、国家或时差</span>' : '');
+    put('tzResults', html);
+  }
+  async function loadTimezones(force, immediate) {
+    const inp = $('tzSearchInp'), clr = $('tzSearchClear');
+    const q = (inp ? inp.value : '').trim();
+    tzSearch.q = q;
+    if (clr) clr.hidden = !inp || !inp.value.length;
+    clearTimeout(tzSearch.timer);
+    const curTzCached = String((D.system && D.system.timezone && D.system.timezone.timezone) || (tzSearch.current && tzSearch.current.timezone) || '').trim();
+    if (!force && !q && tzSearch.items.length && Date.now() - tzSearch.loadedAt < 30000
+        && !(curTzCached && tzSearch.items.length === 1 && tzSearch.items[0].timezone !== curTzCached)) {
+      paintTz();
+      return;
+    }
+    const exec = async () => {
+      const mySeq = ++tzSearch.seq;
+      tzSearch.busy = true;
+      tzSearch.err = '';
+      paintTz();
+      const curTz = String((D.system && D.system.timezone && D.system.timezone.timezone) || (tzSearch.current && tzSearch.current.timezone) || '').trim();
+      const reqUrl = q
+        ? '/api/settings/timezones?q=' + encodeURIComponent(q) + '&limit=' + 12
+        : (curTz && curTz !== 'Asia/Shanghai'
+            ? '/api/settings/timezones?q=' + encodeURIComponent(curTz) + '&limit=' + 1
+            : '/api/settings/timezones?q=' + encodeURIComponent('Asia/Shanghai') + '&limit=' + 1);
+      const j = await api(reqUrl);
+      if (mySeq !== tzSearch.seq) return;
+      tzSearch.busy = false;
+      if (j && j.ok) {
+        if (j.current) tzSearch.current = j.current;
+        tzSearch.items = Array.isArray(j.items) ? j.items : [];
+        if (!q) tzSearch.loadedAt = Date.now();
+        tzSearch.err = tzSearch.items.length ? '' : `没找到与「${q}」匹配的时区，可输入英文城市或 IANA 名称（如 Toronto / America/Toronto）`;
+      } else {
+        tzSearch.items = [];
+        tzSearch.err = (j && j.error) || '读取时区列表失败';
+      }
+      paintTz();
+    };
+    if (immediate !== false) exec();
+    else tzSearch.timer = setTimeout(exec, 220);
+  }
+  function clearTzSearch() {
+    clearTimeout(tzSearch.timer);
+    ++tzSearch.seq;
+    tzSearch.q = '';
+    tzSearch.err = '';
+    const inp = $('tzSearchInp'), clr = $('tzSearchClear');
+    if (inp && inp.value) inp.value = '';
+    if (clr) clr.hidden = true;
+    tzSearch.loadedAt = 0;
+    if (cur === 'sys' && $('settings').classList.contains('on')) loadTimezones(true, true);
+    else { tzSearch.items = []; paintTz(); }
+  }
+  {
+    const inp = $('tzSearchInp'), btn = $('tzSearchBtn'), clr = $('tzSearchClear');
+    let composing = false;
+    if (inp) {
+      inp.addEventListener('compositionstart', () => { composing = true; });
+      inp.addEventListener('compositionend', () => { composing = false; loadTimezones(true, false); });
+      inp.addEventListener('input', () => { if (!composing) loadTimezones(true, false); });
+      inp.addEventListener('keydown', e => { if (e.key === 'Enter' && !composing) { e.preventDefault(); blurSheetInput(); loadTimezones(true, true); } });
+    }
+    if (btn) btn.addEventListener('click', () => { blurSheetInput(); loadTimezones(true, true); });
+    if (clr) clr.addEventListener('click', () => { clearTzSearch(); if (inp) inp.focus(); });
   }
 
   /* ---- 插件中心（独立设置页签：4 大分类 + 15 项可控制开关） ---- */
@@ -1152,8 +1421,8 @@
     if (cur !== 'voice') stopWakeTest(true);
     if (cur === 'plugins') loadPlugins(false);
     else {
-      for (const p of [].concat(PART[cur] || [])) load(p);
-      if (cur === 'sys') loadOta(false); else stopOtaPoll();
+      for (const p of [].concat(PART[cur] || [])) load(p).then(() => { if (p === 'music') nasCheckLive(); });
+      if (cur === 'sys') { loadOta(false); loadTimezones(false, true); } else stopOtaPoll();
     }
     paint();
   });
@@ -1166,12 +1435,15 @@
     }
   });
   addEventListener('ts-plugins-changed', () => {
+    delete loadedAt.music;
+    delete loadedAt.study;
+    for (const k of NAS_ORDER) delete nasLive[k];
     if (selfPlgEmit) return;
     plgLoadedAt = 0;
-    delete loadedAt.study;
     if ($('settings').classList.contains('on')) {
       if (cur === 'plugins' && !plgBusy) loadPlugins(true);
       else if (cur === 'study') { load('study', true); paintStudy(); }
+      else if (cur === 'music') load('music', true).then(() => nasCheckLive());
     }
   });
   addEventListener('ts-ota-changed', e => {
@@ -1203,8 +1475,8 @@
     if (on) {
       if (cur === 'plugins') loadPlugins(false);
       else {
-        for (const p of [].concat(PART[cur] || [])) load(p);
-        if (cur === 'sys') loadOta(false);
+        for (const p of [].concat(PART[cur] || [])) load(p).then(() => { if (p === 'music') nasCheckLive(); });
+        if (cur === 'sys') { loadOta(false); loadTimezones(false, true); }
       }
       sysTimer = setInterval(() => { if (cur === 'sys' && !document.hidden) load('system', true); }, 10000);
       paint();
@@ -1216,11 +1488,15 @@
       for (const p of Object.keys(pending)) flush(p);
       clearCitySearch('main');
       clearCitySearch('extra');
-      subDraft.dirty = false;
-      subDraft.password = '';
-      subDraft.statusMsg = '';
-      subDraft.statusKind = '';
-      subDraft.passVisible = false;
+      clearTzSearch();
+      for (const src of NAS_ORDER) {
+        nasDrafts[src].expanded = false;
+        nasDrafts[src].dirty = false;
+        nasDrafts[src].password = '';
+        nasDrafts[src].statusMsg = '';
+        nasDrafts[src].statusKind = '';
+        nasDrafts[src].passVisible = false;
+      }
       advOpen.wake = advOpen.listen = advOpen.edgeVoices = advOpen.study = false;
       setSaveBadge('');
     }
@@ -1316,13 +1592,18 @@
     } else if (c === 'pick-main-city') {
       const chosen = b.dataset.v;
       if (!chosen) return;
+      const chosenId = (b.dataset.id || '').trim();
       blurSheetInput();
       clearCitySearch('main');
-      change('home', { city: chosen });
+      const patch = { city: chosen };
+      if (chosenId) patch.city_id = chosenId;
+      change('home', patch);
     } else if (c === 'add-extra-city') {
       const chosen = b.dataset.v;
       if (!chosen || !D.home) return;
+      const chosenId = (b.dataset.id || '').trim();
       const mainCity = val('home', 'city', D.home.city) || '';
+      const curIds = (D.home.city_ids && typeof D.home.city_ids === 'object') ? D.home.city_ids : {};
       if (chosen === mainCity) return toast(`「${chosen}」已经是主页天气城市`);
       const ex = (val('home', 'extra_cities', D.home.extra_cities) || []).slice();
       if (ex.includes(chosen)) return toast(`「${chosen}」已在常看城市里`);
@@ -1330,7 +1611,60 @@
       ex.push(chosen);
       blurSheetInput();
       clearCitySearch('extra');
-      change('home', { extra_cities: ex });
+      if (chosenId) {
+        const nextIds = Object.assign({}, curIds, { [chosen]: chosenId });
+        change('home', { extra_cities: ex, extra_city_ids: nextIds });
+      } else {
+        change('home', { extra_cities: ex });
+      }
+    } else if (c === 'tz-from-city') {
+      const want = (b.dataset.v || '').trim();
+      if (!want || typeof window.__tsOpenSettings !== 'function') return;
+      blurSheetInput();
+      const inp = $('tzSearchInp');
+      if (inp) inp.value = want;
+      tzSearch.loadedAt = 0;
+      window.__tsOpenSettings('sys');
+      setTimeout(() => {
+        const card = $('tzCard');
+        if (card && card.scrollIntoView) card.scrollIntoView({ block: 'center' });
+      }, 350);
+    } else if (c === 'pick-tz') {
+      const chosenTz = (b.dataset.v || '').trim();
+      if (!chosenTz || tzSearch.saving) return;
+      const curTz = (D.system && D.system.timezone && D.system.timezone.timezone) || (tzSearch.current && tzSearch.current.timezone) || '';
+      if (chosenTz === curTz) return toast(`当前已是该时区（${chosenTz}）`);
+      if (!(tzArmed && tzArmed.tz === chosenTz && Date.now() < tzArmed.until)) {
+        tzArmed = { tz: chosenTz, until: Date.now() + 5000 };
+        paintTz();
+        setTimeout(() => { if (tzArmed && tzArmed.tz === chosenTz && Date.now() >= tzArmed.until) { tzArmed = null; paintTz(); } }, 5100);
+        const hit = tzSearch.items.find(x => x.timezone === chosenTz);
+        return toast(`再点一下「${(hit && hit.name) || chosenTz}」就换过去，屏幕会刷新一次`);
+      }
+      tzArmed = null;
+      blurSheetInput();
+      tzSearch.saving = true;
+      setSaveBadge('busy');
+      paintTz();
+      (async () => {
+        try {
+          const j = await api('/api/settings', { part: 'system', values: { action: 'set_timezone', timezone: chosenTz } }, { timeoutMs: 20000 });
+          if (j && j.ok) {
+            take(j);
+            if (D.system && D.system.timezone) tzSearch.current = D.system.timezone;
+            setSaveBadge('ok');
+            toast(j.note || `已切换时区为 ${chosenTz}`);
+            tzSearch.loadedAt = 0;
+            loadTimezones(true, true);
+          } else {
+            setSaveBadge('');
+            toast((j && j.error) || '切换时区失败', 'error');
+          }
+        } finally {
+          tzSearch.saving = false;
+          paintTz();
+        }
+      })();
     } else if (c === 'rm-extra-city') {
       if (!D.home) return;
       const cityVal = b.dataset.v;
@@ -1351,7 +1685,7 @@
       const ex = (val('home', 'extra_cities', D.home.extra_cities) || []).filter(x => x !== cityVal);
       change('home', { extra_cities: ex }, 200);
     } else if (c === 'tutor') { $('settingsClose').click(); if (window.__tsOpenSub) window.__tsOpenSub('http://127.0.0.1:8096/'); }
-    else if (c === 'open-music') { $('settingsClose').click(); if (window.__tsOpenSub) window.__tsOpenSub('http://127.0.0.1:8091/'); }
+    else if (c === 'open-music') { $('settingsClose').click(); if (window.__tsOpenSub) window.__tsOpenSub('http://127.0.0.1:8091/', b.dataset.v || ''); }
     else if (c === 'open-weather') { $('settingsClose').click(); if (window.__tsOpenHomeWeather) window.__tsOpenHomeWeather(val('home', 'city', D.home && D.home.city) || ''); }
     else if (c === 'open-focus') { $('settingsClose').click(); if (window.__tsOpenHomeFocus) window.__tsOpenHomeFocus(); }
     else if (c === 'plg-sw') {
@@ -1397,30 +1731,33 @@
     } else if (c === 'ota-auto') {
       const next = b.dataset.next === '1';
       postOta({ action: 'config', config: { auto_update: next } }, next ? '已开启凌晨 03:30 空闲自动更新' : '已关闭凌晨自动更新');
-    } else if (c === 'sub-en') {
-      const prevEn = subDraft.enabled;
-      subDraft.enabled = b.dataset.next === '1';
-      subDraft.dirty = true;
-      paintSubsonic();
-      const hasUrl = !!($('subUrl') ? $('subUrl').value : subDraft.url).trim();
-      const hasUser = !!($('subUser') ? $('subUser').value : subDraft.username).trim();
-      const hasPw = !!($('subPass') ? $('subPass').value : subDraft.password) || subDraft.hasPassword;
-      if (!subDraft.enabled || (hasUrl && hasUser && hasPw)) {
-        postSubsonic('save', prevEn);
-      } else {
-        toast('请先填好服务器地址、用户名和密码后点「保存配置」');
+    } else if (c === 'nas-exp') {
+      openNasForm(b.dataset.src, !nasDrafts[b.dataset.src].expanded);
+    } else if (c === 'nas-en') {
+      const src = b.dataset.src, d = nasRead(src);
+      if (d.busy) return;
+      if (!d.enabled) {
+        if (nasReady(src)) return nasSave(src);
+        openNasForm(src);
+        return toast(src === 'smb' ? '先填好服务器地址，再点「保存并打开」' : '先填好地址、用户名和密码，再点「保存并打开」');
       }
-    } else if (c === 'sub-raw') {
-      subDraft.rawStream = b.dataset.next === '1';
-      subDraft.dirty = true;
+      d.enabled = false;
+      postNasSource(src, 'save', true, true);
+    } else if (c === 'nas-raw') {
+      const d = nasDrafts.subsonic;
+      d.rawStream = !d.rawStream;
+      nasRead('subsonic').statusMsg = '';
       paintSubsonic();
-    } else if (c === 'sub-eye') {
-      subDraft.passVisible = !subDraft.passVisible;
-      paintSubsonic();
-    } else if (c === 'sub-test') {
-      postSubsonic('test');
-    } else if (c === 'sub-save') {
-      postSubsonic('save');
+    } else if (c === 'nas-play') {
+      nasPlay(b.dataset.src);
+    } else if (c === 'nas-test') {
+      if (nasValidateOrFocus(b.dataset.src)) postNasSource(b.dataset.src, 'test');
+    } else if (c === 'nas-save') {
+      nasSave(b.dataset.src);
+    } else if (c === 'nas-clear') {
+      const d = nasRead(b.dataset.src), was = d.enabled;
+      d.enabled = false;
+      postNasSource(b.dataset.src, 'save', was);
     }
   });
   // 重启：点两下

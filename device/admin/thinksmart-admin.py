@@ -14,6 +14,7 @@
 密码可选：默认不设（和远程可视一样）；用 /usr/local/sbin/thinksmart-set-admin-password 设了以后才要登录，
 只存 scrypt 哈希（输入不回显，不进日志）；输入空行就取消密码。
 """
+from __future__ import annotations
 import argparse
 import asyncio
 import base64
@@ -83,6 +84,10 @@ try:
     import thinksmart_wakeword as _ts_wk
 except Exception:
     _ts_wk = None
+try:
+    import thinksmart_tz as _ts_tz
+except Exception:
+    _ts_tz = None
 
 logging.basicConfig(level=logging.INFO, format='%(levelname)s admin: %(message)s')
 log = logging.getLogger('admin')
@@ -616,22 +621,29 @@ def _detect_lan_admin_url() -> str:
     if _LAN_URL_CACHE['ts'] > 0 and (now_m - _LAN_URL_CACHE['ts']) < 15.0:
         return _LAN_URL_CACHE['val']
     ip_found = ''
+    skip_ips: set[str] = set()
+    skip_pfx = (
+        'lo', 'tun', 'tap', 'utun', 'meta', 'mihomo', 'clash', 'singbox',
+        'zt', 'cni', 'wg', 'tailscale', 'docker', 'veth', 'br-', 'virbr', 'usb',
+    )
     try:
         out = subprocess.check_output(['ip', '-4', '-o', 'addr', 'show', 'up'], text=True, timeout=1.5, stderr=subprocess.DEVNULL)
         cands = []
-        skip_pfx = ('lo', 'tun', 'tap', 'utun', 'mihomo', 'clash', 'wg', 'tailscale', 'docker', 'veth', 'br-', 'virbr', 'usb')
         for line in out.splitlines():
             parts = line.split()
             if len(parts) < 4 or parts[2] != 'inet':
                 continue
-            iface = parts[1].split('@', 1)[0]
-            if iface.startswith(skip_pfx):
-                continue
+            iface = parts[1].rstrip(':').split('@', 1)[0].lower()
             ip_s = parts[3].split('/', 1)[0]
             ip_o = _parse_ip(ip_s)
+            if iface.startswith(skip_pfx):
+                if ip_o is not None:
+                    skip_ips.add(str(ip_o))
+                continue
             if ip_o is None or ip_o.is_loopback or ip_o.is_link_local or not ip_o.is_private:
                 continue
-            if _ip_in_nets(str(ip_o), ('100.64.0.0/10',)):
+            if _ip_in_nets(str(ip_o), ('100.64.0.0/10', '198.18.0.0/15')):
+                skip_ips.add(str(ip_o))
                 continue
             prio = 0 if iface.startswith(('wlan', 'wlp', 'eth', 'enp', 'end')) else 1
             cands.append((prio, str(ip_o)))
@@ -650,7 +662,14 @@ def _detect_lan_admin_url() -> str:
             finally:
                 s.close()
             ip_o = _parse_ip(cand)
-            if ip_o is not None and ip_o.is_private and not ip_o.is_loopback and not ip_o.is_link_local and not _ip_in_nets(str(ip_o), ('100.64.0.0/10',)):
+            if (
+                ip_o is not None
+                and ip_o.is_private
+                and not ip_o.is_loopback
+                and not ip_o.is_link_local
+                and str(ip_o) not in skip_ips
+                and not _ip_in_nets(str(ip_o), ('100.64.0.0/10', '198.18.0.0/15'))
+            ):
                 ip_found = str(ip_o)
         except OSError:
             pass
@@ -703,6 +722,29 @@ def is_wan_request(request) -> bool:
     return _has_wan_header(h)
 
 
+def _hdr_values(h, name: str) -> list[str]:
+    if hasattr(h, 'getall'):
+        return [str(v) for v in h.getall(name, ()) if v is not None]
+    v = h.get(name)
+    return [str(v)] if v is not None else []
+
+
+def _parse_fwd_ip(raw: str):
+    s = str(raw or '').strip().strip('"').strip("'")
+    if not s:
+        return None
+    if s.startswith('['):
+        end = s.find(']')
+        if end <= 1:
+            return None
+        s = s[1:end]
+    elif s.count(':') == 1:
+        host_p, port_p = s.rsplit(':', 1)
+        if port_p.isdigit():
+            s = host_p
+    return _parse_ip(s)
+
+
 def is_vpn_tunnel(request) -> bool:
     nets = _vpn_tunnel_nets()
     if not nets:
@@ -724,8 +766,26 @@ def is_vpn_tunnel(request) -> bool:
         return False
     if port != 18443:
         return False
-    client_ip = ((h.get('X-Real-IP') or '').strip() or (h.get('X-Forwarded-For') or '').split(',')[-1].strip())
-    return bool(client_ip and _ip_in_nets(client_ip, nets))
+    x_real_vals = [v.strip() for v in _hdr_values(h, 'X-Real-IP') if v.strip()]
+    if len(x_real_vals) > 1:
+        return False
+    xff_vals = [v.strip() for v in _hdr_values(h, 'X-Forwarded-For') if v.strip()]
+    cands = []
+    if x_real_vals:
+        ip_r = _parse_fwd_ip(x_real_vals[0])
+        if ip_r is None:
+            return False
+        cands.append(ip_r)
+    if xff_vals:
+        last_part = xff_vals[-1].split(',')[-1].strip()
+        ip_f = _parse_fwd_ip(last_part)
+        if ip_f is None:
+            return False
+        cands.append(ip_f)
+    if not cands:
+        return False
+    net_objs = tuple(ipaddress.ip_network(n) for n in nets)
+    return all(any(ip in net for net in net_objs) for ip in cands)
 
 
 def entry_host_proto(request):
@@ -1064,7 +1124,7 @@ def _incoming(base: Path, name: str) -> Path:
 
 
 def _touch_local_sig(key: str, base: Path) -> None:
-    if key in ('local', 'hub') and base is not None:
+    if key in ('local', 'hub', 'usb') and base is not None:
         with contextlib.suppress(OSError):
             os.utime(base, None)
 
@@ -1246,22 +1306,27 @@ class Trash:
 
 
 def cleanup_partials(max_age: int = 3600) -> None:
-    """服务重启时清掉没传完的临时文件。"""
+    """服务重启时清掉没传完的临时文件（仅非递归扫描 .incoming 目录，避免启动遍历大曲库）。"""
     now = time.time()
     for key in ('local', 'hub', 'usb'):
         base = root_base(key)
-        if base is None or not root_writable(base):
+        if base is None or not root_writable(base) or os.path.islink(base):
             continue
-        for d, _dirs, files in os.walk(base):
-            if TRASH_DIR in Path(d).parts:
-                continue
-            for n in files:
-                if n.startswith(('.upload-', '.import-')) and n.endswith('.part'):
-                    p = Path(d) / n
+        inc = base / INCOMING_DIR
+        if inc.is_symlink() or not inc.is_dir():
+            continue
+        with contextlib.suppress(OSError):
+            with os.scandir(inc) as it:
+                for entry in it:
+                    name = entry.name
+                    if not (name.startswith(('.upload-', '.import-')) and name.endswith('.part')):
+                        continue
                     with contextlib.suppress(OSError):
-                        st = p.lstat()
-                        if not stat.S_ISLNK(st.st_mode) and now - st.st_mtime > max_age:
-                            p.unlink()
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode) and now - st.st_mtime > max_age:
+                            os.unlink(entry.path)
 
 
 class _Stop(Exception):
@@ -1458,7 +1523,7 @@ CLASH_ALLOW = {
     'PUT': re.compile(rf'^(proxies/{_SEG}|providers/proxies/{_SEG}|providers/rules/{_SEG}|configs)$'),
     'PATCH': re.compile(r'^(configs|rules/disable)$'),
     'DELETE': re.compile(rf'^(connections|connections/{_SEG}|proxies/{_SEG})$'),
-    'POST': re.compile(r'^(cache/fakeip/flush|cache/dns/flush|upgrade/geo)$'),
+    'POST': re.compile(r'^(cache/fakeip/flush|cache/dns/flush|upgrade/geo|configs/geo)$'),
 }
 CLASH_WS = re.compile(r'^(traffic|memory|logs|connections)$')
 CLASH_PATCH_KEYS = {'mode', 'log-level', 'ipv6', 'tcp-concurrent', 'unified-delay', 'sniffing', 'find-process-mode'}
@@ -2381,7 +2446,7 @@ def _load_yaml_file(p: Path) -> dict:
                 _YAML_FILE_CACHE.pop(next(iter(_YAML_FILE_CACHE)), None)
             _YAML_FILE_CACHE[key] = (sig, copy.deepcopy(out))
         return out
-    if HUB_PY.is_file():
+    if os.path.isfile(HUB_PY):
         try:
             proc = subprocess.run(
                 [str(HUB_PY), '-B', '-c',
@@ -2413,7 +2478,7 @@ def mutate_hub_yaml(ops: list[dict], lock: threading.RLock) -> None:
         custom_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if custom_path.is_symlink():
             raise ApiError('拒绝写入符号链接配置文件', 409)
-        if HUB_PY.is_file():
+        if os.path.isfile(HUB_PY):
             try:
                 proc = subprocess.run(
                     [str(HUB_PY), '-B', '-c', _RUAMEL_MUTATE_SCRIPT, str(custom_path)],
@@ -3763,14 +3828,32 @@ class Admin:
             os.rmdir(p)
         except OSError:
             raise ApiError('文件夹里还有东西，先把歌删掉或移走', 409)
+        _touch_local_sig(key, root_base(key))
         self._invalidate_songs_cache()
         return jok()
 
     @staticmethod
-    def _track(key: str, p: Path, base: Path) -> dict:
+    def _split_name(stem: str, key: str) -> tuple[str, str]:
+        raw = str(stem or '').strip()
+        parts = [pt.strip() for pt in re.split(r'\s+[-–—]\s+', raw) if pt.strip()]
+        if len(parts) >= 2:
+            artist = re.sub(r'^\d{1,3}[.\s、]+(?=\S)', '', parts[0]).strip() or parts[0]
+            return ' - '.join(parts[1:]), artist
+        return raw, ('U盘' if key == 'usb' else '本地音乐')
+
+    @classmethod
+    def _track(cls, key: str, p: Path, base: Path) -> dict:
         folder = p.parent
-        return {'title': p.stem, 'artist': 'U盘' if key == 'usb' else '本地音乐',
-                'album': folder.name if folder != base else ('U盘' if key == 'usb' else '本地音乐'),
+        title, artist = cls._split_name(p.stem, key)
+        if folder == base:
+            album = 'U盘' if key == 'usb' else '本地音乐'
+        else:
+            try:
+                album = folder.relative_to(base).as_posix()
+            except ValueError:
+                album = folder.name
+        return {'title': title, 'artist': artist,
+                'album': album,
                 'source': 'U盘无损/本地' if key == 'usb' else '本地音乐', 'quality': p.suffix[1:].upper(),
                 'url': str(p), 'is_local': True, 'duration': 0, 'cover': ''}
 
@@ -3809,10 +3892,7 @@ class Admin:
         if p.name not in names:
             names.append(p.name)
         idx = names.index(p.name)
-        album = folder.name if folder != base else ('U盘' if key == 'usb' else '本地音乐')
-        tracks = [{'title': os.path.splitext(n)[0], 'artist': 'U盘' if key == 'usb' else '本地音乐', 'album': album,
-                   'source': 'U盘无损/本地' if key == 'usb' else '本地音乐', 'quality': os.path.splitext(n)[1][1:].upper(),
-                   'url': str(folder / n), 'is_local': True, 'duration': 0, 'cover': ''} for n in names]
+        tracks = [self._track(key, folder / n, base) for n in names]
         if len(tracks) > 200:
             start = max(0, min(idx - 100, len(tracks) - 200))
             tracks, idx = tracks[start:start + 200], idx - start
@@ -3882,13 +3962,15 @@ class Admin:
                 raise ApiError(fmt_net_err(e, '大屏音乐服务'), 502)
         d = await json_body(request, 8192)
         act = str(d.get('action') or 'save').strip().lower()
+        if act not in ('save', 'test'):
+            raise ApiError('不支持的操作类型', 400)
         payload = {k: v for k, v in d.items() if k != 'action'}
         endpoint = '/api/music/subsonic/test' if act == 'test' else '/api/music/subsonic/config'
         try:
             async with self.sess.post(
                 QQ_API + endpoint,
                 json=payload,
-                timeout=aiohttp.ClientTimeout(total=10, sock_connect=2),
+                timeout=aiohttp.ClientTimeout(total=14, sock_connect=2),
             ) as r:
                 rj = json.loads((await read_resp_bounded(r, 32768)).decode('utf-8'))
                 if r.status >= 400 or not rj.get('ok'):
@@ -3899,13 +3981,22 @@ class Admin:
             raise ApiError(fmt_net_err(e, '大屏音乐服务'), 502)
         if act == 'test':
             return web.json_response(rj, headers=NO_STORE)
-        note = 'NAS 私有曲库配置已保存生效'
+        src_disp = str((rj.get('config') or rj.get('subsonic') or {}).get('name') or '私有曲库').strip()
+        note = f'{src_disp} 配置已保存生效'
         t_res = rj.get('test') if isinstance(rj.get('test'), dict) else None
         if t_res and not t_res.get('ok'):
             note = f"配置已保存，但连接测试未通过：{t_res.get('error') or '请检查地址或密码'}"
         elif t_res and t_res.get('ok'):
-            note = f"NAS 私有曲库已保存并连通（{t_res.get('server_type') or 'OpenSubsonic'} {t_res.get('server_version') or ''}）".strip()
-        return jok(note=note, subsonic=rj.get('subsonic'), test=t_res, **(await self._full_settings()))
+            note = f"{src_disp} 已保存并连通（{t_res.get('server_type') or 'OpenSubsonic'} {t_res.get('server_version') or ''}）".strip()
+        return jok(
+            note=note,
+            source=rj.get('source'),
+            config=rj.get('config'),
+            subsonic=rj.get('subsonic'),
+            nas_sources=rj.get('nas_sources'),
+            test=t_res,
+            **(await self._full_settings()),
+        )
 
     async def music_status(self, _request):
         j, lh = await asyncio.gather(
@@ -4135,9 +4226,16 @@ class Admin:
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 raise ApiError('Clash 没有在运行', 502)
             ws = web.WebSocketResponse(heartbeat=30, max_msg_size=4 * 1024 * 1024)
-            await ws.prepare(request)
+            try:
+                await ws.prepare(request)
+            except (ConnectionError, OSError, RuntimeError):
+                self.ws_count = max(0, self.ws_count - 1)
+                if up is not None:
+                    with contextlib.suppress(Exception):
+                        await up.close()
+                return ws
         except BaseException:
-            self.ws_count -= 1
+            self.ws_count = max(0, self.ws_count - 1)
             if up is not None:
                 with contextlib.suppress(Exception):
                     await up.close()
@@ -4176,20 +4274,73 @@ class Admin:
         if rel == 'config.js':
             js = ("(function(){\n"
                   "  var u = location.origin + location.pathname.replace(/\\/clash-ui(\\/.*)?$/, '/api/clash');\n"
+                  "  var eid = 'local-mihomo';\n"
+                  "  var LIGHT = 'cmyk', DARK = 'night';\n"
                   "  window.__METACUBEXD_CONFIG__ = { defaultBackendURL: u, githubToken: '' };\n"
+                  "  window.metacubexd = Object.assign({}, window.metacubexd || {}, { endpoint: { url: u, secret: '' } });\n"
                   "  try {\n"
                   "    var raw = localStorage.getItem('endpointList');\n"
+                  "    var hit = null;\n"
                   "    if (raw) {\n"
                   "      var lst = JSON.parse(raw);\n"
-                  "      var hit = Array.isArray(lst) ? lst.find(function(x){ return x && x.url === u; }) : null;\n"
-                  "      if (!hit) {\n"
-                  "        localStorage.removeItem('endpointList');\n"
-                  "        localStorage.removeItem('selectedEndpoint');\n"
-                  "      } else if (hit.id && localStorage.getItem('selectedEndpoint') !== JSON.stringify(hit.id)) {\n"
-                  "        localStorage.setItem('selectedEndpoint', JSON.stringify(hit.id));\n"
-                  "      }\n"
+                  "      if (Array.isArray(lst)) hit = lst.find(function(x){ return x && x.url === u && !x.secret && x.id; }) || null;\n"
+                  "    }\n"
+                  "    if (!hit) {\n"
+                  "      localStorage.removeItem('endpointList');\n"
+                  "      localStorage.removeItem('selectedEndpoint');\n"
+                  "      localStorage.setItem('endpointList', JSON.stringify([{ id: eid, url: u, secret: '', label: '联想 View' }]));\n"
+                  "      localStorage.setItem('selectedEndpoint', eid);\n"
+                  "    } else {\n"
+                  "      localStorage.setItem('selectedEndpoint', String(hit.id));\n"
+                  "    }\n"
+                  "    if (localStorage.getItem('sidebarExpanded') === null) {\n"
+                  "      localStorage.setItem('sidebarExpanded', 'true');\n"
+                  "    }\n"
+                  "    if (location.hash === '#/setup' || location.hash === '#/' || location.hash === '#') {\n"
+                  "      var dp = (localStorage.getItem('defaultPage') || 'overview').replace(/^\\/+/, '') || 'overview';\n"
+                  "      history.replaceState(null, '', location.pathname + location.search + '#/' + dp);\n"
                   "    }\n"
                   "  } catch (e) {}\n"
+                  "  var darkMq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;\n"
+                  "  function resolveTheme(pref) {\n"
+                  "    var p = (pref === 'light' || pref === 'dark' || pref === 'auto') ? pref : '';\n"
+                  "    if (!p) { try { p = localStorage.getItem('ts-theme') || ''; } catch (e) {} }\n"
+                  "    var dark = (p === 'dark') || (p !== 'light' && !!(darkMq && darkMq.matches));\n"
+                  "    return dark ? DARK : LIGHT;\n"
+                  "  }\n"
+                  "  function applyMetaTheme(pref, emit) {\n"
+                  "    var next = resolveTheme(pref);\n"
+                  "    try {\n"
+                  "      var prev = localStorage.getItem('theme');\n"
+                  "      var prevAuto = localStorage.getItem('autoSwitchTheme');\n"
+                  "      localStorage.setItem('autoSwitchTheme', 'false');\n"
+                  "      localStorage.setItem('favDayTheme', LIGHT);\n"
+                  "      localStorage.setItem('favNightTheme', DARK);\n"
+                  "      localStorage.setItem('theme', next);\n"
+                  "      document.documentElement.setAttribute('data-theme', next);\n"
+                  "      document.documentElement.style.colorScheme = (next === DARK ? 'dark' : 'light');\n"
+                  "      if (emit && typeof StorageEvent === 'function') {\n"
+                  "        if (prevAuto !== 'false') {\n"
+                  "          window.dispatchEvent(new StorageEvent('storage', { key: 'autoSwitchTheme', oldValue: prevAuto, newValue: 'false', storageArea: localStorage }));\n"
+                  "        }\n"
+                  "        window.dispatchEvent(new StorageEvent('storage', { key: 'theme', oldValue: prev, newValue: next, storageArea: localStorage }));\n"
+                  "      }\n"
+                  "    } catch (e) {}\n"
+                  "  }\n"
+                  "  applyMetaTheme(null, false);\n"
+                  "  window.tsSetTheme = function(pref) { applyMetaTheme(pref, true); };\n"
+                  "  window.addEventListener('storage', function(ev) {\n"
+                  "    if (ev && ev.key === 'ts-theme') applyMetaTheme(ev.newValue, true);\n"
+                  "  });\n"
+                  "  if (darkMq) {\n"
+                  "    var onMq = function() {\n"
+                  "      var p = '';\n"
+                  "      try { p = localStorage.getItem('ts-theme') || ''; } catch (e) {}\n"
+                  "      if (p !== 'light' && p !== 'dark') applyMetaTheme('auto', true);\n"
+                  "    };\n"
+                  "    if (darkMq.addEventListener) darkMq.addEventListener('change', onMq);\n"
+                  "    else if (darkMq.addListener) darkMq.addListener(onMq);\n"
+                  "  }\n"
                   "})();\n")
             return web.Response(text=js, content_type='application/javascript', headers=NO_STORE)
         if rel == 'sw.js' or rel.startswith('workbox-'):
@@ -4825,7 +4976,7 @@ class Admin:
             home_city = str(home_cfg.get('city') or clean_text_val(gw.get('default_location')) or clean_text_val(gw.get('location')) or DEFAULT_HOME_CITY).strip()
             ex_cities = home_cfg.get('extra_cities')
             if isinstance(ex_cities, list):
-                extra_cities = [str(x).strip() for x in ex_cities[:8] if isinstance(x, str) and 0 < len(x.strip()) <= 20]
+                extra_cities = [str(x).strip() for x in ex_cities[:8] if isinstance(x, str) and 0 < len(x.strip()) <= 40]
             else:
                 extra_cities = list(DEFAULT_EXTRA_CITIES)
 
@@ -4945,7 +5096,7 @@ class Admin:
             hub_ovr_st = read_json(Path('/run/user/1000/xiaozhi-hub-overrides.json'), {})
             br_st = read_json(Path('/run/user/1000/qqmusic-bridge.json'), {})
             update_out = {
-                'enabled': (bool(upd_raw) or (UPDATE_STATE / 'requests').is_dir()) and not bool(upd_raw.get('self_managed')),
+                'enabled': (bool(upd_raw) or os.path.isdir(UPDATE_STATE / 'requests')) and not bool(upd_raw.get('self_managed')),
                 'self_managed': bool(upd_raw.get('self_managed')),
                 'native_hub_modules': len((hub_ovr_st.get('modules') or {})) if isinstance(hub_ovr_st, dict) else 0,
                 'native_bridge_ok': bool(isinstance(br_st, dict) and br_st.get('audio_hook') and br_st.get('voice_tools')),
@@ -5000,6 +5151,10 @@ class Admin:
                 'intercom_listeners': 0,
                 'voice_state': 'idle',
                 'desk_timer': None,
+                'timezone': _ts_tz.format_tz_info() if _ts_tz is not None else {
+                    'timezone': 'Asia/Shanghai', 'label': '北京 / 上海', 'country': '中国',
+                    'offset': 'UTC+08:00', 'dst': False, 'china_holiday': True, 'local_time': '',
+                },
                 'sys_stats': _read_sys_stats(),
                 'update': update_out,
                 'hub_version': {'current': {}, 'check': None, 'update': None, 'checks': [], 'active_sessions': 0},
@@ -5072,17 +5227,34 @@ class Admin:
             {'id': 'pink_noise', 'name': '粉红噪音'},
             {'id': 'white_noise', 'name': '柔和白噪音'},
         ]
-        raw_sub_d = qq_cfg_disk.get('subsonic') if isinstance(qq_cfg_disk, dict) and isinstance(qq_cfg_disk.get('subsonic'), dict) else {}
-        sub_disk = {
-            'enabled': bool(raw_sub_d.get('enabled')),
-            'configured': bool(raw_sub_d.get('url') and raw_sub_d.get('username') and raw_sub_d.get('subsonic_password')),
-            'active': bool(raw_sub_d.get('enabled') and raw_sub_d.get('url') and raw_sub_d.get('username') and raw_sub_d.get('subsonic_password')),
-            'name': str(raw_sub_d.get('name') or 'NAS音乐')[:32],
-            'url': str(raw_sub_d.get('url') or '')[:256],
-            'username': str(raw_sub_d.get('username') or '')[:128],
-            'has_password': bool(raw_sub_d.get('subsonic_password')),
-            'raw_stream': raw_sub_d.get('raw_stream') is not False,
-        }
+        _def_nas_names = {'subsonic': 'NAS音乐', 'fnmusic': '飞牛音乐', 'smb': 'SMB共享'}
+
+        def _disk_src_entry(sk: str) -> dict:
+            raw_d = qq_cfg_disk.get(sk) if isinstance(qq_cfg_disk, dict) and isinstance(qq_cfg_disk.get(sk), dict) else None
+            leg_d = qq_cfg_disk.get('subsonic') if isinstance(qq_cfg_disk, dict) and isinstance(qq_cfg_disk.get('subsonic'), dict) else None
+            if raw_d is not None:
+                if sk == 'subsonic' and str(raw_d.get('protocol') or 'subsonic').strip().lower() != 'subsonic':
+                    raw_d = {}
+            elif sk in ('fnmusic', 'smb') and leg_d and str(leg_d.get('protocol') or 'subsonic').strip().lower() == sk:
+                raw_d = leg_d
+            else:
+                raw_d = {}
+            cfg_ok = bool(raw_d.get('url')) if sk == 'smb' else bool(raw_d.get('url') and raw_d.get('username') and raw_d.get('subsonic_password'))
+            def_nm = _def_nas_names[sk]
+            return {
+                'enabled': bool(raw_d.get('enabled')),
+                'protocol': sk,
+                'configured': cfg_ok,
+                'active': bool(raw_d.get('enabled') and cfg_ok),
+                'name': str(raw_d.get('name') or def_nm)[:32] or def_nm,
+                'url': str(raw_d.get('url') or '')[:512],
+                'username': str(raw_d.get('username') or '')[:128],
+                'has_password': bool(raw_d.get('subsonic_password')),
+                'raw_stream': raw_d.get('raw_stream') is not False,
+            }
+
+        nas_sources_disk = {sk: _disk_src_entry(sk) for sk in ('subsonic', 'fnmusic', 'smb')}
+        sub_disk = nas_sources_disk['subsonic']
         qq_info = {
             'online': False, 'logged_in': False, 'nickname': '', 'vip': False,
             'quality': 'lossless', 'max_cache_mb': 200,
@@ -5090,6 +5262,7 @@ class Admin:
             'wake': True, 'wake_time': '06:30',
             'sleep_volume': 25, 'sleep_session': None, 'sleep_sounds': default_sleep_sounds,
             'subsonic': sub_disk,
+            'nas_sources': nas_sources_disk,
         }
 
         async def _get_etag_json(url: str, max_b: int, total_s: float, extra_hdrs: dict | None = None):
@@ -5140,6 +5313,7 @@ class Admin:
                                 'radio_audio_mode': rm_val,
                                 'play_mode': pm_val,
                                 **({'subsonic': qj['subsonic']} if isinstance(qj.get('subsonic'), dict) else {}),
+                                **({'nas_sources': qj['nas_sources']} if isinstance(qj.get('nas_sources'), dict) else {}),
                             })
 
             async def _p_q_sl():
@@ -6063,30 +6237,40 @@ class Admin:
 
         await asyncio.get_running_loop().run_in_executor(None, _write)
         if tut_cam_push is not None:
-            p_rot, p_zoom, p_bri = tut_cam_push
-            if p_rot is not None:
+            tutor_live = (TUTOR_API != 'http://127.0.0.1:8096')
+            if not tutor_live:
                 with contextlib.suppress(Exception):
-                    async with self.sess.post(
-                        TUTOR_API + '/api/tutor/camera/rotate',
-                        json={'rotate': p_rot},
-                        headers={'Origin': TUTOR_API},
-                        timeout=aiohttp.ClientTimeout(total=1.5),
-                    ) as cr:
-                        await cr.read()
-            ctrl_b = {}
-            if p_zoom is not None:
-                ctrl_b['zoom'] = p_zoom
-            if p_bri is not None:
-                ctrl_b['bright_boost'] = p_bri
-            if ctrl_b:
-                with contextlib.suppress(Exception):
-                    async with self.sess.post(
-                        TUTOR_API + '/api/tutor/camera/ctrl',
-                        json=ctrl_b,
-                        headers={'Origin': TUTOR_API},
-                        timeout=aiohttp.ClientTimeout(total=1.5),
-                    ) as cr2:
-                        await cr2.read()
+                    proc_t = await asyncio.create_subprocess_exec(
+                        'systemctl', 'is-active', '--quiet', 'thinksmart-tutor.service',
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    tutor_live = (await asyncio.wait_for(proc_t.wait(), timeout=2.0)) == 0
+            if tutor_live:
+                p_rot, p_zoom, p_bri = tut_cam_push
+                if p_rot is not None:
+                    with contextlib.suppress(Exception):
+                        async with self.sess.post(
+                            TUTOR_API + '/api/tutor/camera/rotate',
+                            json={'rotate': p_rot},
+                            headers={'Origin': TUTOR_API},
+                            timeout=aiohttp.ClientTimeout(total=1.5),
+                        ) as cr:
+                            await cr.read()
+                ctrl_b = {}
+                if p_zoom is not None:
+                    ctrl_b['zoom'] = p_zoom
+                if p_bri is not None:
+                    ctrl_b['bright_boost'] = p_bri
+                if ctrl_b:
+                    with contextlib.suppress(Exception):
+                        async with self.sess.post(
+                            TUTOR_API + '/api/tutor/camera/ctrl',
+                            json=ctrl_b,
+                            headers={'Origin': TUTOR_API},
+                            timeout=aiohttp.ClientTimeout(total=1.5),
+                        ) as cr2:
+                            await cr2.read()
         note = await self._notify_hub_reload(reload_secs, reset_device_llm=not keep_default)
         if cn_reply_changed:
             await self._clear_hub_tts_cache()
@@ -6712,15 +6896,15 @@ class Admin:
         if qw_key and not re.fullmatch(r'[A-Za-z0-9_-]{8,128}', qw_key):
             raise ApiError('和风天气 API Key 格式不对（8~128 位字母数字）')
         city = str(qw.get('city') or DEFAULT_HOME_CITY).strip()
-        if not (1 <= len(city) <= 20):
-            raise ApiError('主城市名请在 1~20 个字以内')
+        if not (1 <= len(city) <= 40):
+            raise ApiError('主城市名请在 1~40 个字符以内')
         raw_ex = qw.get('extra_cities')
         has_extra = isinstance(raw_ex, list)
         extra_cities = []
         if has_extra:
             for x in raw_ex[:8]:
                 xs = str(x).strip()
-                if 0 < len(xs) <= 20 and xs != city and xs not in extra_cities:
+                if 0 < len(xs) <= 40 and xs != city and xs not in extra_cities:
                     extra_cities.append(xs)
 
         ws_enabled = bool(ws.get('enabled', True))
@@ -6819,13 +7003,37 @@ class Admin:
                     hcfg = read_json(HOME_STATE / 'config.json', {})
                     if not isinstance(hcfg, dict):
                         hcfg = {}
+                    prev_city = str(hcfg.get('city') or '').strip()
+                    prev_extras = [str(x).strip() for x in (hcfg.get('extra_cities') or []) if isinstance(x, str) and x.strip()]
                     hcfg['city'] = city
                     if has_extra:
                         hcfg['extra_cities'] = extra_cities
                     elif isinstance(hcfg.get('extra_cities'), list):
-                        hcfg['extra_cities'] = [str(x).strip() for x in hcfg['extra_cities'][:8] if isinstance(x, str) and 0 < len(x.strip()) <= 20 and x.strip() != city]
+                        hcfg['extra_cities'] = [str(x).strip() for x in hcfg['extra_cities'][:8] if isinstance(x, str) and 0 < len(x.strip()) <= 40 and x.strip() != city]
                     else:
                         hcfg['extra_cities'] = [x for x in DEFAULT_EXTRA_CITIES if x != city]
+                    old_ids = hcfg.get('city_ids') if isinstance(hcfg.get('city_ids'), dict) else {}
+                    kept_names = {city, *hcfg['extra_cities']}
+                    prev_names = {prev_city, *prev_extras}
+                    if old_ids:
+                        cleaned_ids = {
+                            k: v for k, v in old_ids.items()
+                            if k in kept_names and k in prev_names
+                        }
+                        if cleaned_ids:
+                            hcfg['city_ids'] = cleaned_ids
+                        else:
+                            hcfg.pop('city_ids', None)
+                    old_tzs = hcfg.get('city_timezones') if isinstance(hcfg.get('city_timezones'), dict) else {}
+                    if old_tzs:
+                        cleaned_tzs = {
+                            k: v for k, v in old_tzs.items()
+                            if k in kept_names and k in prev_names
+                        }
+                        if cleaned_tzs:
+                            hcfg['city_timezones'] = cleaned_tzs
+                        else:
+                            hcfg.pop('city_timezones', None)
                     write_private_json(HOME_STATE / 'config.json', hcfg)
 
         await asyncio.get_running_loop().run_in_executor(None, _write)
@@ -7075,7 +7283,7 @@ class Admin:
                         'probe_existing': bool(qw_in.get('probe_existing')),
                     }
 
-        py_bin = str(HUB_PY) if (HUB_PY.is_file() and os.access(HUB_PY, os.X_OK)) else sys.executable
+        py_bin = str(HUB_PY) if (os.path.isfile(HUB_PY) and os.access(HUB_PY, os.X_OK)) else sys.executable
         sub_env = {
             **os.environ,
             'PYTHONDONTWRITEBYTECODE': '1',
@@ -7239,7 +7447,7 @@ class Admin:
                 async with self.sess.post(
                     QQ_API + endpoint,
                     json=payload,
-                    timeout=aiohttp.ClientTimeout(total=10, sock_connect=2),
+                    timeout=aiohttp.ClientTimeout(total=14, sock_connect=2),
                 ) as r:
                     rj = json.loads((await read_resp_bounded(r, 32768)).decode('utf-8'))
                     if r.status >= 400 or not rj.get('ok'):
@@ -7250,7 +7458,16 @@ class Admin:
                 raise ApiError(fmt_net_err(e, '大屏音乐服务'), 502)
             if act == 'subsonic_test':
                 return web.json_response(rj, headers=NO_STORE)
-            return jok(note='NAS 私有曲库配置已保存生效', subsonic=rj.get('subsonic'), test=rj.get('test'), **(await self._full_settings()))
+            src_disp = str((rj.get('config') or rj.get('subsonic') or {}).get('name') or '私有曲库').strip()
+            return jok(
+                note=f'{src_disp} 配置已保存生效',
+                source=rj.get('source'),
+                config=rj.get('config'),
+                subsonic=rj.get('subsonic'),
+                nas_sources=rj.get('nas_sources'),
+                test=rj.get('test'),
+                **(await self._full_settings()),
+            )
 
         if act == 'qq_quality':
             q_lvl = str(d.get('quality_level') or 'lossless').strip()
@@ -7367,9 +7584,201 @@ class Admin:
         log.info('settings/extra updated: nezha_host=%s', _hostname(nz_host) if nz_host else 'default')
         return jok(note='探针设置已保存（2 秒内自动热生效）', **(await self._full_settings()))
 
+    async def get_timezones(self, request):
+        q = (request.query.get('q') or '').strip()[:64]
+        if _ts_tz is None:
+            cur = {'timezone': 'Asia/Shanghai', 'label': '北京 / 上海', 'country': '中国', 'offset': 'UTC+08:00', 'dst': False, 'china_holiday': True, 'local_time': ''}
+            return jok(current=cur, items=[])
+        items = _ts_tz.search_timezones(q, limit=30) if q else _ts_tz.list_major_timezones()
+        return jok(current=_ts_tz.format_tz_info(), items=items)
+
+    async def _push_display(self, auto_b: bool, b_lvl: int | None):
+        """推送亮度或环境光自动感光开关到大屏显示控制接口（失败时回落至客户端直接设亮度）。"""
+        disp_body = {'auto': True} if auto_b else {'level': b_lvl}
+        disp_ok = False
+        ack_disp = None
+        disp_warn = ''
+        disp_base = _display_api_base()
+        for base_u in ([disp_base, CLIENT_API] if disp_base != CLIENT_API else [CLIENT_API]):
+            if disp_ok:
+                break
+            with contextlib.suppress(Exception):
+                async with self.sess.post(
+                    base_u + '/api/display',
+                    json=disp_body,
+                    headers={'Origin': base_u},
+                    timeout=aiohttp.ClientTimeout(total=2.5),
+                ) as r:
+                    raw_d = await read_resp_bounded(r, 16384)
+                    dj = {}
+                    with contextlib.suppress(Exception):
+                        dj = json.loads(raw_d.decode('utf-8'))
+                    if r.status == 200 and isinstance(dj, dict):
+                        disp_ok = True
+                        ack_disp = dj
+                    elif r.status == 400 and isinstance(dj, dict):
+                        disp_ok = True
+                        disp_warn = str(dj.get('error') or '当前暂无环境光读数，请先手动调节亮度')[:80]
+        if not disp_ok and not auto_b and b_lvl is not None:
+            with contextlib.suppress(Exception):
+                async with self.sess.post(
+                    CLIENT_API + '/api/brightness',
+                    json={'level': b_lvl},
+                    timeout=aiohttp.ClientTimeout(total=2.5),
+                ) as resp:
+                    await resp.read()
+        return disp_ok, ack_disp, disp_warn
+
     async def save_settings_device(self, request):
         d = await json_body(request, 16384)
         action = str(d.get('action') or '').strip()
+        if action == 'live_adjust':
+            has_auto = 'auto_brightness' in d
+            has_bri = 'brightness' in d
+            has_vol = 'volume' in d
+            has_avol = 'alarm_volume' in d
+            if not (has_auto or has_bri or has_vol or has_avol):
+                raise ApiError('没有需要实时调节的项目')
+
+            def _parse_pct(raw):
+                if isinstance(raw, bool):
+                    raise ApiError('亮度与音量必须是 0~100 的整数')
+                try:
+                    return max(0, min(100, int(raw)))
+                except (TypeError, ValueError):
+                    raise ApiError('亮度与音量必须是 0~100 的整数')
+
+            applied = {}
+            patch = {}
+            disp_warn = ''
+            if has_auto or has_bri:
+                if has_auto and bool(d.get('auto_brightness')) and not (has_bri and d.get('auto_brightness') is False):
+                    want_auto, b_lvl = True, None
+                elif has_bri:
+                    want_auto, b_lvl = False, _parse_pct(d['brightness'])
+                else:
+                    prev_cc = await asyncio.get_running_loop().run_in_executor(None, read_json, CLIENT_CFG, {})
+                    want_auto = False
+                    raw_prev_b = _int_or(prev_cc.get('brightness') if isinstance(prev_cc, dict) else None, 80, 0, 100)
+                    b_lvl = 50 if raw_prev_b <= 0 else raw_prev_b
+                _disp_ok, ack_disp, disp_warn = await self._push_display(want_auto, b_lvl)
+                if isinstance(ack_disp, dict):
+                    eff_auto = bool(ack_disp.get('auto', want_auto))
+                elif disp_warn and want_auto:
+                    eff_auto = False
+                else:
+                    eff_auto = want_auto
+                applied['auto_brightness'] = eff_auto
+                if not eff_auto:
+                    eff_lvl = (
+                        max(0, min(100, int(ack_disp['level'])))
+                        if isinstance(ack_disp, dict) and isinstance(ack_disp.get('level'), (int, float))
+                        else (None if (disp_warn and want_auto) else b_lvl)
+                    )
+                    if eff_lvl is not None:
+                        applied['brightness'] = eff_lvl
+                        if isinstance(ack_disp, dict) or not disp_warn:
+                            patch['brightness'] = eff_lvl
+                elif isinstance(ack_disp, dict) and isinstance(ack_disp.get('level'), (int, float)):
+                    applied['brightness'] = max(0, min(100, int(ack_disp['level'])))
+            if has_vol:
+                vol = _parse_pct(d['volume'])
+                with contextlib.suppress(Exception):
+                    async with self.sess.post(
+                        CLIENT_API + '/api/volume',
+                        json={'volume': vol},
+                        timeout=aiohttp.ClientTimeout(total=2.5),
+                    ) as resp:
+                        await resp.read()
+                applied['volume'] = vol
+                patch['volume'] = vol
+            if has_avol:
+                avol = _parse_pct(d['alarm_volume'])
+                with contextlib.suppress(Exception):
+                    async with self.sess.post(
+                        CLIENT_API + '/api/alarm-volume',
+                        json={'volume': avol},
+                        timeout=aiohttp.ClientTimeout(total=2.5),
+                    ) as resp:
+                        await resp.read()
+                applied['alarm_volume'] = avol
+                patch['alarm_volume'] = avol
+            if patch:
+                def _write_live():
+                    with self.cfg_lock:
+                        write_client_cfg_patch(patch)
+                await asyncio.get_running_loop().run_in_executor(None, _write_live)
+            log.info('settings/device live_adjust: %s', applied)
+            return jok(applied=applied, warn=disp_warn)
+        if action == 'set_timezone':
+            tz = str(d.get('timezone') or '').strip()
+            if _ts_tz is None or not _ts_tz.is_valid_timezone(tz):
+                raise ApiError('无效的时区名称')
+            script = os.environ.get('TS_NET_CTL_BIN', '/usr/local/sbin/thinksmart-net-ctl')
+            direct = os.geteuid() == 0 or os.environ.get('TS_NET_CTL_DIRECT') == '1'
+            if not direct:
+                try:
+                    async with self.sess.post(
+                        CLIENT_API + '/api/settings',
+                        json={'part': 'system', 'values': {'action': 'set_timezone', 'timezone': tz}},
+                        headers={'Origin': CLIENT_API},
+                        timeout=aiohttp.ClientTimeout(total=18, sock_connect=2.0),
+                    ) as rc_resp:
+                        raw_b = await read_resp_bounded(rc_resp, 65536)
+                        rc_json = json.loads(raw_b.decode('utf-8', errors='replace')) if raw_b else {}
+                except ApiError:
+                    raise
+                except Exception as e:
+                    raise ApiError(fmt_net_err(e, '系统时区设置助手'), 502)
+                if not isinstance(rc_json, dict) or rc_resp.status != 200 or not rc_json.get('ok'):
+                    err_s = str((rc_json.get('error') if isinstance(rc_json, dict) else '') or '').strip()
+                    st_code = rc_resp.status if rc_resp.status in (400, 409) else 502
+                    raise ApiError(err_s[:140] or '设置系统时区失败', st_code)
+                if _ts_tz is not None:
+                    _ts_tz.invalidate_cache()
+                tz_info = ((rc_json.get('system') or {}).get('timezone') if isinstance(rc_json.get('system'), dict) else None) or _ts_tz.format_tz_info(tz)
+                note_tz = str(rc_json.get('note') or f'已切换系统时区为 ({tz})')
+                log.info('settings/device set_timezone (via client): tz=%s', tz)
+                return jok(note=note_tz, timezone=tz_info, **(await self._full_settings()))
+            cmd = [script, 'set-timezone']
+            raw_in = json.dumps({'timezone': tz}, ensure_ascii=False).encode('utf-8')
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out_b, err_b = await _communicate_bounded(proc, raw_in, 15.0)
+            except Exception as e:
+                raise ApiError(fmt_net_err(e, '系统时区设置助手'), 502)
+            res = None
+            out_txt = (out_b or b'').decode('utf-8', errors='replace').strip()
+            if out_txt:
+                with contextlib.suppress(ValueError):
+                    res = json.loads(out_txt.splitlines()[-1])
+            if not isinstance(res, dict) or not res.get('ok'):
+                err_s = (res.get('error') if isinstance(res, dict) else '') or (err_b or b'').decode('utf-8', errors='replace').strip()
+                raise ApiError(err_s[:140] or '设置系统时区失败', 502)
+            if _ts_tz is not None:
+                _ts_tz.invalidate_cache()
+            with contextlib.suppress(Exception):
+                async with self.sess.post(
+                    CLIENT_API + '/api/alarms/refresh',
+                    json={},
+                    headers={'Origin': CLIENT_API},
+                    timeout=aiohttp.ClientTimeout(total=3, sock_connect=1.5),
+                ) as ra:
+                    await ra.read()
+            label = str(res.get('label') or tz)
+            if not res.get('changed'):
+                note_tz = f'当前系统时区已经是「{label}」({tz})'
+            elif res.get('deferred_reload'):
+                note_tz = f'已切换系统时区为「{label}」({tz})，闹钟已重算；通话或投屏结束后大屏将自动刷新'
+            else:
+                note_tz = f'已切换系统时区为「{label}」({tz})，大屏时钟、日历与闹钟已同步'
+            log.info('settings/device set_timezone: tz=%s changed=%s', tz, res.get('changed'))
+            return jok(note=note_tz, timezone=res, **(await self._full_settings()))
         if action == 'clear_history':
             mem_only = bool(d.get('memory_only', False))
             cleared = False
@@ -7412,21 +7821,43 @@ class Admin:
             return jok(note=msg, **(await self._full_settings()))
 
         if action == 'storage_cleanup':
+            _HUB_KEEP = {'server.log', 'update-state.json', 'update.exit', 'update.log'}
+            _HUB_GZ_RE = re.compile(r'^server\..+\.log\.gz$')
+
             def _walk_user_tmp():
                 freed_u = 0
                 removed_u = 0
                 now_ts = time.time()
+                hub_tmp_dir = HUB_DIR / 'tmp'
                 safe_user_dirs = [
-                    HUB_DIR / 'tmp',
+                    hub_tmp_dir,
                     Path.home() / '.cache' / 'pip',
                 ]
                 for ud in safe_user_dirs:
                     try:
                         if not ud.is_dir() or ud.is_symlink():
                             continue
+                        gz_keep = set()
+                        if ud == hub_tmp_dir:
+                            gz_list = []
+                            for entry in ud.iterdir():
+                                if _HUB_GZ_RE.match(entry.name) and not entry.is_symlink():
+                                    with contextlib.suppress(OSError):
+                                        st_g = entry.lstat()
+                                        if stat.S_ISREG(st_g.st_mode):
+                                            gz_list.append((st_g.st_mtime, entry.name, str(entry)))
+                            if gz_list:
+                                gz_list.sort(key=lambda it: (it[0], it[1]))
+                                gz_keep = {it[2] for it in gz_list[-3:]}
                         for dirpath, _dirnames, filenames in os.walk(ud, topdown=False, followlinks=False):
                             for fn in filenames:
                                 fp = Path(dirpath) / fn
+                                if ud == hub_tmp_dir and (
+                                    fn in _HUB_KEEP
+                                    or fn.startswith('hotwords-')
+                                    or str(fp) in gz_keep
+                                ):
+                                    continue
                                 try:
                                     st = fp.lstat()
                                     if fp.is_symlink() or (ud.name == 'tmp' and now_ts - st.st_mtime < 3600):
@@ -7740,31 +8171,7 @@ class Admin:
         prev_vol = prev_cc.get('volume') if isinstance(prev_cc, dict) and isinstance(prev_cc.get('volume'), int) and not isinstance(prev_cc.get('volume'), bool) else None
 
         # 1) Push display first (:8092 requires single-key body + Origin; if monitor plugin is disabled, target :8090 directly)
-        disp_body = {'auto': True} if auto_b else {'level': b_lvl}
-        disp_ok = False
-        ack_disp = None
-        disp_warn = ''
-        disp_base = _display_api_base()
-        for base_u in ([disp_base, CLIENT_API] if disp_base != CLIENT_API else [CLIENT_API]):
-            if disp_ok:
-                break
-            with contextlib.suppress(Exception):
-                async with self.sess.post(
-                    base_u + '/api/display',
-                    json=disp_body,
-                    headers={'Origin': base_u},
-                    timeout=aiohttp.ClientTimeout(total=2.5),
-                ) as r:
-                    raw_d = await read_resp_bounded(r, 16384)
-                    dj = {}
-                    with contextlib.suppress(Exception):
-                        dj = json.loads(raw_d.decode('utf-8'))
-                    if r.status == 200 and isinstance(dj, dict):
-                        disp_ok = True
-                        ack_disp = dj
-                    elif r.status == 400 and isinstance(dj, dict):
-                        disp_ok = True
-                        disp_warn = str(dj.get('error') or '当前暂无环境光读数，请先手动调节亮度')[:80]
+        disp_ok, ack_disp, disp_warn = await self._push_display(auto_b, None if auto_b else b_lvl)
 
         # 2) Push client endpoints sequentially on loopback (<10ms total, avoiding concurrent config.json writes)
         cli_steps = []
@@ -7775,8 +8182,6 @@ class Admin:
             ('/api/alarm-tone', {'tone': atone}, 2.5),
             ('/api/screen-off', screen_off_val, 2.5),
         ])
-        if not disp_ok and not auto_b:
-            cli_steps.append(('/api/brightness', {'level': b_lvl}, 2.5))
         if bt_en != prev_bt or d.get('force_bluetooth'):
             cli_steps.append(('/api/bluetooth', {'enabled': bt_en}, 5.0))
 
@@ -8076,7 +8481,7 @@ class Admin:
                     raise ApiError('修改和风天气 API Host 后请重新填写 API Key')
             if not key and not jwt_tok:
                 raise ApiError('请填写和风天气 API Key')
-            city = str(d.get('city') or clean_text_val(gw.get('default_location')) or DEFAULT_HOME_CITY).strip()[:20]
+            city = str(d.get('city') or clean_text_val(gw.get('default_location')) or DEFAULT_HOME_CITY).strip()[:40]
             base_u = f'{QWEATHER_PROTO}://{host}'
             await _verify_outbound_url(base_u, '和风天气 API Host')
             auth_candidates: list[dict[str, str]] = []
@@ -8141,7 +8546,7 @@ class Admin:
 
         if kind == 'voice_weather':
             gw = (merged.get('plugins') or {}).get('get_weather') or {}
-            city = str(d.get('city') or clean_text_val(gw.get('location') or gw.get('default_location')) or DEFAULT_HOME_CITY).strip()[:20]
+            city = str(d.get('city') or clean_text_val(gw.get('location') or gw.get('default_location')) or DEFAULT_HOME_CITY).strip()[:40]
             if not city:
                 city = DEFAULT_HOME_CITY
             q_cands = [city]
@@ -8297,7 +8702,7 @@ class Admin:
                 ak = str(ws.get('amap_key')).strip()
             if not ak:
                 raise ApiError('请先填写高德地图 Web 服务 Key')
-            city = str(d.get('city') or DEFAULT_HOME_CITY).strip()[:20]
+            city = str(d.get('city') or DEFAULT_HOME_CITY).strip()[:40]
             try:
                 async with self.sess.get(
                     AMAP_TEST_URL,
@@ -8468,7 +8873,7 @@ class Admin:
                     if not appid or not tok:
                         raise ApiError('请先填写豆包语音识别的 AppID 与 Access Token')
                     probe_cfg = {'appid': appid, 'access_token': tok, 'resource_id': res_id}
-                if HUB_PY.is_file() and (HUB_DIR / 'core' / 'providers' / 'asr' / 'doubao_stream.py').is_file():
+                if os.path.isfile(HUB_PY) and os.path.isfile(HUB_DIR / 'core' / 'providers' / 'asr' / 'doubao_stream.py'):
                     try:
                         proc = await asyncio.create_subprocess_exec(
                             str(HUB_PY), '-B', '-c',
@@ -8915,7 +9320,7 @@ def _dump_yaml_bytes(data: dict) -> bytes:
     if _yaml is not None:
         txt = _yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=4096)
         return txt.encode('utf-8')
-    if HUB_PY.is_file():
+    if os.path.isfile(HUB_PY):
         with contextlib.suppress(Exception):
             proc = subprocess.run(
                 [str(HUB_PY), '-B', '-c',
@@ -8945,7 +9350,7 @@ def _parse_yaml_bytes(raw: bytes) -> dict:
         if not isinstance(d, dict):
             raise ValueError('YAML 顶层必须是字典')
         return d
-    if HUB_PY.is_file():
+    if os.path.isfile(HUB_PY):
         proc = subprocess.run(
             [str(HUB_PY), '-B', '-c',
              'import json, sys; from ruamel.yaml import YAML; y=YAML(typ="safe"); '
@@ -8976,6 +9381,8 @@ def _backup_specs() -> list[dict]:
          'src': HOME_STATE / 'config.json', 'target': HOME_STATE / 'config.json', 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('full',)},
         {'arc': 'home/countdowns.json', 'module': 'home', 'label': '家庭倒数日',
          'src': HOME_STATE / 'countdowns.json', 'target': HOME_STATE / 'countdowns.json', 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('sanitized', 'full')},
+        {'arc': 'home/worldclock.json', 'module': 'home', 'label': '世界时钟城市列表',
+         'src': HOME_STATE / 'worldclock.json', 'target': HOME_STATE / 'worldclock.json', 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('sanitized', 'full')},
         {'arc': 'home/holidays_extra.json', 'module': 'home', 'label': '自定义节假日调休表',
          'src': HOME_STATE / 'holidays_extra.json', 'target': HOME_STATE / 'holidays_extra.json', 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('sanitized', 'full')},
         {'arc': 'qqmusic/config.json', 'module': 'qqmusic', 'label': 'QQ 音乐偏好',
@@ -9039,7 +9446,7 @@ def _backup_specs() -> list[dict]:
 
 
 def _has_valid_qweather_jwt() -> bool:
-    if QW_CFG_DIR.is_symlink():
+    if os.path.islink(QW_CFG_DIR):
         return False
     jp = QW_CFG_DIR / 'jwt.json'
     kp = QW_CFG_DIR / 'ed25519-private.pem'
@@ -9379,6 +9786,17 @@ def restore_backup_archive(raw_bytes: bytes, preserve_secrets: bool = True, lock
                 old_obj = read_json(target, None)
                 if isinstance(parsed, dict) and isinstance(old_obj, dict):
                     parsed = _merge_keep_secrets(parsed, old_obj)
+                    if arc == 'qqmusic/config.json':
+                        for _sk in ('subsonic', 'fnmusic', 'smb'):
+                            p_sub = parsed.get(_sk)
+                            o_sub = old_obj.get(_sk)
+                            if isinstance(p_sub, dict) and isinstance(o_sub, dict):
+                                p_key = (str(p_sub.get('protocol') or _sk), str(p_sub.get('url') or ''), str(p_sub.get('username') or ''))
+                                o_key = (str(o_sub.get('protocol') or _sk), str(o_sub.get('url') or ''), str(o_sub.get('username') or ''))
+                                if p_key != o_key:
+                                    p_sub['subsonic_password'] = ''
+                                    if p_key[0] != 'smb':
+                                        p_sub['enabled'] = False
                     json_dirty = True
             if arc == 'admin/wan_access.json' and isinstance(parsed, dict) and parsed.get('enabled'):
                 if not eff_auth_active:
@@ -9984,6 +10402,7 @@ def make_app(admin: Admin) -> web.Application:
     r.add_post('/admin/api/settings/study', admin.save_settings_study)
     r.add_post('/admin/api/settings/extra', admin.save_settings_extra)
     r.add_post('/admin/api/settings/failover', admin.save_settings_failover)
+    r.add_get('/admin/api/timezones', admin.get_timezones)
     r.add_post('/admin/api/settings/device', admin.save_settings_device)
     r.add_post('/admin/api/settings/test', admin.test_settings)
     r.add_get('/admin/api/backup/info', admin.backup_info_ep)
@@ -10009,11 +10428,12 @@ def make_app(admin: Admin) -> web.Application:
             if is_real_cs else aiohttp.ClientSession(trust_env=False)
         )
         loop = asyncio.get_running_loop()
-        with contextlib.suppress(Exception):
-            await loop.run_in_executor(None, cleanup_partials, 0)
+        partials_handle = loop.call_later(2.0, lambda: loop.run_in_executor(None, cleanup_partials, 0))
+        app_['_partials_handle'] = partials_handle
         def _trim_admin_heap():
             _trim_admin_heap_now(force=True)
-        loop.call_later(1.5, _trim_admin_heap)
+        heap_handle = loop.call_later(1.5, _trim_admin_heap)
+        app_['_heap_handle'] = heap_handle
 
         async def _purge_loop():
             ticks = 0
@@ -10060,6 +10480,10 @@ def make_app(admin: Admin) -> web.Application:
                 await asyncio.wait_for(asyncio.gather(*close_coros, return_exceptions=True), timeout=1.5)
 
     async def _cleanup(app_):
+        for hk in ('_partials_handle', '_heap_handle'):
+            hd = app_.pop(hk, None)
+            if hd is not None:
+                hd.cancel()
         if admin.job and admin.job.state == 'running':
             admin.job.cancel = True
             if admin.job_thread and admin.job_thread.is_alive():
@@ -10192,7 +10616,7 @@ async def _serve_admin(admin: Admin):
 
 
 def _ensure_production_default_auth(admin: Admin) -> bool:
-    if admin.auth.record() is not None:
+    if (STATE_DIR / '.auth_initialized').exists() or admin.auth.record() is not None:
         return False
     admin.auth.set_password_record(hash_password('admin', 'admin'))
     log.info('initialized default admin credentials (admin/admin)')

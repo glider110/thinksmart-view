@@ -46,6 +46,7 @@ CONF = '/etc/thinksmart-kiosk.conf'
 SHARE = '/usr/local/share/thinksmart-kiosk'
 WELCOME = SHARE + '/welcome.html'
 KEYBOARD = SHARE + '/keyboard.js'
+TAP_GUARD = SHARE + '/tapguard.js'      # one touch = one press: drops the mouse events WebKitGTK adds after a handled touch
 BOOT_WAIT_SECONDS = 10.0
 RETRY_FAST_SECONDS = 1
 RETRY_SECONDS = 3
@@ -756,7 +757,7 @@ def configure_webkit_memory(conf=None):
         mp.set_kill_threshold(0.0)
         mp.set_poll_interval(30.0)
         set_fn(mp)
-        return True
+        return mp
     except Exception:
         return False
 
@@ -1290,12 +1291,19 @@ def main():
     os.makedirs(data_dir, exist_ok=True)
     os.makedirs(cache_dir, exist_ok=True)
     prune_webkit_cache(cache_dir, conf)
-    configure_webkit_memory(conf)
+    mp = configure_webkit_memory(conf)
     manager = WebKit2.WebsiteDataManager(base_data_directory=data_dir,
                                          base_cache_directory=cache_dir)
     manager.get_cookie_manager().set_persistent_storage(
         os.path.join(data_dir, 'cookies.sqlite'), WebKit2.CookiePersistentStorage.SQLITE)
-    context = WebKit2.WebContext.new_with_website_data_manager(manager)
+    mp_cls = getattr(WebKit2, 'MemoryPressureSettings', None)
+    if mp_cls is not None and isinstance(mp, mp_cls):
+        try:
+            context = WebKit2.WebContext(website_data_manager=manager, memory_pressure_settings=mp)
+        except Exception:
+            context = WebKit2.WebContext.new_with_website_data_manager(manager)
+    else:
+        context = WebKit2.WebContext.new_with_website_data_manager(manager)
     _apply_webkit_wifi_proxy(context, force=True)
     if hasattr(context, 'set_cache_model') and hasattr(WebKit2, 'CacheModel'):
         try:
@@ -1375,19 +1383,26 @@ def main():
         ucm.remove_all_scripts()
         ucm.add_script(WebKit2.UserScript.new(ipc_guard_js, WebKit2.UserContentInjectedFrames.ALL_FRAMES,
                                               WebKit2.UserScriptInjectionTime.START, kb_allow_list, None))
+        try:
+            with open(TAP_GUARD, encoding='utf-8') as f:      # first on every local page, before the page's own listeners
+                ucm.add_script(WebKit2.UserScript.new(f.read(), WebKit2.UserContentInjectedFrames.ALL_FRAMES,
+                                                      WebKit2.UserScriptInjectionTime.START, kb_allow_list, None))
+        except OSError:
+            pass
         shell_body = 'window.thinksmartShell = {version: 2, keyboard: true, wifi: true};'
         try:
             with open(KEYBOARD, encoding='utf-8') as f:
                 shell_body += '\n' + f.read()
         except OSError:
             shell_body = shell_body.replace('keyboard: true', 'keyboard: false')
+        kb_block_list = ['http://127.0.0.1:8092/*', 'http://localhost:8092/*']
         shell = (
             "(function(){if((location.protocol==='file:'||location.hostname==='127.0.0.1'"
             "||location.hostname==='localhost'||location.hostname==='[::1]')&&location.port!=='8092'){\n"
             + shell_body + "\n}})();"
         )
         ucm.add_script(WebKit2.UserScript.new(shell, WebKit2.UserContentInjectedFrames.ALL_FRAMES,
-                                              WebKit2.UserScriptInjectionTime.START, kb_allow_list, None))
+                                              WebKit2.UserScriptInjectionTime.START, kb_allow_list, kb_block_list))
         for addon, allow in addon_scripts:
             try:
                 with open(addon, encoding='utf-8') as script:
@@ -1874,4 +1889,12 @@ def main():
 
 
 if __name__ == '__main__':
+    for _tz_dir in ('/usr/local/bin', str(Path(__file__).resolve().parents[1] / 'system' / 'bin')):
+        if os.path.isdir(_tz_dir) and _tz_dir not in sys.path:
+            sys.path.append(_tz_dir)
+    try:
+        import thinksmart_tz
+        thinksmart_tz.follow_system_timezone()
+    except Exception:
+        pass
     main()
