@@ -165,15 +165,15 @@ class CapsuleTests(unittest.TestCase):
 class HomeDockTests(unittest.TestCase):
     def test_dock_is_one_row_of_seven(self):
         d = json.loads(APPS.read_text('utf-8'))
-        self.assertEqual(len(d['apps']), 10)
+        self.assertEqual(len(d['apps']), 11)
         by = {a['id']: a for a in d['apps']}
         self.assertTrue(by['brightness'].get('hidden'))
         self.assertFalse(by['settings'].get('hidden', False))
         shown = [a['id'] for a in sorted(d['apps'], key=lambda a: a.get('order', 0)) if not a.get('hidden')]
         self.assertGreater(shown.index('settings'), shown.index('tutor'))
         h = HOME_HTML.read_text('utf-8')
-        self.assertEqual(shown, ['xiaozhi', 'music', 'focus', 'tools', 'messages', 'server', 'tutor', 'settings'])
-        self.assertIn("main.length >= 6 && main.length <= 8", h)
+        self.assertEqual(shown, ['xiaozhi', 'muse', 'music', 'focus', 'tools', 'messages', 'server', 'tutor', 'settings'])
+        self.assertIn("main.length >= 6 && main.length <= 9", h)
         self.assertIn('#dock.dock-row { grid-template-columns: none; grid-auto-flow: column;', h)
         self.assertIn('<body class="dock-one">', h)
 
@@ -211,6 +211,7 @@ from lunar_python import Solar
 from lunar_python.util import HolidayUtil
 src = open(os.environ['HOME_PY'], encoding='utf-8').read()
 fn = src[src.index('HOL_SHORT = {'):src.index('def today_info():')]
+def _is_china_tz(tz=None): return True    # r57 moved this helper above the slice; this test is the China calendar
 exec(fn)
 def look(*a): return {(x['kind'], x['name']): x for x in coming_days(dt.date(*a))}
 d = look(2026, 11, 25)

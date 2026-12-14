@@ -90,6 +90,10 @@ py_files = [
     root / "system/sbin/thinksmart-net-ctl",
     root / "system/sbin/thinksmart-oom-protect",
     root / "system/sbin/thinksmart-update",
+    root / "system/sbin/thinksmart-muse-ctl",
+    root / "system/sbin/thinksmart-muse-run",
+    root / "system/sbin/thinksmart-muse-voice",
+    root / "system/bin/thinksmart-muse-hook",
 ]
 checked = 0
 for p in py_files:
@@ -402,7 +406,7 @@ for f in "$SCRIPT_DIR"/system/bin/*; do
   [ -f "$f" ] || continue
   bn="$(basename "$f")"
   case "$bn" in
-    thinksmart_http.py|thinksmart_plugins.py|thinksmart_ota.py|thinksmart_tz.py|thinksmart_subsonic.py|thinksmart_fnmusic.py|thinksmart_smb_music.py|thinksmart_smb_vendor.zip|thinksmart_wakeword.py|thinksmart_wakeword_pinyin.txt)
+    thinksmart_http.py|thinksmart_plugins.py|thinksmart_ota.py|thinksmart_tz.py|thinksmart_muse_policy.py|thinksmart_subsonic.py|thinksmart_fnmusic.py|thinksmart_smb_music.py|thinksmart_smb_vendor.zip|thinksmart_wakeword.py|thinksmart_wakeword_pinyin.txt)
       install -m 0644 "$f" "/usr/local/bin/$bn"
       ;;
     *)
@@ -571,6 +575,12 @@ if [ -d /var/lib/thinksmart-admin ] && [ ! -f /var/lib/thinksmart-admin/.auth_in
   chmod 0600 /var/lib/thinksmart-admin/.auth_initialized
 fi
 
+if getent group musegadget >/dev/null 2>&1; then
+  install -d -m 2775 -o ubuntu -g musegadget /var/lib/thinksmart-muse
+else
+  install -d -m 0775 -o ubuntu -g ubuntu /var/lib/thinksmart-muse
+fi
+
 # 7. 初始化 OTA 状态与自动更新定时器，停用第三方在线更新监听并刷新 systemd
 install -d -m 0755 /var/lib/thinksmart-ota
 if git -C "$SCRIPT_DIR/.." rev-parse HEAD >/dev/null 2>&1; then
@@ -612,11 +622,11 @@ systemctl enable \
   thinksmart-intercom.service thinksmart-study.service thinksmart-kiosk.service \
   thinksmart-usb-host.service thinksmart-usb-watchdog.service \
   thinksmart-zram.service thinksmart-ssh-hostkeys.service \
-  thinksmart-client.service thinksmart-admin.socket thinksmart-tutor.socket \
-  thinksmart-admin-secret.service thinksmart-storage-maint.socket thinksmart-plugin-ctl.socket thinksmart-ota-ctl.socket \
+  thinksmart-muse-storage.service thinksmart-client.service thinksmart-admin.socket thinksmart-tutor.socket \
+  thinksmart-admin-secret.service thinksmart-storage-maint.socket thinksmart-plugin-ctl.socket thinksmart-ota-ctl.socket thinksmart-muse-ctl.socket \
   thinksmart-storage-maint.timer thinksmart-oom-protect.service thinksmart-oom-protect.timer 2>/dev/null || true
 systemctl disable thinksmart-admin.service thinksmart-tutor.service 2>/dev/null || true
-systemctl start thinksmart-admin.socket thinksmart-tutor.socket thinksmart-admin-secret.service thinksmart-storage-maint.socket thinksmart-plugin-ctl.socket thinksmart-ota-ctl.socket thinksmart-storage-maint.timer thinksmart-oom-protect.service thinksmart-oom-protect.timer 2>/dev/null || true
+systemctl start thinksmart-muse-storage.service thinksmart-admin.socket thinksmart-tutor.socket thinksmart-admin-secret.service thinksmart-storage-maint.socket thinksmart-plugin-ctl.socket thinksmart-ota-ctl.socket thinksmart-muse-ctl.socket thinksmart-storage-maint.timer thinksmart-oom-protect.service thinksmart-oom-protect.timer 2>/dev/null || true
 
 # 若为热更新且无活跃对讲通话，自动平滑热重启安全业务守护（严禁重启 mic / pipewire / wireplumber / intercom-tunnel）
 if [ ! -e /run/user/1000/intercom-call-active ]; then

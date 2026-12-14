@@ -3310,15 +3310,17 @@ async def _get_json(session, url, timeout=2.0, max_bytes=262144, etag_box=None):
         return None
 
 
-async def _post_json(session, url, body, timeout=5.0, headers=None):
+async def _post_json(session, url, body, timeout=5.0, headers=None, max_bytes=65536):
     try:
         async with session.post(url, json=body, headers=headers or {}, timeout=aiohttp.ClientTimeout(total=timeout)) as r:
-            raw = await _read_bounded(r.content, 65536)
+            raw = await _read_bounded(r.content, max_bytes)
             try:
-                data = json.loads(raw.decode('utf-8')) if raw and len(raw) <= 65536 else None
+                data = json.loads(raw.decode('utf-8')) if raw and len(raw) <= max_bytes else None
             except ValueError:
                 data = None
             return r.status, data if isinstance(data, dict) else None
+    except asyncio.TimeoutError:
+        return 504, None
     except Exception:
         return 0, None
 
@@ -4270,7 +4272,7 @@ def make_app(inbox=None, countdowns=None):
 
     @web.middleware
     async def guard(request, handler):
-        if request.remote not in ('127.0.0.1', '::1'):
+        if request.remote not in ('127.0.0.1', '::1', '::ffff:127.0.0.1'):
             raise web.HTTPForbidden()
         if (request.headers.get('Host') or '').lower() not in ALLOWED_HOSTS:
             raise web.HTTPForbidden()
@@ -4369,10 +4371,11 @@ def make_app(inbox=None, countdowns=None):
                         data, gz_data, etag = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_static_entry, name)
             except OSError:
                 raise web.HTTPNotFound()
-            want_gz = gz_data is not None and accepts_gzip(request.headers.get('Accept-Encoding'))
+            is_text = ctype.startswith('text/') or ctype in ('application/json', 'application/javascript')
+            want_gz = is_text and gz_data is not None and accepts_gzip(request.headers.get('Accept-Encoding'))
             out_etag = f'"{etag[1:-1]}-gz"' if want_gz else etag
             headers = {'Cache-Control': 'no-cache', 'ETag': out_etag}
-            if gz_data is not None:
+            if gz_data is not None and is_text:
                 headers['Vary'] = 'Accept-Encoding'
             for k, v in (extra or {}).items():
                 headers[k] = v
@@ -4382,7 +4385,9 @@ def make_app(inbox=None, countdowns=None):
             if want_gz:
                 headers['Content-Encoding'] = 'gzip'
                 return web.Response(body=gz_data, content_type=ctype, charset='utf-8', headers=headers)
-            return web.Response(body=data, content_type=ctype, charset='utf-8', headers=headers)
+            if is_text:
+                return web.Response(body=data, content_type=ctype, charset='utf-8', headers=headers)
+            return web.Response(body=data, content_type=ctype, headers=headers)
         return handler
 
     csp = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; media-src 'self'; "
@@ -4471,7 +4476,9 @@ def make_app(inbox=None, countdowns=None):
                 await _post_json(sess, f'{MUSIC}/control', {'action': 'unduck', 'source': 'study'}, 1.5)
 
     def _plg_on(pid: str) -> bool:
-        return (_ts_plugins is None) or _ts_plugins.is_plugin_enabled(pid)
+        if _ts_plugins is None:
+            return pid != 'muse'
+        return _ts_plugins.is_plugin_enabled(pid)
 
     def _plg_off_resp(msg: str):
         return web.json_response({'ok': False, 'error': msg}, status=503, headers={'Cache-Control': 'no-store'})
@@ -4924,7 +4931,7 @@ def make_app(inbox=None, countdowns=None):
                 unr_ids = {u['id'] for u in unr_msgs}
                 if not any(m['id'] in unr_ids for m in rec_msgs):
                     rec_msgs.append(unr_msgs[-1])
-            msgs = {'recent': rec_msgs, 'unread': len(unr_msgs)}
+            msgs = {'recent': rec_msgs, 'unread': len(unr_msgs), 'ver': ver}
             inbox_state_memo.update(ver=ver, msgs=msgs)
         tmr = desk_timer.public()
         amb_owned = bool(any(ambient_owner.values()))
@@ -4945,7 +4952,8 @@ def make_app(inbox=None, countdowns=None):
         if checkin_memo['data'] is None:
             await _io(_load_checkins)
         chk_sum = _checkins_summary(now_dt)
-        sem_key = (tz_key_cur, value['music'], value['study'], tmr, ver, amb_owned, today_cd.isoformat(), countdowns.version, cd_oseq, cd_ofresh, cd_cseq, cd_cfresh, tw, al_sig, w_city, chk_sum, pflags_sig)
+        sched_ver = sched_ver_box['ver']
+        sem_key = (tz_key_cur, value['music'], value['study'], tmr, ver, amb_owned, today_cd.isoformat(), countdowns.version, cd_oseq, cd_ofresh, cd_cseq, cd_cfresh, tw, al_sig, w_city, chk_sum, sched_ver, pflags_sig)
         if state_etag_memo['sem_key'] == sem_key and state_etag_memo.get('sem_bytes'):
             etag = state_etag_memo['etag']
             sem_bytes = state_etag_memo['sem_bytes']
@@ -4953,7 +4961,7 @@ def make_app(inbox=None, countdowns=None):
             sem_bytes = json.dumps({'music': value['music'], 'study': value['study'], 'timer': tmr, 'messages': msgs,
                                     'ambient_owned': amb_owned, 'countdowns': dict(cds_sum, open_seq=cd_oseq, open_fresh=cd_ofresh, close_seq=cd_cseq, close_fresh=cd_cfresh),
                                     'tutor_wake': tw, 'alarms': al_items, 'weather_city': w_city, 'checkins': chk_sum,
-                                    'plugins': pflags},
+                                    'schedules_ver': sched_ver, 'plugins': pflags},
                                    ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             etag = _etag_of(sem_bytes)
             state_etag_memo.update(sem_key=sem_key, etag=etag, sem_bytes=sem_bytes)
@@ -5625,6 +5633,227 @@ def make_app(inbox=None, countdowns=None):
             return web.json_response({'ok': False, 'error': '闹钟操作未响应，请稍后重试'}, status=502)
         return web.json_response(data, status=200 if status == 200 else 400, headers={'Cache-Control': 'no-store'})
 
+    def _muse_disabled_resp():
+        return web.json_response({'ok': False, 'error': 'Muse 云电脑插件已关闭', 'disabled': True}, status=409, headers={'Cache-Control': 'no-store'})
+
+    _qr_cache_lock = threading.Lock()
+    _qr_cache: dict[str, object] = {'path': '', 'mtime_ns': -1, 'size': -1, 'raw': b'', 'gz': b'', 'etag': ''}
+
+    def _load_qr_cached():
+        for cand in (Path('/usr/local/share/thinksmart-kiosk/qrcode.js'), Path(__file__).resolve().parents[1] / 'kiosk' / 'web' / 'qrcode.js'):
+            try:
+                st = cand.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 1024 * 1024:
+                continue
+            key = str(cand)
+            with _qr_cache_lock:
+                if (
+                    _qr_cache['path'] == key
+                    and _qr_cache['mtime_ns'] == st.st_mtime_ns
+                    and _qr_cache['size'] == st.st_size
+                    and _qr_cache['raw']
+                ):
+                    return dict(_qr_cache)
+            raw = cand.read_bytes()
+            if len(raw) > 1024 * 1024:
+                continue
+            gz = gzip.compress(raw, compresslevel=6)
+            etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+            snap = {'path': key, 'mtime_ns': st.st_mtime_ns, 'size': st.st_size, 'raw': raw, 'gz': gz, 'etag': etag}
+            with _qr_cache_lock:
+                _qr_cache.clear()
+                _qr_cache.update(snap)
+            return dict(snap)
+        return None
+
+    async def get_qrcode_js(request):
+        cached = await asyncio.to_thread(_load_qr_cached)
+        if not cached:
+            raise web.HTTPNotFound()
+        etag = str(cached['etag'])
+        inm = request.headers.get('If-None-Match', '')
+        inm_match = inm.strip() == '*' or any(t.strip().removeprefix('W/') == etag for t in inm.split(',') if t.strip())
+        base_headers = {
+            'Cache-Control': 'public, max-age=86400',
+            'ETag': etag,
+            'Vary': 'Accept-Encoding',
+        }
+        if inm_match:
+            return web.Response(status=304, headers=base_headers)
+        if accepts_gzip(request.headers.get('Accept-Encoding', '')) and cached['gz']:
+            return web.Response(
+                body=cached['gz'],
+                content_type='application/javascript',
+                charset='utf-8',
+                headers={**base_headers, 'Content-Encoding': 'gzip'},
+            )
+        return web.Response(body=cached['raw'], content_type='application/javascript', charset='utf-8', headers=base_headers)
+
+    def _muse_send_timeout_s() -> float:
+        try:
+            wait_s = int(os.environ.get('THINKSMART_MUSE_SCREEN_WAIT_SEC') or 12)
+        except ValueError:
+            wait_s = 12
+        wait_s = max(1, min(wait_s, 60))
+        return min(75.0, max(20.0, float(wait_s + 12)))
+
+    async def _read_json_body_resp(request, *, allow_empty: bool = False):
+        if allow_empty:
+            raw = await _read_bounded(request.content, 16384)
+            if len(raw) > 16384:
+                return None, web.json_response({'ok': False, 'error': '请求内容过大'}, status=413, headers={'Cache-Control': 'no-store'})
+            if not raw or not raw.strip():
+                return {}, None
+            try:
+                body = json.loads(
+                    raw.decode('utf-8'),
+                    parse_constant=lambda _c: (_ for _ in ()).throw(ValueError('non-finite constant')),
+                )
+            except (ValueError, UnicodeDecodeError):
+                return None, web.json_response({'ok': False, 'error': '请求内容无法解析'}, status=400, headers={'Cache-Control': 'no-store'})
+            if not isinstance(body, dict):
+                return None, web.json_response({'ok': False, 'error': '请求体必须是 JSON 对象'}, status=400, headers={'Cache-Control': 'no-store'})
+            return body, None
+        try:
+            return await body_of(request), None
+        except web.HTTPRequestEntityTooLarge:
+            return None, web.json_response({'ok': False, 'error': '请求内容过大'}, status=413, headers={'Cache-Control': 'no-store'})
+        except web.HTTPException:
+            return None, web.json_response({'ok': False, 'error': '请求体必须是 JSON 对象'}, status=400, headers={'Cache-Control': 'no-store'})
+
+    async def _extract_muse_ptt_fwd(request) -> tuple[dict | None, web.Response | None]:
+        body, err = await _read_json_body_resp(request, allow_empty=True)
+        if err is not None:
+            return None, err
+        fwd = {}
+        if type(body.get('seq')) is int:
+            fwd['seq'] = body['seq']
+        pid = body.get('press_id')
+        if isinstance(pid, str) and pid.strip():
+            fwd['press_id'] = pid.strip()[:80]
+        return fwd, None
+
+    async def muse_status_api(request):
+        if not _plg_on('muse'):
+            return web.json_response({
+                'ok': True,
+                'plugin_enabled': False,
+                'muse_wake_enabled': False,
+                'muse_wake_label': '你好缪斯',
+                'connected': False,
+                'paired': False,
+                'muse_name': '',
+                'voice_state': 'idle',
+                'active_route': 'default',
+                'mic_on': True,
+                'ptt_held': False,
+                'running_tasks': 0,
+                'active_scene': {'name': 'normal', 'quiet_remaining_s': 0, 'since': 0},
+                'voice_call': {'active': False, 'state': 'idle', 'muted': False, 'started_at': 0, 'connected_at': 0, 'duration_s': 0, 'live_text': '', 'error': '', 'reason': ''},
+                'inbox': [],
+            }, headers={'Cache-Control': 'no-store'})
+        session = request.app[SESSION]
+        qs = '?fresh=1' if request.query.get('fresh') == '1' else ''
+        data = await _get_json(session, f'{CLIENT_API}/api/muse/status{qs}', 4.0, max_bytes=1048576)
+        if not isinstance(data, dict):
+            return web.json_response({'ok': False, 'error': '语音主服务暂时不可用'}, status=502, headers={'Cache-Control': 'no-store'})
+        return web.json_response(data, headers={'Cache-Control': 'no-store'})
+
+    async def _muse_fwd_post(request, client_path: str, payload: dict, timeout_s: float):
+        session = request.app[SESSION]
+        status, data = await _post_json(
+            session, f'{CLIENT_API}{client_path}', payload, timeout_s,
+            headers={'X-TS-Internal': '1'}, max_bytes=1048576,
+        )
+        if status == 504:
+            return web.json_response({'ok': False, 'error': 'Muse 响应超时，请稍后再试'}, status=504, headers={'Cache-Control': 'no-store'})
+        if status == 0 or not isinstance(data, dict):
+            return web.json_response({'ok': False, 'error': '语音主服务暂时不可用'}, status=502, headers={'Cache-Control': 'no-store'})
+        return web.json_response(data, status=status, headers={'Cache-Control': 'no-store'})
+
+    async def muse_send_api(request):
+        if not _plg_on('muse'):
+            return _muse_disabled_resp()
+        body, err = await _read_json_body_resp(request)
+        if err is not None:
+            return err
+        return await _muse_fwd_post(request, '/api/muse/send', {'text': body.get('text')}, _muse_send_timeout_s())
+
+    async def muse_replay_api(request):
+        if not _plg_on('muse'):
+            return _muse_disabled_resp()
+        body, err = await _read_json_body_resp(request)
+        if err is not None:
+            return err
+        fwd = {}
+        if body.get('text') is not None:
+            fwd['text'] = body.get('text')
+        if body.get('id') is not None:
+            fwd['id'] = body.get('id')
+        return await _muse_fwd_post(request, '/api/muse/replay', fwd, 4.0)
+
+    async def muse_ptt_start_api(request):
+        if not _plg_on('muse'):
+            return _muse_disabled_resp()
+        fwd, err = await _extract_muse_ptt_fwd(request)
+        if err is not None:
+            return err
+        return await _muse_fwd_post(request, '/api/muse/ptt/start', fwd, 4.0)
+
+    async def muse_ptt_stop_api(request):
+        fwd, err = await _extract_muse_ptt_fwd(request)
+        if err is not None:
+            return err
+        return await _muse_fwd_post(request, '/api/muse/ptt/stop', fwd, 4.0)
+
+    async def muse_call_start_api(request):
+        if not _plg_on('muse'):
+            return _muse_disabled_resp()
+        return await _muse_fwd_post(request, '/api/muse/call/start', {}, 20.0)
+
+    async def muse_call_stop_api(request):
+        return await _muse_fwd_post(request, '/api/muse/call/stop', {}, 10.0)
+
+    async def muse_call_mute_api(request):
+        if not _plg_on('muse'):
+            return _muse_disabled_resp()
+        body, err = await _read_json_body_resp(request)
+        if err is not None:
+            return err
+        return await _muse_fwd_post(request, '/api/muse/call/mute', {'muted': body.get('muted')}, 4.0)
+
+    async def muse_call_barge_in_api(request):
+        if not _plg_on('muse'):
+            return _muse_disabled_resp()
+        return await _muse_fwd_post(request, '/api/muse/call/barge-in', {}, 4.0)
+
+    async def muse_quick_relay_api(request):
+        if not _plg_on('muse'):
+            return _muse_disabled_resp()
+        body, err = await _read_json_body_resp(request)
+        if err is not None:
+            return err
+        raw_text = body.get('text')
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return web.json_response({'ok': False, 'error': '传话内容不能为空'}, status=400, headers={'Cache-Control': 'no-store'})
+        return await _muse_fwd_post(request, '/api/muse/quick-relay', {'text': raw_text}, 12.0)
+
+    async def muse_scene_api(request):
+        body, err = await _read_json_body_resp(request)
+        if err is not None:
+            return err
+        resp = await _muse_fwd_post(request, '/api/muse/scene', body, 20.0)
+        if resp.status == 200:
+            _forget_state()
+        return resp
+
+    async def muse_reconnect_api(request):
+        if not _plg_on('muse'):
+            return _muse_disabled_resp()
+        return await _muse_fwd_post(request, '/api/muse/reconnect', {}, 28.0)
+
     async def get_inbox(request):
         inbox.sync_disk()
         cd_seq = countdowns.open_ui_seq
@@ -5776,7 +6005,7 @@ def make_app(inbox=None, countdowns=None):
             return web.json_response({'ok': False, 'error': '留言保存失败，请稍后重试'}, status=503)
         _forget_state()
         LOG.info('new message (%d chars%s)', len(item['text']), (', reminder ' + (item.get('repeat') or 'once')) if item.get('due') else '')
-        if not item.get('due'):
+        if not item.get('due') and not body.get('quiet'):
             await _wake_for_message()
         return web.json_response({'ok': True, 'message': item})
 
@@ -6403,6 +6632,13 @@ def make_app(inbox=None, countdowns=None):
                 tail = f'最近一条是{_cd_spoken_desc(top)}。' if top else '目前还没有添加倒数日，可以在屏幕上点击新建。'
                 return web.json_response({'ok': True, 'open_ui': True, 'text': f'好的，已在屏幕上打开倒数日页面。{tail}'})
 
+            def _cd_brief(e: dict) -> dict:
+                return {
+                    k: e.get(k)
+                    for k in ('id', 'title', 'date', 'target_date', 'days', 'kind', 'pinned', 'who')
+                    if e.get(k) not in (None, '')
+                }
+
             if act in ('list', 'query', 'check', 'get'):
                 if want_open:
                     countdowns.trigger_open_ui()
@@ -6410,33 +6646,41 @@ def make_app(inbox=None, countdowns=None):
                 items = countdowns.list_enriched(today)
                 kw = ' '.join(str(body.get('keyword') or body.get('title') or '').split())
                 if not items:
-                    return web.json_response({'ok': True, 'text': '家里目前还没有添加倒数日或纪念日，可以对我说“帮我记个倒数日”'})
+                    return web.json_response({'ok': True, 'items': [], 'text': '家里目前还没有添加倒数日或纪念日，可以对我说“帮我记个倒数日”'})
                 if kw:
                     cat_alias = {'生日': 'birthday', '考试': 'exam', '纪念日': 'anniv', '正数日': 'countup'}
                     hits = [e for e in items if kw in e['title'] or (e['who'] and kw in e['who'])
                             or (cat_alias.get(kw) and (e['category'] == cat_alias[kw] or e['kind'] == cat_alias[kw]))]
                     if hits:
-                        return web.json_response({'ok': True, 'text': '；'.join(_cd_spoken_desc(e) for e in hits[:5])})
+                        return web.json_response({'ok': True, 'items': [_cd_brief(e) for e in hits[:12]], 'text': '；'.join(_cd_spoken_desc(e) for e in hits[:5])})
                     names = '、'.join(f'「{e["title"]}」' for e in items[:5])
-                    return web.json_response({'ok': True, 'text': f'家里还没有记「{kw}」；目前记着的有：{names}'})
+                    return web.json_response({'ok': True, 'items': [_cd_brief(e) for e in items[:12]], 'text': f'家里还没有记「{kw}」；目前记着的有：{names}'})
                 active = [e for e in items if e['kind'] == 'countup' or e['days'] >= 0] or items
                 desc = '；'.join(_cd_spoken_desc(e) for e in active[:5])
                 more = f'；一共 {len(items)} 条，可以在屏幕倒数日页面查看全部' if len(items) > 5 else ''
-                return web.json_response({'ok': True, 'text': f'家里记着的日子：{desc}{more}'})
+                return web.json_response({'ok': True, 'items': [_cd_brief(e) for e in active[:12]], 'text': f'家里记着的日子：{desc}{more}'})
 
             if act in ('add', 'create', 'set', 'update', 'edit', 'modify'):
-                title = ' '.join(str(body.get('title') or body.get('keyword') or '').split())
+                existing_items = countdowns.list_enriched(today)
+                cid_in = str(body.get('id') or '').strip()
+                title_raw = ' '.join(str(body.get('title') or '').split())
                 kw_match = ' '.join(str(body.get('keyword') or '').split())
+                matched_existing = None
+                if cid_in:
+                    matched_existing = next((e for e in existing_items if e['id'] == cid_in), None)
+                    if matched_existing is None:
+                        return web.json_response({'ok': False, 'text': f'未找到 ID 为 {cid_in} 的倒数日'})
+                title = title_raw or (matched_existing['title'] if matched_existing is not None else kw_match)
                 if not title:
                     return web.json_response({'ok': False, 'text': '要记什么日子呢？请告诉我名称和日期'})
-                existing_items = countdowns.list_enriched(today)
-                matched_existing = next((e for e in existing_items if e['title'] == title), None)
+                if matched_existing is None:
+                    matched_existing = next((e for e in existing_items if e['title'] == title), None)
                 if matched_existing is None and act in ('update', 'edit', 'modify'):
                     probe_kw = kw_match or title
                     sub_hits = [e for e in existing_items if probe_kw and (probe_kw in e['title'] or e['title'] in probe_kw)]
                     if len(sub_hits) == 1:
                         matched_existing = sub_hits[0]
-                        if not body.get('title') or body.get('title') == probe_kw:
+                        if not title_raw or title_raw == probe_kw:
                             title = matched_existing['title']
                     elif len(sub_hits) > 1:
                         names = '、'.join(f"「{e['title']}」" for e in sub_hits[:4])
@@ -6561,12 +6805,32 @@ def make_app(inbox=None, countdowns=None):
 
             if act in ('delete', 'remove', 'cancel'):
                 items = countdowns.list_enriched(today)
+                if body.get('all') is True:
+                    removed_list = []
+                    for e in items:
+                        rem = await _io(countdowns.remove, e['id'])
+                        if rem:
+                            removed_list.append({'id': rem['id'], 'title': rem['title']})
+                    if removed_list:
+                        _forget_state()
+                    return web.json_response({
+                        'ok': True,
+                        'deleted': removed_list,
+                        'count': len(removed_list),
+                        'text': f'已删除全部 {len(removed_list)} 条倒数日' if removed_list else '家里现在没有倒数日记录',
+                    })
                 if not items:
                     return web.json_response({'ok': False, 'text': '家里现在没有倒数日记录'})
                 cid = str(body.get('id') or '').strip()
                 kw = ' '.join(str(body.get('keyword') or body.get('title') or '').split())
-                if cid and re.fullmatch(r'[0-9a-f]{12}', cid):
-                    hits = [e for e in items if e['id'] == cid]
+                if cid:
+                    hits = [e for e in items if e['id'] == cid] if re.fullmatch(r'[0-9a-f]{12}', cid) else []
+                    if not hits:
+                        return web.json_response({
+                            'ok': False,
+                            'items': [_cd_brief(e) for e in items[:12]],
+                            'text': f'未找到 ID 为 {cid} 的倒数日',
+                        })
                 elif kw:
                     exact = [e for e in items if e['title'] == kw]
                     hits = exact if len(exact) == 1 else [e for e in items if kw in e['title']]
@@ -6574,27 +6838,46 @@ def make_app(inbox=None, countdowns=None):
                     hits = items if len(items) == 1 else []
                 if len(hits) != 1:
                     names = '、'.join(f'「{e["title"]}」' for e in items[:6])
-                    return web.json_response({'ok': False, 'text': f'要删除哪一条倒数日？目前有：{names}'})
+                    return web.json_response({
+                        'ok': False,
+                        'items': [_cd_brief(e) for e in items[:12]],
+                        'text': f'要删除哪一条倒数日？目前有：{names}',
+                    })
                 removed = await _io(countdowns.remove, hits[0]['id'])
                 _forget_state()
-                return web.json_response({'ok': True, 'text': f'已删除倒数日「{removed["title"]}」'})
+                return web.json_response({
+                    'ok': True,
+                    'removed': {'id': removed['id'], 'title': removed['title']},
+                    'text': f'已删除倒数日「{removed["title"]}」',
+                })
 
             if act in ('pin', 'unpin'):
                 items = countdowns.list_enriched(today)
                 if not items:
                     return web.json_response({'ok': False, 'text': '家里现在没有倒数日记录'})
+                cid = str(body.get('id') or '').strip()
                 kw = ' '.join(str(body.get('keyword') or body.get('title') or '').split())
-                exact = [e for e in items if kw and e['title'] == kw]
-                hits = exact if len(exact) == 1 else ([e for e in items if kw in e['title']] if kw else (items if len(items) == 1 else []))
+                if cid:
+                    hits = [e for e in items if e['id'] == cid] if re.fullmatch(r'[0-9a-f]{12}', cid) else []
+                    if not hits:
+                        return web.json_response({
+                            'ok': False,
+                            'items': [_cd_brief(e) for e in items[:12]],
+                            'text': f'未找到 ID 为 {cid} 的倒数日',
+                        })
+                else:
+                    exact = [e for e in items if kw and e['title'] == kw]
+                    hits = exact if len(exact) == 1 else ([e for e in items if kw in e['title']] if kw else (items if len(items) == 1 else []))
                 if len(hits) != 1:
                     names = '、'.join(f'「{e["title"]}」' for e in items[:6])
-                    return web.json_response({'ok': False, 'text': f'要把哪一条置顶到主页？目前有：{names}'})
+                    prompt = '要取消哪一条的主页置顶' if act == 'unpin' else '要把哪一条置顶到主页'
+                    return web.json_response({'ok': False, 'items': [_cd_brief(e) for e in items[:12]], 'text': f'{prompt}？目前有：{names}'})
                 want_pin = (act == 'pin') and (body.get('pinned') is not False)
                 updated = await _io(countdowns.set_pin, hits[0]['id'], want_pin)
                 if want_open:
                     countdowns.trigger_open_ui()
                 _forget_state()
-                return web.json_response({'ok': True, 'text': f'已将「{updated["title"]}」{"置顶到屏幕主页" if want_pin else "取消主页置顶"}'})
+                return web.json_response({'ok': True, 'item': updated, 'text': f'已将「{updated["title"]}」{"置顶到屏幕主页" if want_pin else "取消主页置顶"}'})
         except (ValueError, OverflowError, LookupError) as exc:
             return web.json_response({'ok': False, 'text': str(exc)})
         except OSError:
@@ -6702,6 +6985,8 @@ def make_app(inbox=None, countdowns=None):
     app.router.add_get('/apps.json', static_file('apps.json', 'application/json'))
     app.router.add_get('/study_tools.css', static_file('study_tools.css', 'text/css'))
     app.router.add_get('/study_tools.js', static_file('study_tools.js', 'application/javascript'))
+    app.router.add_get('/qrcode.js', get_qrcode_js)
+    app.router.add_get('/muse-avatar.jpg', static_file('muse-avatar.jpg', 'image/jpeg'))
     app.router.add_get('/study_data.json', static_file('study_data.json', 'application/json'))
     app.router.add_get('/api/home/state', get_state)
     app.router.add_get('/api/home/config', get_home_config)
@@ -6721,6 +7006,18 @@ def make_app(inbox=None, countdowns=None):
     app.router.add_post('/api/home/timer', timer_api)
     app.router.add_get('/api/home/alarms', alarms_api)
     app.router.add_post('/api/home/alarms', alarms_api)
+    app.router.add_get('/api/home/muse/status', muse_status_api)
+    app.router.add_post('/api/home/muse/send', muse_send_api)
+    app.router.add_post('/api/home/muse/replay', muse_replay_api)
+    app.router.add_post('/api/home/muse/ptt/start', muse_ptt_start_api)
+    app.router.add_post('/api/home/muse/ptt/stop', muse_ptt_stop_api)
+    app.router.add_post('/api/home/muse/call/start', muse_call_start_api)
+    app.router.add_post('/api/home/muse/call/stop', muse_call_stop_api)
+    app.router.add_post('/api/home/muse/call/mute', muse_call_mute_api)
+    app.router.add_post('/api/home/muse/call/barge-in', muse_call_barge_in_api)
+    app.router.add_post('/api/home/muse/quick-relay', muse_quick_relay_api)
+    app.router.add_post('/api/home/muse/scene', muse_scene_api)
+    app.router.add_post('/api/home/muse/reconnect', muse_reconnect_api)
     app.router.add_get('/api/home/inbox', get_inbox)
     app.router.add_post('/api/home/inbox/ack', post_ack)
     app.router.add_get('/api/home/messages', get_messages)
@@ -7593,6 +7890,7 @@ def make_app(inbox=None, countdowns=None):
     sched_path = eff_state / 'kid_schedules.json'
     sched_lock = asyncio.Lock()
     sched_memo = {'data': None, 'etag': None, 'body': None}
+    sched_ver_box = {'ver': 1}
 
     def _default_schedules() -> dict:
         return {
@@ -7694,6 +7992,8 @@ def make_app(inbox=None, countdowns=None):
             sched_memo['data'] = data
             sched_memo['etag'] = None
             sched_memo['body'] = None
+            sched_ver_box['ver'] += 1
+        _forget_state()
 
     def _clone_schedules(src: dict) -> dict:
         return {
@@ -8369,7 +8669,7 @@ def make_app(inbox=None, countdowns=None):
             checkin_ver_box['ver'] += 1
 
     def _want_live_med_alarms() -> bool:
-        return (inbox.path == Path('/var/lib/thinksmart-home/messages.json')) or bool(os.environ.get('HOME_CLIENT_URL'))
+        return (inbox.path == Path('/var/lib/thinksmart-home/messages.json')) or (CLIENT_API != 'http://127.0.0.1:8090') or bool(os.environ.get('HOME_CLIENT_URL'))
 
     def _expire_courses_in_data(data: dict, today_s: str, now_dt: dt.datetime) -> bool:
         changed = False
@@ -8627,12 +8927,13 @@ def make_app(inbox=None, countdowns=None):
         ):
             return checkin_sum_memo['val']
         if not data['items']:
-            res = {'day': today_s, 'total': 0, 'done': 0, 'pending': 0, 'due_now': 0, 'due_label': '', 'next_label': '', 'item_count': 0}
+            res = {'ver': checkin_ver_box['ver'], 'day': today_s, 'total': 0, 'done': 0, 'pending': 0, 'due_now': 0, 'due_label': '', 'next_label': '', 'item_count': 0}
             checkin_sum_memo['key'] = (checkin_ver_box['ver'], today_s, now_min, 9999, tz_k)
             checkin_sum_memo['val'] = res
             return res
         pub = _checkins_public(include_recent7=False, now_dt=now_dt)
         res = {
+            'ver': checkin_ver_box['ver'],
             'day': pub['today'],
             'total': pub['total'],
             'done': pub['done'],
@@ -8739,7 +9040,8 @@ def make_app(inbox=None, countdowns=None):
                 it['title'] = title
                 if 'who' in body:
                     it['who'] = str(body.get('who') or '大宝').strip()[:8] or '大宝'
-                it['cat'] = _infer_med_cat(title, str(body.get('cat') or ''))
+                cat_in = body.get('cat') if body.get('cat') not in (None, '') else it.get('cat', '')
+                it['cat'] = _infer_med_cat(title, str(cat_in or ''))
                 if 'times' in body or 'slots' in body:
                     new_times = _norm_med_times(body.get('times'), body.get('slots'))
                     it['times'] = new_times

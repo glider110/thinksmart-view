@@ -1,0 +1,75 @@
+{
+  "description": "List, create, delete/cancel, stop, or snooze local alarms, countdown timers, and voice reminders on the user's ThinkSmart View smart display (survives offline). Use action=list to inspect active alarms with IDs, action=create (default) to add one, action=delete (or cancel) to delete by id/keyword/label/time/all, action=stop to stop a ringing alarm, or action=snooze to snooze.",
+  "exec": ["/usr/bin/python3", "-B", "/usr/local/bin/thinksmart-muse-hook", "alarm"],
+  "optional": {
+    "action": {
+      "type": "string",
+      "description": "Action: create (default, or add), list, delete (or cancel/remove), stop (stop ringing), or snooze."
+    },
+    "id": {
+      "type": "integer",
+      "description": "Numeric alarm/reminder ID for delete (use action=list to look up IDs; 0 stops the active home desk timer)."
+    },
+    "keyword": {
+      "type": "string",
+      "description": "Keyword matching label or time for delete (e.g. '早起' or '07:00')."
+    },
+    "all": {
+      "type": "boolean",
+      "description": "For delete: true to delete all active alarms/reminders (optionally filtered by kind; excludes check-in medication reminders unless matched by id/keyword)."
+    },
+    "label": {
+      "type": "string",
+      "description": "Short reminder or alarm title (required for create; can also match label for delete)."
+    },
+    "kind": {
+      "type": "string",
+      "description": "One of reminder, alarm, or timer (default reminder for create; optional filter for list/delete)."
+    },
+    "time": {
+      "type": "string",
+      "description": "Target wall-clock HH:MM (24-hour) in the device's local timezone (also usable to match when deleting)."
+    },
+    "date": {
+      "type": "string",
+      "description": "Optional target date YYYY-MM-DD."
+    },
+    "hours": {
+      "type": "integer",
+      "description": "Relative hours offset for timer/reminder."
+    },
+    "minutes": {
+      "type": "integer",
+      "description": "Relative minutes offset for timer/reminder, or snooze duration (1-60, default 10)."
+    },
+    "seconds": {
+      "type": "integer",
+      "description": "Relative seconds offset for timer."
+    },
+    "days_from_today": {
+      "type": "integer",
+      "description": "Optional day offset from today (0=today, 1=tomorrow)."
+    },
+    "repeat": {
+      "type": "string",
+      "description": "Optional repeat rule: daily, workdays, weekly, or monthly."
+    },
+    "weekdays": {
+      "type": "array",
+      "description": "For repeat=weekly: list of ISO weekday integers 1-7 (1=Mon, 7=Sun)."
+    },
+    "month_day": {
+      "type": "integer",
+      "description": "For repeat=monthly: day of month 1-31."
+    },
+    "say": {
+      "type": "string",
+      "description": "Optional spoken announcement text when the reminder rings."
+    },
+    "confirm": {
+      "type": "boolean",
+      "description": "Set true ONLY after you told the user exactly what will be deleted or replaced and they clearly agreed. Deleting with all=true without it returns need_confirm=true (nothing is changed) - ask the user, then call again with confirm=true."
+    }
+  },
+  "timeout_ms": 10000
+}

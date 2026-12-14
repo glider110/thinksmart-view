@@ -1,0 +1,27 @@
+{
+  "description": "Switch the ThinkSmart View between 3 quick device scene modes or query status: normal (正常模式: wake screen + restore auto-brightness + stop sleep sound + restore saved volume), goodnight (晚安模式: screen off/screensaver + soft volume <=35% + optional timed sleep sound + pause foreground music if none + silence non-urgent alerts while keeping alarms), quiet (静音模式: stay awake + pause playback + volume 0% + silence non-urgent alerts with auto-restore while keeping alarms), or status.",
+  "exec": ["/usr/bin/python3", "-B", "/usr/local/bin/thinksmart-muse-hook", "device_scene"],
+  "optional": {
+    "scene": {
+      "type": "string",
+      "description": "Scene mode: normal (正常模式), goodnight (晚安模式), quiet (静音模式), or status (default)."
+    },
+    "minutes": {
+      "type": "integer",
+      "description": "Duration in minutes: sleep sound timer for goodnight (0-480, default 30, 0 disables music), or auto-restore duration for quiet (1-480, default 60)."
+    },
+    "sound": {
+      "type": "string",
+      "description": "Optional sleep ambient sound name for goodnight (default 雨声, or 'none' to pause playback without sleep sound)."
+    },
+    "screensaver": {
+      "type": "string",
+      "description": "Screen behavior for goodnight: off/blank (default), black, flip, or classic."
+    },
+    "volume": {
+      "type": "integer",
+      "description": "Optional target volume 0-100 override for normal or goodnight."
+    }
+  },
+  "timeout_ms": 20000
+}

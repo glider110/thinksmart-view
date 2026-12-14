@@ -1,0 +1,21 @@
+{
+  "description": "Speak a short voice notification on the user's ThinkSmart View smart display and log it to the local Muse inbox.",
+  "exec": ["/usr/bin/python3", "-B", "/usr/local/bin/thinksmart-muse-hook", "notify"],
+  "required": {
+    "text": {
+      "type": "string",
+      "description": "Short Chinese or English notification text to show in inbox (up to 400 chars; TTS spoken output summarizes/truncates around 195 chars)."
+    }
+  },
+  "optional": {
+    "title": {
+      "type": "string",
+      "description": "Optional short topic prefix."
+    },
+    "urgent": {
+      "type": "boolean",
+      "description": "True if this alert is urgent enough to speak during night DND (when enabled by owner)."
+    }
+  },
+  "timeout_ms": 10000
+}
