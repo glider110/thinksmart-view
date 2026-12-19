@@ -46,6 +46,7 @@ import os
 import re
 import secrets
 import select
+import socket
 import stat
 import struct
 import subprocess
@@ -56,6 +57,7 @@ try:
 except (RuntimeError, ValueError):
     pass
 import time
+import urllib.parse
 import zoneinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -87,12 +89,24 @@ try:
 except Exception:
     _ts_plugins = None
 try:
+    import thinksmart_themes as _ts_themes
+except Exception:
+    _ts_themes = None
+try:
+    import thinksmart_photos as _ts_photos
+except Exception:
+    _ts_photos = None
+try:
     import thinksmart_tz as _tz_mod
 except Exception:
     _tz_mod = None
 
 _IO_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix='home-io')
 atexit.register(_IO_POOL.shutdown, False)
+_PHOTO_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix='home-photo')
+atexit.register(_PHOTO_POOL.shutdown, False)
+_PHOTO_BG_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='home-photo-bg')
+atexit.register(_PHOTO_BG_POOL.shutdown, False)
 
 LOG = logging.getLogger('home')
 PORT = 8095
@@ -212,7 +226,51 @@ def _read_boot_id() -> str:
 WEATHER_TTL = 900
 WEATHER_RETRY = 30             # a failed refresh (e.g. network still settling after boot) retries soon
 WEATHER_H24_RETRY = 300        # 2026-12-03 Claude: a detail saved without the 24h list is refreshed after 5 min, not 15
+WEATHER_FALLBACK_TTL = 300     # when QWeather is configured but transiently fell back to Open-Meteo, retry QWeather sooner
 QW_HOST_RE = re.compile(r'^(?:[a-z0-9-]+\.)*(?:qweatherapi\.com|qweather\.com)$')
+OM_GEO_URL = os.environ.get('HOME_OPEN_METEO_GEO_URL', 'https://geocoding-api.open-meteo.com/v1/search')
+OM_GEO_GET_URL = os.environ.get('HOME_OPEN_METEO_GEO_GET_URL', 'https://geocoding-api.open-meteo.com/v1/get')
+OM_FORECAST_URL = os.environ.get('HOME_OPEN_METEO_FORECAST_URL', 'https://api.open-meteo.com/v1/forecast')
+OM_AIR_URL = os.environ.get('HOME_OPEN_METEO_AIR_URL', 'https://air-quality-api.open-meteo.com/v1/air-quality')
+_OM_CLASH_PROXY = os.environ.get('HOME_CLASH_PROXY', 'http://127.0.0.1:7890').strip()
+_OM_PROXY_CACHE = {'at': -1e9, 'url': None}
+
+
+def _om_local_proxy(target_url: str) -> str | None:
+    """Return local Clash HTTP proxy if running, skipping loopback URLs (keeps offline tests direct)."""
+    if not _OM_CLASH_PROXY:
+        return None
+    try:
+        host = (urllib.parse.urlsplit(target_url).hostname or '').lower()
+    except ValueError:
+        return None
+    if not host or host in ('127.0.0.1', 'localhost', '::1') or host.startswith('127.'):
+        return None
+    now_m = time.monotonic()
+    if now_m - _OM_PROXY_CACHE['at'] < 5.0:
+        return _OM_PROXY_CACHE['url']
+    found = None
+    try:
+        sp = urllib.parse.urlsplit(_OM_CLASH_PROXY)
+        p_host = sp.hostname or '127.0.0.1'
+        p_port = sp.port or 7890
+        with socket.create_connection((p_host, p_port), timeout=0.25):
+            found = _OM_CLASH_PROXY
+    except OSError:
+        found = None
+    _OM_PROXY_CACHE['at'] = now_m
+    _OM_PROXY_CACHE['url'] = found
+    return found
+
+
+def _qw_jwt_configured() -> bool:
+    """True when Ed25519 JWT credentials exist on disk (even before NTP sync or during temporary lockout)."""
+    hit, _ = _qw_jwt_prod_fast()
+    if hit:
+        with _QW_JWT_LOCK:
+            return _QW_JWT.get('cfg') is not None
+    with _QW_JWT_LOCK:
+        return _qw_jwt_cfg() is not None
 SOLAR_FEST_SKIP = {'万圣节', '万圣节前夜', '愚人节', '感恩节', '消费者权益日', '平安夜'}
 FEST_SHORT = {'元旦节': '元旦', '国庆节': '国庆', '劳动节': '劳动节'}
 WEEK_CN = '一二三四五六日'
@@ -343,11 +401,34 @@ def _clean_city_ids(raw_ids, allowed_names=None) -> dict[str, str]:
     return out
 
 
+def _default_home_theme_payload() -> dict:
+    if _ts_themes is not None:
+        return _ts_themes.active_home_theme_payload({})
+    return {'active': 'classic', 'dock_order': []}
+
+
+def _home_theme_copy(ht: dict) -> dict:
+    """2026-12-17 Claude r84: a fresh copy of the screen's theme payload (画报 also carries its backdrop choice).
+    r86: and the dock buttons switched off in the theme store (`dock_hidden`, only there when not empty)."""
+    out = {'active': ht['active'], 'dock_order': list(ht['dock_order'])}
+    if isinstance(ht.get('backdrop'), str):
+        out['backdrop'] = ht['backdrop']
+    if isinstance(ht.get('dock_hidden'), list) and ht['dock_hidden']:
+        out['dock_hidden'] = list(ht['dock_hidden'])
+    return out
+
+
 def load_config():
     now_m = time.monotonic()
     if CONFIG_PATH == _PROD_CONFIG_PATH and _HOME_CFG_MEMO['val'] is not None and (now_m - _HOME_CFG_MEMO['checked_mono']) < 1.5:
         v = _HOME_CFG_MEMO['val']
-        return {'city': v['city'], 'extra_cities': list(v['extra_cities']), 'city_ids': dict(v['city_ids'])}
+        ht = v.get('home_theme') or _default_home_theme_payload()
+        return {
+            'city': v['city'],
+            'extra_cities': list(v['extra_cities']),
+            'city_ids': dict(v['city_ids']),
+            'home_theme': _home_theme_copy(ht),
+        }
     p_str = str(CONFIG_PATH)
     try:
         st = os.lstat(CONFIG_PATH)
@@ -357,8 +438,19 @@ def load_config():
     _HOME_CFG_MEMO['checked_mono'] = now_m
     if _HOME_CFG_MEMO['key'] == sig and _HOME_CFG_MEMO['val'] is not None:
         v = _HOME_CFG_MEMO['val']
-        return {'city': v['city'], 'extra_cities': list(v['extra_cities']), 'city_ids': dict(v['city_ids'])}
-    cfg = {'city': DEFAULT_CITY, 'extra_cities': list(EXTRA_WEATHER_CITIES), 'city_ids': {}}
+        ht = v.get('home_theme') or _default_home_theme_payload()
+        return {
+            'city': v['city'],
+            'extra_cities': list(v['extra_cities']),
+            'city_ids': dict(v['city_ids']),
+            'home_theme': _home_theme_copy(ht),
+        }
+    cfg = {
+        'city': DEFAULT_CITY,
+        'extra_cities': list(EXTRA_WEATHER_CITIES),
+        'city_ids': {},
+        'home_theme': _default_home_theme_payload(),
+    }
     if sig[1] not in (None, 'bad'):
         with contextlib.suppress(OSError, ValueError, UnicodeDecodeError):
             raw = json.loads(_read_regular_bytes(CONFIG_PATH, 65536, private=True).decode('utf-8'))
@@ -374,8 +466,16 @@ def load_config():
                                 extras.append(s)
                     cfg['extra_cities'] = extras
                 cfg['city_ids'] = _clean_city_ids(raw.get('city_ids'), [cfg['city']] + cfg['extra_cities'])
+                if _ts_themes is not None:
+                    cfg['home_theme'] = _ts_themes.active_home_theme_payload(raw)
     _HOME_CFG_MEMO['key'] = sig
-    _HOME_CFG_MEMO['val'] = {'city': cfg['city'], 'extra_cities': list(cfg['extra_cities']), 'city_ids': dict(cfg['city_ids'])}
+    ht_c = cfg['home_theme']
+    _HOME_CFG_MEMO['val'] = {
+        'city': cfg['city'],
+        'extra_cities': list(cfg['extra_cities']),
+        'city_ids': dict(cfg['city_ids']),
+        'home_theme': _home_theme_copy(ht_c),
+    }
     return cfg
 
 
@@ -384,6 +484,14 @@ def get_config_city() -> str:
     if CONFIG_PATH == _PROD_CONFIG_PATH and _HOME_CFG_MEMO['val'] is not None and (now_m - _HOME_CFG_MEMO['checked_mono']) < 1.5:
         return _HOME_CFG_MEMO['val']['city']
     return load_config()['city']
+
+
+def get_config_home_theme() -> dict:
+    now_m = time.monotonic()
+    if CONFIG_PATH == _PROD_CONFIG_PATH and _HOME_CFG_MEMO['val'] is not None and (now_m - _HOME_CFG_MEMO['checked_mono']) < 1.5:
+        ht = _HOME_CFG_MEMO['val'].get('home_theme') or _default_home_theme_payload()
+        return _home_theme_copy(ht)
+    return load_config()['home_theme']
 
 
 # ---- weather (QWeather, same key as the hub's get_weather plugin) -----------------------
@@ -1020,13 +1128,31 @@ def city_tz_hint(cfg, w) -> dict | None:
         return None
     city = cfg['city']
     want_id = str((cfg.get('city_ids') or {}).get(city) or '')
+
+    def _id_compatible(loc_obj) -> bool:
+        if not loc_obj:
+            return False
+        if not want_id:
+            return True
+        lid = str(loc_obj.get('id') or '')
+        if lid == want_id:
+            return True
+        # Cross-provider IDs (QWeather vs OM*) or built-in synthetic OMCN* IDs still describe the same city
+        if want_id.startswith('OMCN') or lid.startswith('OMCN'):
+            return True
+        return want_id.startswith('OM') != lid.startswith('OM')
+
     loc = w.locs_by_id.get(want_id) if want_id else None
-    if not loc and w.loc and w.loc.get('query') == city and (not want_id or w.loc.get('id') == want_id):
+    if not loc and w.loc and w.loc.get('query') == city and _id_compatible(w.loc):
         loc = w.loc
     if not loc:
         cand = w.locs.get(city)
-        loc = cand if cand and (not want_id or cand.get('id') == want_id) else None
+        loc = cand if cand and _id_compatible(cand) else None
     city_tz = str((loc or {}).get('tz') or '')
+    if not city_tz:
+        wd = getattr(w, 'data', None)
+        if isinstance(wd, dict) and wd.get('ok') and (wd.get('city') == city or (w.loc and w.loc.get('query') == city)):
+            city_tz = str(wd.get('tz') or '')
     if not city_tz or not _tz_mod.is_valid_timezone(city_tz):
         return None
     sys_tz = _tz_key(_local_tz())
@@ -1051,20 +1177,415 @@ def _format_city_sub(name: str, adm2: str, adm1: str, country: str = '') -> str:
     return ' · '.join(parts)
 
 
+_BUILTIN_CITY_COORDS = {
+    '呼和浩特': (40.8426, 111.7492, 'Asia/Shanghai'),
+    '包头': (40.6574, 109.8404, 'Asia/Shanghai'),
+    '鄂尔多斯': (39.6083, 109.7813, 'Asia/Shanghai'),
+    '临河': (40.7432, 107.3877, 'Asia/Shanghai'),
+    '巴彦淖尔': (40.7432, 107.3877, 'Asia/Shanghai'),
+    '乌兰察布': (40.9948, 113.1326, 'Asia/Shanghai'),
+    '赤峰': (42.2578, 118.8869, 'Asia/Shanghai'),
+    '通辽': (43.6525, 122.2435, 'Asia/Shanghai'),
+    '呼伦贝尔': (49.2116, 119.7657, 'Asia/Shanghai'),
+    '乌海': (39.6550, 106.7942, 'Asia/Shanghai'),
+    '北京': (39.9042, 116.4074, 'Asia/Shanghai'),
+    '上海': (31.2304, 121.4737, 'Asia/Shanghai'),
+    '广州': (23.1291, 113.2644, 'Asia/Shanghai'),
+    '深圳': (22.5431, 114.0579, 'Asia/Shanghai'),
+    '天津': (39.0842, 117.2010, 'Asia/Shanghai'),
+    '重庆': (29.5630, 106.5516, 'Asia/Shanghai'),
+    '杭州': (30.2741, 120.1551, 'Asia/Shanghai'),
+    '南京': (32.0603, 118.7969, 'Asia/Shanghai'),
+    '苏州': (31.2990, 120.5853, 'Asia/Shanghai'),
+    '成都': (30.5728, 104.0668, 'Asia/Shanghai'),
+    '武汉': (30.5928, 114.3055, 'Asia/Shanghai'),
+    '西安': (34.3416, 108.9398, 'Asia/Shanghai'),
+    '郑州': (34.7466, 113.6253, 'Asia/Shanghai'),
+    '长沙': (28.2282, 112.9388, 'Asia/Shanghai'),
+    '青岛': (36.0671, 120.3826, 'Asia/Shanghai'),
+    '济南': (36.6512, 117.1201, 'Asia/Shanghai'),
+    '沈阳': (41.8057, 123.4315, 'Asia/Shanghai'),
+    '大连': (38.9140, 121.6147, 'Asia/Shanghai'),
+    '长春': (43.8171, 125.3235, 'Asia/Shanghai'),
+    '哈尔滨': (45.8038, 126.5349, 'Asia/Shanghai'),
+    '石家庄': (38.0428, 114.5149, 'Asia/Shanghai'),
+    '太原': (37.8706, 112.5489, 'Asia/Shanghai'),
+    '兰州': (36.0611, 103.8343, 'Asia/Shanghai'),
+    '银川': (38.4872, 106.2309, 'Asia/Shanghai'),
+    '西宁': (36.6171, 101.7782, 'Asia/Shanghai'),
+    '乌鲁木齐': (43.8256, 87.6168, 'Asia/Shanghai'),
+    '厦门': (24.4798, 118.0894, 'Asia/Shanghai'),
+    '福州': (26.0745, 119.2965, 'Asia/Shanghai'),
+    '合肥': (31.8206, 117.2272, 'Asia/Shanghai'),
+    '南昌': (28.6820, 115.8579, 'Asia/Shanghai'),
+    '昆明': (24.8801, 102.8329, 'Asia/Shanghai'),
+    '贵阳': (26.6470, 106.6302, 'Asia/Shanghai'),
+    '南宁': (22.8170, 108.3665, 'Asia/Shanghai'),
+    '海口': (20.0440, 110.1999, 'Asia/Shanghai'),
+    '三亚': (18.2528, 109.5119, 'Asia/Shanghai'),
+    '拉萨': (29.6500, 91.1000, 'Asia/Shanghai'),
+    '香港': (22.3193, 114.1694, 'Asia/Hong_Kong'),
+    '澳门': (22.1987, 113.5439, 'Asia/Macau'),
+    '台北': (25.0330, 121.5654, 'Asia/Taipei'),
+    # Additional 45 popular Chinese cities from _CN_VOICE_CITIES (eliminates cold Open-Meteo geo roundtrips)
+    '阿拉善': (38.8519, 105.7289, 'Asia/Shanghai'),
+    '锡林浩特': (43.9334, 116.0482, 'Asia/Shanghai'),
+    '唐山': (39.6305, 118.1802, 'Asia/Shanghai'),
+    '秦皇岛': (39.9354, 119.6005, 'Asia/Shanghai'),
+    '保定': (38.8740, 115.4646, 'Asia/Shanghai'),
+    '张家口': (40.7676, 114.8875, 'Asia/Shanghai'),
+    '承德': (40.9515, 117.9634, 'Asia/Shanghai'),
+    '大同': (40.0768, 113.3001, 'Asia/Shanghai'),
+    '吉林': (43.8379, 126.5496, 'Asia/Shanghai'),
+    '齐齐哈尔': (47.3543, 123.9182, 'Asia/Shanghai'),
+    '无锡': (31.4912, 120.3119, 'Asia/Shanghai'),
+    '常州': (31.8112, 119.9741, 'Asia/Shanghai'),
+    '扬州': (32.3942, 119.4129, 'Asia/Shanghai'),
+    '徐州': (34.2044, 117.2859, 'Asia/Shanghai'),
+    '宁波': (29.8683, 121.5440, 'Asia/Shanghai'),
+    '温州': (27.9943, 120.6994, 'Asia/Shanghai'),
+    '绍兴': (30.0298, 120.5802, 'Asia/Shanghai'),
+    '黄山': (29.7147, 118.3375, 'Asia/Shanghai'),
+    '泉州': (24.8741, 118.6757, 'Asia/Shanghai'),
+    '景德镇': (29.2688, 117.1784, 'Asia/Shanghai'),
+    '烟台': (37.4638, 121.4479, 'Asia/Shanghai'),
+    '威海': (37.5131, 122.1204, 'Asia/Shanghai'),
+    '洛阳': (34.6197, 112.4540, 'Asia/Shanghai'),
+    '开封': (34.7971, 114.3076, 'Asia/Shanghai'),
+    '宜昌': (30.6920, 111.2865, 'Asia/Shanghai'),
+    '张家界': (29.1171, 110.4792, 'Asia/Shanghai'),
+    '珠海': (22.2707, 113.5767, 'Asia/Shanghai'),
+    '佛山': (23.0215, 113.1214, 'Asia/Shanghai'),
+    '东莞': (23.0207, 113.7518, 'Asia/Shanghai'),
+    '中山': (22.5176, 113.3928, 'Asia/Shanghai'),
+    '惠州': (23.1118, 114.4162, 'Asia/Shanghai'),
+    '桂林': (25.2740, 110.2993, 'Asia/Shanghai'),
+    '北海': (21.4813, 109.1199, 'Asia/Shanghai'),
+    '绵阳': (31.4675, 104.6791, 'Asia/Shanghai'),
+    '九寨沟': (33.2600, 103.9186, 'Asia/Shanghai'),
+    '遵义': (27.7257, 106.9273, 'Asia/Shanghai'),
+    '大理': (25.6065, 100.2676, 'Asia/Shanghai'),
+    '丽江': (26.8550, 100.2278, 'Asia/Shanghai'),
+    '西双版纳': (22.0082, 100.7979, 'Asia/Shanghai'),
+    '林芝': (29.6491, 94.3615, 'Asia/Shanghai'),
+    '延安': (36.5853, 109.4898, 'Asia/Shanghai'),
+    '咸阳': (34.3296, 108.7090, 'Asia/Shanghai'),
+    '敦煌': (40.1421, 94.6620, 'Asia/Shanghai'),
+    '喀什': (39.4677, 75.9897, 'Asia/Shanghai'),
+    '伊犁': (43.9169, 81.3241, 'Asia/Shanghai'),
+}
+_BUILTIN_CITY_META = {
+    name: (f'OMCN{idx + 1:02d}', adm2, adm1)
+    for idx, (name, adm2, adm1, _py) in enumerate(_BUILTIN_CITY_CATALOG)
+}
+_OM_CITY_SUFFIXES = ('特别行政区', '自治州', '自治县', '新区', '市', '区', '县', '盟', '旗')
+_OM_SKIP_FEATURE_CODES = frozenset({'AIRP', 'AIRF', 'AIRH', 'RSTN', 'HTL', 'MALL', 'PK'})
+_OM_SETTLEMENT_RANK = {'PPLC': 4, 'PPLA': 3, 'PPLA2': 2, 'PPLA3': 1, 'PPL': 1, 'PPLG': 3}
+
+
+def _finite_float(val) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _om_strip_city_suffix(name: str) -> str:
+    """Strip at most ONE Chinese administrative suffix when stem >= 2 chars (keeps 沙市区->沙市, 浦东新区->浦东)."""
+    s = (name or '').strip()
+    for suf in _OM_CITY_SUFFIXES:
+        if s.endswith(suf) and len(s) - len(suf) >= 2:
+            return s[:-len(suf)]
+    return s
+
+
+def _om_query_candidates(q: str) -> list[str]:
+    """Generate clean geocoding fallback queries (exact, single-suffix stripped, trailing district stem)."""
+    s = (q or '').strip()
+    if not s:
+        return []
+    cands = [s]
+    st = _om_strip_city_suffix(s)
+    if st and st != s:
+        cands.append(st)
+    # Composite e.g. '北京海淀区' / '深圳南山区' / '杭州西湖区' -> also try trailing district stem ('海淀' / '南山' / '西湖')
+    if len(s) >= 4 and s[-1] in ('区', '县') and st:
+        for pref in _BUILTIN_CITY_COORDS:
+            if len(pref) >= 2 and s.startswith(pref):
+                rest = s[len(pref):]
+                if rest.startswith('市'):
+                    rest = rest[1:]
+                rest_stem = _om_strip_city_suffix(rest)
+                if len(rest_stem) >= 2 and rest_stem not in cands:
+                    cands.append(rest_stem)
+                break
+    return cands
+
+_OM_WMO_MAP = {
+    0: ('晴', '100', '150'),
+    1: ('晴间多云', '101', '151'),
+    2: ('多云', '101', '151'),
+    3: ('阴', '104', '104'),
+    45: ('雾', '501', '501'),
+    48: ('雾凇', '501', '501'),
+    51: ('毛毛雨', '309', '309'),
+    53: ('毛毛雨', '309', '309'),
+    55: ('小雨', '305', '305'),
+    56: ('冻雨', '313', '313'),
+    57: ('冻雨', '313', '313'),
+    61: ('小雨', '305', '305'),
+    63: ('中雨', '306', '306'),
+    65: ('大雨', '307', '307'),
+    66: ('冻雨', '313', '313'),
+    67: ('冻雨', '313', '313'),
+    71: ('小雪', '400', '400'),
+    73: ('中雪', '401', '401'),
+    75: ('大雪', '402', '402'),
+    77: ('米雪', '400', '400'),
+    80: ('阵雨', '300', '350'),
+    81: ('阵雨', '300', '350'),
+    82: ('强阵雨', '301', '351'),
+    85: ('阵雪', '407', '457'),
+    86: ('大阵雪', '407', '457'),
+    95: ('雷阵雨', '302', '302'),
+    96: ('雷阵雨冰雹', '304', '304'),
+    99: ('雷阵雨冰雹', '304', '304'),
+}
+_OM_WIND_DIRS = ('北风', '东北风', '东风', '东南风', '南风', '西南风', '西风', '西北风')
+_OM_BEAUFORT = (1, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118)
+# China HJ 633-2012 IAQI breakpoints: (conc_low, conc_high, iaqi_low, iaqi_high)
+_HJ633_BP = {
+    'pm2p5': ((0, 35, 0, 50), (35, 75, 50, 100), (75, 115, 100, 150), (115, 150, 150, 200), (150, 250, 200, 300), (250, 350, 300, 400), (350, 500, 400, 500)),
+    'pm10': ((0, 50, 0, 50), (50, 150, 50, 100), (150, 250, 100, 150), (250, 350, 150, 200), (350, 420, 200, 300), (420, 500, 300, 400), (500, 600, 400, 500)),
+    'no2': ((0, 100, 0, 50), (100, 200, 50, 100), (200, 700, 100, 150), (700, 1200, 150, 200), (1200, 2340, 200, 300), (2340, 3090, 300, 400), (3090, 3840, 400, 500)),
+    'o3': ((0, 160, 0, 50), (160, 200, 50, 100), (200, 300, 100, 150), (300, 400, 150, 200), (400, 800, 200, 300), (800, 1000, 300, 400), (1000, 1200, 400, 500)),
+    'so2': ((0, 150, 0, 50), (150, 500, 50, 100), (500, 650, 100, 150), (650, 800, 150, 200), (800, 1600, 200, 300), (1600, 2100, 300, 400), (2100, 2620, 400, 500)),
+    'co': ((0.0, 5.0, 0, 50), (5.0, 10.0, 50, 100), (10.0, 35.0, 100, 150), (35.0, 60.0, 150, 200), (60.0, 90.0, 200, 300), (90.0, 120.0, 300, 400), (120.0, 150.0, 400, 500)),
+}
+
+
+def _om_wmo_info(code, *, is_day: bool = True, precip_mm=None, is_daily: bool = False) -> tuple[str, str]:
+    cf = _finite_float(code)
+    if cf is None:
+        return '多云', ('101' if is_day else '151')
+    ci = int(cf)
+    # Open-Meteo daily code reflects the most severe hour; avoid labeling 0.1 mm trace drizzle as rain.
+    if is_daily and ci in (51, 53, 55, 61, 80) and precip_mm is not None:
+        pm = _finite_float(precip_mm)
+        if pm is not None:
+            if pm < 0.3:
+                return '多云', ('101' if is_day else '151')
+            if pm < 1.0:
+                return '零星小雨', '309'
+    txt, d_ic, n_ic = _OM_WMO_MAP.get(ci, ('多云', '101', '151'))
+    return txt, (d_ic if is_day else n_ic)
+
+
+def _om_wind_dir(deg) -> str:
+    d = _finite_float(deg)
+    if d is None:
+        return ''
+    return _OM_WIND_DIRS[round(d / 45.0) % 8]
+
+
+def _om_wind_scale(kmh) -> str:
+    v = _finite_float(kmh)
+    if v is None:
+        return ''
+    v = max(0.0, v)
+    lvl = next((i for i, top in enumerate(_OM_BEAUFORT) if v < top), 12)
+    return str(lvl)
+
+
+def _om_wind_pair(deg, kmh) -> tuple[str, str]:
+    sc = _om_wind_scale(kmh)
+    if sc == '0':
+        return '无风', '0'
+    return _om_wind_dir(deg), sc
+
+
+def _om_num_str(val, digits: int = 0, lim: int = 6) -> str:
+    if val is None or isinstance(val, bool):
+        return ''
+    f = _finite_float(val)
+    if f is None:
+        return ''
+    if digits <= 0:
+        iv = int(round(f))
+        return str(0 if iv == 0 else iv)[:lim]
+    rv = round(f, digits)
+    if rv == 0:
+        rv = 0.0
+    return f'{rv:.{digits}f}'[:lim]
+
+
+def _om_hhmm(iso_s) -> str:
+    m = re.search(r'T(\d{2}:\d{2})', str(iso_s or ''))
+    return m.group(1) if m else ''
+
+
+def _om_iaqi(val: float, bps) -> int:
+    if val <= 0:
+        return 0
+    for c_lo, c_hi, i_lo, i_hi in bps:
+        if val <= c_hi:
+            return int(round(((i_hi - i_lo) / (c_hi - c_lo)) * (val - c_lo) + i_lo))
+    return 500
+
+
+def _om_air_from_current(cur: dict | None) -> tuple[dict | None, dict | None]:
+    if not isinstance(cur, dict):
+        return None, None
+    specs = (
+        ('pm2_5', 'pm2p5', 'PM2.5', 'μg/m³', 1.0, False),
+        ('pm10', 'pm10', 'PM10', 'μg/m³', 1.0, False),
+        ('nitrogen_dioxide', 'no2', 'NO₂', 'μg/m³', 1.0, False),
+        ('ozone', 'o3', 'O₃', 'μg/m³', 1.0, False),
+        ('sulphur_dioxide', 'so2', 'SO₂', 'μg/m³', 1.0, False),
+        ('carbon_monoxide', 'co', 'CO', 'mg/m³', 0.001, True),
+    )
+    pols = []
+    iaqis = []
+    for om_k, code, lbl, unit, scale, is_co in specs:
+        raw_v = _finite_float(cur.get(om_k))
+        if raw_v is None:
+            continue
+        v = max(0.0, raw_v * scale)
+        v_str = f'{v:.1f}' if is_co else (str(int(round(v))) if abs(v - round(v)) < 0.05 else f'{v:.1f}')
+        pols.append({'code': code, 'name': lbl, 'value': v_str[:8], 'unit': unit})
+        bps = _HJ633_BP.get(code)
+        if bps:
+            iaqis.append((_om_iaqi(v, bps), lbl))
+    if not iaqis:
+        return None, None
+    max_aqi, pri_lbl = max(iaqis, key=lambda x: x[0])
+    if max_aqi <= 50:
+        cat, adv = '优', '空气质量令人满意，基本无空气污染，各类人群可正常活动。'
+    elif max_aqi <= 100:
+        cat, adv = '良', '空气质量可接受，极少数异常敏感人群应减少户外活动。'
+    elif max_aqi <= 150:
+        cat, adv = '轻度污染', '儿童、老年人及呼吸系统敏感人群应减少长时间高强度户外锻炼。'
+    elif max_aqi <= 200:
+        cat, adv = '中度污染', '敏感人群避免长时间户外运动，一般人群适量减少户外活动。'
+    elif max_aqi <= 300:
+        cat, adv = '重度污染', '儿童、老年人和病人应停留在室内，一般人群减少户外活动。'
+    else:
+        cat, adv = '严重污染', '空气污染严重，建议尽量留在室内并关闭门窗。'
+    aqi_s = str(max_aqi)
+    air_short = {'aqi': aqi_s, 'category': cat}
+    air_detail = {
+        'aqi': aqi_s,
+        'category': cat,
+        'primary': pri_lbl if max_aqi > 50 else '',
+        'effect': '',
+        'advice': adv,
+        'pollutants': pols,
+    }
+    return air_short, air_detail
+
+
+def _om_build_indices(temp_c, tmax_c, tmin_c, hum, wind_sc, uv_v, precip_mm, aqi_v) -> list[dict]:
+    """Derive concise daily life indices from Open-Meteo metrics so the detail page stays complete."""
+    def _f(v, d):
+        fv = _finite_float(v)
+        return d if fv is None else fv
+
+    t = _f(temp_c, 18.0)
+    hi = _f(tmax_c, t + 4.0)
+    lo = _f(tmin_c, t - 4.0)
+    h = _f(hum, 50.0)
+    ws = _f(wind_sc, 2.0)
+    uv = _f(uv_v, 3.0)
+    pr = _f(precip_mm, 0.0)
+    aq = _f(aqi_v, 40.0)
+
+    if t <= 0:
+        dress = ('寒冷', '气温低于冰点，建议穿羽绒服、厚棉衣等防寒冬装并注意保暖。')
+    elif t <= 10:
+        dress = ('较冷', '天气偏凉，建议穿大衣、毛衣、防风外套等保暖衣物。')
+    elif t <= 18:
+        dress = ('较舒适', '早晚温差明显，建议穿长袖衬衫配薄外套或针织衫。')
+    elif t <= 26:
+        dress = ('舒适', '温度宜人，建议穿长袖 T 恤、薄款休闲装即可。')
+    else:
+        dress = ('炎热', '天气较热，建议穿短袖、短裙等轻薄透气衣物并注意防暑。')
+
+    swing = hi - lo
+    if swing >= 12 or t <= 5 or (pr >= 2.0 and t <= 15):
+        cold = ('较易发', '昼夜温差较大或气温偏低，请注意及时添衣防止着凉感冒。')
+    elif swing >= 8:
+        cold = ('少发', '有一定温差，早晚外出可备一件薄外套。')
+    else:
+        cold = ('少发', '气温较平稳，各项气象条件不易诱发感冒。')
+
+    if pr >= 3.0 or aq > 150 or ws >= 6 or t <= -5 or t >= 35:
+        sport = ('较不宜', '受降水、风力、极端气温或空气质量影响，建议改在室内锻炼。')
+    elif pr >= 0.5 or aq > 100 or ws >= 4 or t <= 5 or t >= 30:
+        sport = ('较适宜', '可以适度进行户外锻炼，注意补充水分与防护。')
+    else:
+        sport = ('适宜', '天气和风力条件良好，非常适合户外散步、慢跑等运动。')
+
+    if uv < 3:
+        uv_i = ('最弱', '紫外线辐射很弱，无需特别防晒措施。')
+    elif uv < 5:
+        uv_i = ('弱', '紫外线较弱，长时间在户外可涂抹基础防晒霜。')
+    elif uv < 7:
+        uv_i = ('中等', '紫外线中等，外出建议戴遮阳帽或涂抹 SPF15+ 防晒霜。')
+    elif uv < 10:
+        uv_i = ('强', '紫外线较强，正午前后尽量减少直晒并做好防晒。')
+    else:
+        uv_i = ('很强', '紫外线极强，请避免烈日曝晒并做好全方位防晒防护。')
+
+    if 16 <= t <= 26 and 30 <= h <= 70 and pr < 1.0:
+        comf = ('舒适', '温度与湿度搭配宜人，体感清爽舒适。')
+    elif 10 <= t <= 30 and pr < 3.0:
+        comf = ('较舒适', '整体体感较为温和，适合日常起居出行。')
+    else:
+        comf = ('较不舒适', '体感偏冷、偏热或湿度偏高，外出注意调整着装。')
+
+    if pr >= 1.0:
+        wash = ('不宜', '预计有明显降水，洗车后容易再次弄脏，建议雨停后再洗。')
+    elif pr >= 0.3 or ws >= 5:
+        wash = ('较不宜', '可能有零星降水或较大风沙，洗车保持时间较短。')
+    else:
+        wash = ('适宜', '无明显降水且风力温和，适合洗车打蜡。')
+
+    return [
+        {'type': '3', 'name': '穿衣', 'category': dress[0], 'text': dress[1]},
+        {'type': '9', 'name': '感冒', 'category': cold[0], 'text': cold[1]},
+        {'type': '1', 'name': '运动', 'category': sport[0], 'text': sport[1]},
+        {'type': '5', 'name': '紫外线', 'category': uv_i[0], 'text': uv_i[1]},
+        {'type': '8', 'name': '舒适度', 'category': comf[0], 'text': comf[1]},
+        {'type': '2', 'name': '洗车', 'category': wash[0], 'text': wash[1]},
+    ]
+
+
 def _builtin_city_search(query: str, limit: int = 10) -> list[dict]:
-    q = (query or '').strip().lower()
+    q_raw = (query or '').strip()
+    q = q_raw.lower()
     if not q:
         return []
+    q_stem = _om_strip_city_suffix(q_raw).lower()
     out = []
     for name, adm2, adm1, py in _BUILTIN_CITY_CATALOG:
         hay = f'{name} {adm2} {adm1} {py}'.lower()
-        if q in hay:
-            out.append({
+        if q in hay or (q_stem and q_stem != q and q_stem in hay):
+            meta = _BUILTIN_CITY_META.get(name)
+            coord = _BUILTIN_CITY_COORDS.get(name)
+            item = {
                 'name': name,
                 'adm2': adm2,
                 'adm1': adm1,
                 'sub': _format_city_sub(name, adm2, adm1, '中国'),
-            })
+            }
+            if meta:
+                item['id'] = meta[0]
+            if coord:
+                item['tz'] = coord[2]
+            out.append(item)
             if len(out) >= limit:
                 break
     return out
@@ -1086,10 +1607,23 @@ class Weather:
         self.detail_locks = {}
         self.seq = 0
         self.detail_seq = 0
+        self.ttl = WEATHER_TTL
         self.last_force = 0.0
         self.cred_sig = None
         self.cfg_sig = None
         self.lock = asyncio.Lock()
+
+    def _cache_put_loc(self, key: str, entry: dict):
+        if key not in self.locs and len(self.locs) >= 24:
+            self.locs.pop(next(iter(self.locs)), None)
+        self.locs[key] = entry
+
+    def _cache_put_loc_id(self, loc_id: str, entry: dict):
+        if not loc_id:
+            return
+        if loc_id not in self.locs_by_id and len(self.locs_by_id) >= 48:
+            self.locs_by_id.pop(next(iter(self.locs_by_id)), None)
+        self.locs_by_id[loc_id] = entry
 
     def _sync_creds(self):
         hit, _ = _qw_jwt_prod_fast()
@@ -1097,11 +1631,13 @@ class Weather:
             with _QW_JWT_LOCK:
                 jwt_sig = None if _QW_JWT.get('sig') == 'absent' else _QW_JWT.get('sig')
                 jwt_ready = _QW_JWT.get('cfg') is not None
+                jwt_usable = bool(jwt_ready and time.time() >= 1700000000 and time.monotonic() >= float(_QW_JWT.get('reject_until') or 0.0))
         else:
             with _QW_JWT_LOCK:
                 jwt_ready = _qw_jwt_cfg() is not None
                 jwt_sig = _QW_JWT.get('sig')
-        cur = (*weather_credentials(), jwt_sig if jwt_ready else None)
+                jwt_usable = bool(jwt_ready and time.time() >= 1700000000 and time.monotonic() >= float(_QW_JWT.get('reject_until') or 0.0))
+        cur = (*weather_credentials(), jwt_sig if jwt_ready else None, jwt_usable)
         if self.cred_sig is not None and cur != self.cred_sig:
             if cur[0] != self.cred_sig[0]:
                 self.loc = None
@@ -1118,16 +1654,32 @@ class Weather:
                 slot['last_force'] = 0.0
             self.last_force = 0.0
         self.cred_sig = cur
+        cfg_now = load_config()
         cities_now = tuple(weather_cities())
-        if self.cfg_sig is not None and cities_now != self.cfg_sig:
+        ids_now = tuple(sorted((cfg_now.get('city_ids') or {}).items()))
+        cfg_cur = (cities_now, ids_now)
+        if self.cfg_sig is not None and cfg_cur != self.cfg_sig:
+            prev_cities, prev_ids_t = self.cfg_sig
             self.last_force = 0.0
             for slot in self.detail_map.values():
                 slot['last_force'] = 0.0
-            if not cities_now or not self.cfg_sig or cities_now[0] != self.cfg_sig[0]:
+            if not cities_now or not prev_cities or cities_now[0] != prev_cities[0]:
                 self.fetched = None
                 self.failed = None
                 self.failed_city = None
-        self.cfg_sig = cities_now
+            if ids_now != prev_ids_t:
+                prev_m, cur_m = dict(prev_ids_t), dict(ids_now)
+                for cname in set(prev_m) | set(cur_m):
+                    if prev_m.get(cname) != cur_m.get(cname):
+                        self.locs.pop(cname, None)
+                        if self.loc and self.loc.get('query') == cname:
+                            self.loc = None
+                            self.fetched = None
+                        sl = self.detail_map.get(cname)
+                        if sl is not None:
+                            sl['fetched'] = None
+                            sl['failed'] = None
+        self.cfg_sig = cfg_cur
 
     async def _get(self, session, host, key, path, params=None):
         await qweather_jwt_fast()
@@ -1137,7 +1689,7 @@ class Weather:
         core_path = path in ('/geo/v2/city/lookup', '/v7/weather/now', '/v7/weather/3d')
         for attempt in (0, 1):
             async with session.get(f'https://{host}{path}', params=params or {}, headers=hdrs,
-                                   timeout=aiohttp.ClientTimeout(total=12, sock_connect=6), allow_redirects=False) as r:
+                                   timeout=aiohttp.ClientTimeout(total=10, sock_connect=5), allow_redirects=False) as r:
                 if used_jwt and attempt == 0 and r.status in (401, 403):
                     if r.status == 401 or (core_path and bool(key)):
                         qweather_jwt_rejected()
@@ -1145,9 +1697,11 @@ class Weather:
                         raise ConnectionError(f'weather HTTP {r.status}')
                     hdrs, used_jwt = {'X-QW-Api-Key': key}, False
                     continue
-                raw = await _read_bounded(r.content, 512 * 1024)
-                if len(raw) > 512 * 1024 or r.status != 200:
+                if r.status != 200:
                     raise ConnectionError(f'weather HTTP {r.status}')
+                raw = await _read_bounded(r.content, 512 * 1024)
+                if len(raw) > 512 * 1024:
+                    raise ConnectionError('weather body too large')
                 data = json.loads(raw.decode('utf-8'))
                 code_s = str(data.get('code')) if isinstance(data, dict) and 'code' in data else ''
                 if used_jwt and attempt == 0 and code_s in ('401', '403'):
@@ -1156,6 +1710,8 @@ class Weather:
                     if key:
                         hdrs, used_jwt = {'X-QW-Api-Key': key}, False
                         continue
+                if path == '/geo/v2/city/lookup' and code_s in ('404', '204'):
+                    raise RuntimeError('city not found')
                 if not isinstance(data, dict) or (code_s and code_s != '200'):
                     raise ConnectionError(f"weather code {data.get('code') if isinstance(data, dict) else '?'}")
                 return data
@@ -1165,23 +1721,26 @@ class Weather:
         wanted_id = (loc_id or '').strip() if isinstance(loc_id, str) else ''
         if not wanted_id:
             wanted_id = str((load_config().get('city_ids') or {}).get(city) or '').strip()
+        if wanted_id.startswith('OM'):
+            wanted_id = ''
         cached = self.locs_by_id.get(wanted_id) if wanted_id else None
-        if cached and cached.get('name') != city and cached.get('query') != city:
+        if cached and (str(cached.get('id') or '').startswith('OM') or (cached.get('name') != city and cached.get('query') != city)):
             cached = None
+        if cached:
+            cached = dict(cached, query=city)
+            self._cache_put_loc(city, cached)
         if not cached:
             cand = self.locs.get(city)
-            if cand and (not wanted_id or cand.get('id') == wanted_id):
+            if cand and not str(cand.get('id') or '').startswith('OM') and (not wanted_id or cand.get('id') == wanted_id):
                 cached = cand
-        if not cached and self.loc and self.loc.get('query') == city:
+        if not cached and self.loc and self.loc.get('query') == city and not str(self.loc.get('id') or '').startswith('OM'):
             if not wanted_id or self.loc.get('id') == wanted_id:
                 cached = self.loc
-                if len(self.locs) >= 24:
-                    self.locs.clear()
-                self.locs[city] = cached
+                self._cache_put_loc(city, cached)
         if not cached:
             first = None
             if wanted_id:
-                with contextlib.suppress(ConnectionError, RuntimeError):
+                with contextlib.suppress(RuntimeError):
                     geo = await self._get(session, host, key, '/geo/v2/city/lookup', {'location': wanted_id, 'number': 1, 'lang': 'zh'})
                     first = (geo.get('location') or [None])[0]
                     if not isinstance(first, dict) or not first.get('id'):
@@ -1203,13 +1762,209 @@ class Weather:
                 'lat': first.get('lat'),
                 'lon': first.get('lon'),
             }
-            if len(self.locs) >= 24:
-                self.locs.clear()
-            self.locs[city] = cached
-            if len(self.locs_by_id) >= 48:
-                self.locs_by_id.clear()
-            self.locs_by_id[resolved_id] = cached
+            self._cache_put_loc(city, cached)
+            self._cache_put_loc_id(resolved_id, cached)
         return cached
+
+    async def _om_get_json(self, session, url: str, params: dict, *, max_bytes: int = 512 * 1024, timeout_s: int = 10) -> dict:
+        if session is None:
+            raise ConnectionError('open-meteo session unavailable')
+        prx = _om_local_proxy(url)
+        prx_list = (None, prx) if prx else (None,)
+        last_exc: Exception | None = None
+        for idx, cand_p in enumerate(prx_list):
+            try:
+                kw = {'params': params, 'timeout': aiohttp.ClientTimeout(total=timeout_s, sock_connect=5), 'allow_redirects': False}
+                if cand_p:
+                    kw['proxy'] = cand_p
+                async with session.get(url, **kw) as r:
+                    if r.status != 200:
+                        raise ConnectionError(f'open-meteo HTTP {r.status}')
+                    raw = await _read_bounded(r.content, max_bytes)
+                    if len(raw) > max_bytes:
+                        raise ConnectionError('open-meteo body too large')
+                    data = json.loads(raw.decode('utf-8'))
+                    if not isinstance(data, dict) or data.get('error') is True:
+                        raise ConnectionError('open-meteo invalid payload')
+                    return data
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(prx_list):
+                    continue
+                raise
+        raise last_exc or ConnectionError('open-meteo failed')
+
+    def _om_entry_from_raw(self, loc: dict, query_name: str = '') -> tuple[dict, dict] | None:
+        lat_f = _finite_float(loc.get('latitude'))
+        lon_f = _finite_float(loc.get('longitude'))
+        name = str(loc.get('name') or '').strip()[:_CITY_NAME_MAX]
+        if not name or lat_f is None or lon_f is None:
+            return None
+        raw_id = loc.get('id')
+        loc_id = f'OM{raw_id}' if raw_id is not None and str(raw_id).isdigit() else ''
+        adm1 = str(loc.get('admin1') or '').strip()[:_CITY_NAME_MAX]
+        adm2 = str(loc.get('admin2') or '').strip()[:_CITY_NAME_MAX]
+        country = str(loc.get('country') or '').strip()[:30]
+        tz_s = _clean_geo_tz(loc.get('timezone'))
+        loc_entry = {
+            'query': query_name or name,
+            'id': loc_id,
+            'name': name,
+            'adm1': adm1,
+            'adm2': adm2,
+            'country': country,
+            'tz': tz_s,
+            'lat': str(lat_f),
+            'lon': str(lon_f),
+        }
+        item = {
+            'id': loc_id,
+            'name': name,
+            'adm2': adm2,
+            'adm1': adm1,
+            'country': country,
+            'tz': tz_s,
+            'sub': _format_city_sub(name, adm2, adm1, country),
+        }
+        return item, loc_entry
+
+    async def _om_search_raw(self, session, query: str, limit: int = 10) -> tuple[list[dict], list[dict]]:
+        q = (query or '').strip()[:_CITY_NAME_MAX]
+        if not q or session is None:
+            return [], []
+        results = []
+        for cand_q in _om_query_candidates(q):
+            data = await self._om_get_json(
+                session,
+                OM_GEO_URL,
+                {'name': cand_q, 'count': 12, 'language': 'zh', 'format': 'json'},
+                max_bytes=256 * 1024,
+                timeout_s=7,
+            )
+            raw_res = [r for r in (data.get('results') or []) if isinstance(r, dict) and r.get('name') and _finite_float(r.get('latitude')) is not None and _finite_float(r.get('longitude')) is not None]
+            if raw_res:
+                results = raw_res
+                break
+        if not results:
+            return [], []
+        # Filter out airports/stations unless nothing else matched
+        settlements = [r for r in results if str(r.get('feature_code') or '').upper() not in _OM_SKIP_FEATURE_CODES]
+        if settlements:
+            results = settlements
+        has_cjk = any('\u4e00' <= ch <= '\u9fff' for ch in q)
+        q_stem = _om_strip_city_suffix(q)
+
+        def _rank_key(r: dict):
+            nm = str(r.get('name') or '').strip()
+            exact = 1 if (nm == q or nm == q_stem) else 0
+            cc = str(r.get('country_code') or '').upper()
+            cn_pref = 1 if (has_cjk and cc in ('CN', 'HK', 'MO', 'TW')) else 0
+            fc_rank = _OM_SETTLEMENT_RANK.get(str(r.get('feature_code') or '').upper(), 0)
+            pop = int(_finite_float(r.get('population')) or 0)
+            return (exact, cn_pref, fc_rank, pop)
+
+        results.sort(key=_rank_key, reverse=True)
+        seen = set()
+        items = []
+        entries = []
+        for loc in results:
+            parsed = self._om_entry_from_raw(loc)
+            if parsed is None:
+                continue
+            item, loc_entry = parsed
+            dedup_k = (item['name'], item['adm2'], item['adm1'], item['country'])
+            if dedup_k in seen:
+                continue
+            seen.add(dedup_k)
+            if loc_entry['id']:
+                self._cache_put_loc_id(loc_entry['id'], loc_entry)
+            if loc_entry['name'] not in self.locs:
+                self._cache_put_loc(loc_entry['name'], loc_entry)
+            items.append(item)
+            entries.append(loc_entry)
+            if len(items) >= limit:
+                break
+        return items, entries
+
+    async def _om_search_cities(self, session, query: str, limit: int = 10) -> list[dict]:
+        items, _ = await self._om_search_raw(session, query, limit=limit)
+        return items
+
+    async def _om_ensure_loc(self, session, city: str, loc_id=None) -> dict:
+        c = (city or '').strip()[:_CITY_NAME_MAX]
+        if not c:
+            raise RuntimeError('city not found')
+        wanted_id = (loc_id or '').strip() if isinstance(loc_id, str) else ''
+        if not wanted_id:
+            wanted_id = str((load_config().get('city_ids') or {}).get(c) or '').strip()
+
+        def _has_coords(obj) -> bool:
+            return isinstance(obj, dict) and _finite_float(obj.get('lat')) is not None and _finite_float(obj.get('lon')) is not None
+
+        # Reuse cached location carrying valid coordinates (either OM or QWeather)
+        cached = self.locs_by_id.get(wanted_id) if wanted_id else None
+        if _has_coords(cached) and (cached.get('name') == c or cached.get('query') == c):
+            out_e = dict(cached, query=c)
+            self._cache_put_loc(c, out_e)
+            return out_e
+        cand = self.locs.get(c)
+        if _has_coords(cand) and (not wanted_id or not wanted_id.startswith('OM') or cand.get('id') == wanted_id):
+            return cand
+        if _has_coords(self.loc) and self.loc.get('query') == c:
+            if not wanted_id or not wanted_id.startswith('OM') or self.loc.get('id') == wanted_id:
+                return self.loc
+
+        # Built-in 94 Chinese cities carry verified coordinates: zero-latency direct weather fetch!
+        base_c = c if c in _BUILTIN_CITY_COORDS else _om_strip_city_suffix(c)
+        if base_c in _BUILTIN_CITY_COORDS and (not wanted_id or wanted_id.startswith('OMCN') or not wanted_id.startswith('OM')):
+            lat, lon, tz_s = _BUILTIN_CITY_COORDS[base_c]
+            om_id, adm2, adm1 = _BUILTIN_CITY_META.get(base_c, ('', base_c, ''))
+            entry = {
+                'query': c,
+                'id': om_id,
+                'name': base_c,
+                'adm1': adm1,
+                'adm2': adm2,
+                'country': '中国',
+                'tz': tz_s,
+                'lat': str(lat),
+                'lon': str(lon),
+            }
+            self._cache_put_loc(c, entry)
+            if om_id:
+                self._cache_put_loc_id(om_id, entry)
+            return entry
+
+        # Direct Open-Meteo ID lookup (/v1/get?id=...) preserves exact homonymous city after reboot
+        if wanted_id.startswith('OM') and wanted_id[2:].isdigit() and session is not None:
+            with contextlib.suppress(Exception):
+                raw_obj = await self._om_get_json(
+                    session,
+                    OM_GEO_GET_URL,
+                    {'id': wanted_id[2:], 'language': 'zh'},
+                    max_bytes=64 * 1024,
+                    timeout_s=6,
+                )
+                parsed = self._om_entry_from_raw(raw_obj, query_name=c)
+                if parsed is not None:
+                    _, entry = parsed
+                    self._cache_put_loc(c, entry)
+                    self._cache_put_loc_id(entry['id'], entry)
+                    return entry
+
+        items, entries = await self._om_search_raw(session, c, limit=10)
+        if not entries:
+            raise RuntimeError('city not found')
+        pick_e = None
+        if wanted_id and wanted_id.startswith('OM'):
+            pick_e = next((e for e in entries if e.get('id') == wanted_id), None)
+        if pick_e is None:
+            pick_e = next((e for e in entries if e.get('name') == c), entries[0])
+        entry = dict(pick_e, query=c)
+        self._cache_put_loc(c, entry)
+        if entry.get('id'):
+            self._cache_put_loc_id(entry['id'], entry)
+        return entry
 
     async def search_cities_ex(self, session, query: str) -> tuple[list[dict], str, str]:
         q = (query or '').strip()[:_CITY_NAME_MAX]
@@ -1219,14 +1974,34 @@ class Weather:
         await qweather_jwt_fast()
         hdrs, used_jwt = qweather_headers(key)  # 2026-11-30 Claude
         if not host or not hdrs:
-            return _builtin_city_search(q), 'builtin', 'unconfigured'
+            if session is None:
+                return _builtin_city_search(q), 'builtin', 'unconfigured'
+            bi_hits = _builtin_city_search(q, limit=10)
+            try:
+                om_items = await self._om_search_cities(session, q, limit=10)
+                if bi_hits and om_items:
+                    # Keep built-in Chinese/pinyin hits ahead of foreign Open-Meteo collisions (e.g. bj/sz/gz/hz)
+                    seen_names = {it['name'] for it in bi_hits}
+                    merged = list(bi_hits)
+                    for it in om_items:
+                        if it['name'] not in seen_names or it.get('country') not in ('中国', ''):
+                            merged.append(it)
+                            seen_names.add(it['name'])
+                        if len(merged) >= 10:
+                            break
+                    return merged, 'open_meteo', ''
+                if om_items:
+                    return om_items, 'open_meteo', ''
+                return (bi_hits, 'builtin', 'fallback') if bi_hits else ([], 'open_meteo', 'not_found')
+            except Exception:
+                return bi_hits, 'builtin', 'error'
         try:
             for attempt in (0, 1):
                 async with session.get(
                     f'https://{host}/geo/v2/city/lookup',
                     params={'location': q, 'number': 12, 'lang': 'zh'},
                     headers=hdrs,
-                    timeout=aiohttp.ClientTimeout(total=6, sock_connect=4),
+                    timeout=aiohttp.ClientTimeout(total=4.5, sock_connect=3.5),
                     allow_redirects=False,
                 ) as r:
                     if used_jwt and attempt == 0 and r.status in (401, 403):
@@ -1273,13 +2048,9 @@ class Weather:
                                     'lat': loc.get('lat'),
                                     'lon': loc.get('lon'),
                                 }
-                                if len(self.locs_by_id) >= 48:
-                                    self.locs_by_id.clear()
-                                self.locs_by_id[loc_id] = loc_entry
+                                self._cache_put_loc_id(loc_id, loc_entry)
                                 if name not in self.locs:
-                                    if len(self.locs) >= 24:
-                                        self.locs.clear()
-                                    self.locs[name] = loc_entry
+                                    self._cache_put_loc(name, loc_entry)
                                 items.append({
                                     'id': loc_id,
                                     'name': name,
@@ -1298,6 +2069,11 @@ class Weather:
                     break
         except Exception:
             pass
+        if session is not None:
+            with contextlib.suppress(Exception):
+                om_items = await self._om_search_cities(session, q, limit=10)
+                if om_items:
+                    return om_items, 'open_meteo', 'fallback'
         return _builtin_city_search(q), 'builtin', 'error'
 
     async def search_cities(self, session, query: str) -> list[dict]:
@@ -1313,26 +2089,31 @@ class Weather:
         allow_force = bool(force and (self.last_force == 0.0 or now - self.last_force >= 20.0))
         d, s = self.data, self.seq
         if not allow_force:
-            if same_city and d and self.fetched is not None and now - self.fetched < WEATHER_TTL:
+            if same_city and d and self.fetched is not None and now - self.fetched < self.ttl:
                 return d, s
             if failed_same and self.failed is not None and now - self.failed < WEATHER_RETRY:
                 return (d, s) if (d and same_city) else (_WEATHER_UNAVAILABLE, 0)
         async with self.lock:
+            self._sync_creds()
             now = time.monotonic()
             city = load_config()['city']
             same_city = bool(self.loc and self.loc.get('query') == city)
             failed_same = self.failed_city == city
             allow_force = bool(force and (self.last_force == 0.0 or now - self.last_force >= 20.0))
             if not allow_force:
-                if same_city and self.data and self.fetched is not None and now - self.fetched < WEATHER_TTL:
+                if same_city and self.data and self.fetched is not None and now - self.fetched < self.ttl:
                     return self.data, self.seq
                 if failed_same and self.failed is not None and now - self.failed < WEATHER_RETRY:
                     return (self.data, self.seq) if (self.data and same_city) else (_WEATHER_UNAVAILABLE, 0)
             else:
                 self.last_force = now
+            sig_before = self.cred_sig
             try:
-                self.data = await self._fetch(session)
-                self.fetched = time.monotonic()
+                fetched_data = await self._fetch(session, city=city)
+                self._sync_creds()
+                self.data = fetched_data
+                self.fetched = time.monotonic() if self.cred_sig == sig_before else None
+                self.ttl = WEATHER_FALLBACK_TTL if (self.data or {}).get('source') == 'open_meteo_fallback' else WEATHER_TTL
                 self.failed = None
                 self.failed_city = None
                 self.seq += 1
@@ -1354,8 +2135,13 @@ class Weather:
         slot = self.detail_map.get(city)
         if slot is None:
             if len(self.detail_map) >= 12:
-                for k in list(self.detail_map.keys()):
-                    lk = self.detail_locks.get(k)
+                home_c = get_config_city()
+                pinned = set(weather_cities())
+                pinned.add(home_c)
+                # Prefer evicting voice-only cities first; never evict home_city or locked slots
+                order = [k for k in self.detail_map if k not in pinned] + [k for k in self.detail_map if k in pinned and k != home_c]
+                for k in order:
+                    lk = self.lock if k == home_c else self.detail_locks.get(k)
                     if lk is None or not lk.locked():
                         self.detail_map.pop(k, None)
                         self.detail_locks.pop(k, None)
@@ -1381,6 +2167,7 @@ class Weather:
                 return (slot['data'], slot['seq']) if slot['data'] else (_WEATHER_UNAVAILABLE, 0)
         lk = self.lock if is_home else self.detail_locks.setdefault(target, asyncio.Lock())
         async with lk:
+            self._sync_creds()
             now = time.monotonic()
             slot = self._slot(target)
             lf = self.last_force if is_home else slot['last_force']
@@ -1394,29 +2181,35 @@ class Weather:
                 slot['last_force'] = now
                 if is_home:
                     self.last_force = now
+            sig_before = self.cred_sig
             try:
                 base, det = await self._fetch_detail(session, city=target)
+                self._sync_creds()
                 h24_missing = not det.get('hourly')
                 if h24_missing:
                     # 2026-12-03 Claude：逐小时预报这次没取到：先沿用上次的，5 分钟后再取（原来空着缓存 15 分钟）
                     det['hourly'], det['hourly_at'] = _carry_hourly(slot['data'], det.get('updated') or time.time())
                 t_mono = time.monotonic()
                 slot['data'] = det
-                slot['fetched'] = t_mono
-                slot['ttl'] = WEATHER_H24_RETRY if h24_missing else WEATHER_TTL
+                slot['fetched'] = t_mono if self.cred_sig == sig_before else None
+                slot['ttl'] = min(
+                    WEATHER_H24_RETRY if h24_missing else WEATHER_TTL,
+                    WEATHER_FALLBACK_TTL if det.get('source') == 'open_meteo_fallback' else WEATHER_TTL,
+                )
                 slot['failed'] = None
-                slot['seq'] += 1
+                self.detail_seq += 1
+                slot['seq'] = self.detail_seq
                 if is_home and load_config()['city'] == target:
                     self.loc = self.locs.get(target)
                     self.data = base
-                    self.fetched = t_mono
+                    self.fetched = t_mono if self.cred_sig == sig_before else None
+                    self.ttl = WEATHER_FALLBACK_TTL if base.get('source') == 'open_meteo_fallback' else WEATHER_TTL
                     self.failed = None
                     self.failed_city = None
                     self.seq += 1
                     self.detail = det
-                    self.detail_fetched = t_mono
+                    self.detail_fetched = t_mono if self.cred_sig == sig_before else None
                     self.detail_failed = None
-                    self.detail_seq = slot['seq']
             except Exception as exc:
                 slot['failed'] = time.monotonic()
                 if is_home and load_config()['city'] == target:
@@ -1424,12 +2217,325 @@ class Weather:
                 LOG.warning('weather detail refresh failed (%s): %s', target, type(exc).__name__)
             return (slot['data'], slot['seq']) if slot['data'] else (_WEATHER_UNAVAILABLE, 0)
 
-    async def _fetch(self, session):
+    async def _fetch_open_meteo(self, session, city=None, *, fallback: bool = False):
+        city = (city or get_config_city()).strip()
+        loc = await self._om_ensure_loc(session, city)
+        lat, lon = float(loc['lat']), float(loc['lon'])
+        fc_params = {
+            'latitude': f'{lat:.4f}',
+            'longitude': f'{lon:.4f}',
+            'timezone': 'auto',
+            'forecast_days': 3,
+            'current': 'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m,wind_direction_10m',
+            'daily': 'weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_sum',
+        }
+        air_params = {
+            'latitude': f'{lat:.4f}',
+            'longitude': f'{lon:.4f}',
+            'timezone': 'auto',
+            'current': 'pm2_5,pm10,nitrogen_dioxide,ozone,sulphur_dioxide,carbon_monoxide',
+        }
+        fc_r, air_r = await asyncio.gather(
+            self._om_get_json(session, OM_FORECAST_URL, fc_params),
+            self._om_get_json(session, OM_AIR_URL, air_params),
+            return_exceptions=True,
+        )
+        if isinstance(fc_r, Exception) or not isinstance(fc_r, dict):
+            raise fc_r if isinstance(fc_r, Exception) else ConnectionError('open-meteo forecast failed')
+        tz_s = _clean_geo_tz(fc_r.get('timezone')) or loc.get('tz', '')
+        if tz_s and not loc.get('tz'):
+            loc = dict(loc, tz=tz_s)
+            self._cache_put_loc(city, loc)
+            if loc.get('id'):
+                self._cache_put_loc_id(loc['id'], loc)
+        cur = fc_r.get('current') or {}
+        if not isinstance(cur, dict) or _finite_float(cur.get('temperature_2m')) is None:
+            raise ConnectionError('open-meteo missing current')
+        is_day = True if cur.get('is_day') is None else bool(cur.get('is_day'))
+        now_txt, now_ic = _om_wmo_info(cur.get('weather_code'), is_day=is_day)
+        now_w_dir, now_w_sc = _om_wind_pair(cur.get('wind_direction_10m'), cur.get('wind_speed_10m'))
+        d_obj = fc_r.get('daily') or {}
+        d_dates = d_obj.get('time') or []
+        d_codes = d_obj.get('weather_code') or []
+        d_max = d_obj.get('temperature_2m_max') or []
+        d_min = d_obj.get('temperature_2m_min') or []
+        d_rise = d_obj.get('sunrise') or []
+        d_set = d_obj.get('sunset') or []
+        d_pr = d_obj.get('precipitation_sum') or []
+        daily = []
+        for i in range(min(3, len(d_dates))):
+            pm = d_pr[i] if i < len(d_pr) else None
+            cd = d_codes[i] if i < len(d_codes) else None
+            dt_txt, dt_ic = _om_wmo_info(cd, is_day=True, precip_mm=pm, is_daily=True)
+            nt_txt, nt_ic = _om_wmo_info(cd, is_day=False, precip_mm=pm, is_daily=True)
+            daily.append({
+                'date': str(d_dates[i])[:12],
+                'max': _om_num_str(d_max[i] if i < len(d_max) else None, 0, 4),
+                'min': _om_num_str(d_min[i] if i < len(d_min) else None, 0, 4),
+                'text': dt_txt[:12],
+                'icon': dt_ic,
+                'text_night': nt_txt[:12],
+                'icon_night': nt_ic,
+                'sunrise': _om_hhmm(d_rise[i] if i < len(d_rise) else ''),
+                'sunset': _om_hhmm(d_set[i] if i < len(d_set) else ''),
+            })
+        air_cur = (air_r.get('current') if isinstance(air_r, dict) else None) if not isinstance(air_r, Exception) else None
+        air_short, _ = _om_air_from_current(air_cur)
+        self.loc = loc
+        self._cache_put_loc(city, loc)
+        return {
+            'ok': True,
+            'source': 'open_meteo_fallback' if fallback else 'open_meteo',
+            'city': loc['name'],
+            'tz': tz_s,
+            'cities': weather_cities(),
+            'updated': int(time.time()),
+            'now': {
+                'temp': _om_num_str(cur.get('temperature_2m'), 0, 4),
+                'feels': _om_num_str(cur.get('apparent_temperature'), 0, 4),
+                'text': now_txt[:12],
+                'icon': now_ic,
+                'humidity': _om_num_str(cur.get('relative_humidity_2m'), 0, 4),
+                'wind_dir': now_w_dir,
+                'wind_scale': now_w_sc,
+            },
+            'daily': daily,
+            'air': air_short,
+        }
+
+    async def _fetch_detail_open_meteo(self, session, city=None, *, fallback: bool = False):
+        target = (city or get_config_city()).strip()
+        loc = await self._om_ensure_loc(session, target)
+        lat, lon = float(loc['lat']), float(loc['lon'])
+        fc_params = {
+            'latitude': f'{lat:.4f}',
+            'longitude': f'{lon:.4f}',
+            'timezone': 'auto',
+            'forecast_days': 7,
+            'forecast_hours': 24,
+            'current': 'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,dew_point_2m,visibility',
+            'hourly': 'temperature_2m,weather_code,precipitation_probability,wind_speed_10m,wind_direction_10m,is_day',
+            'daily': 'weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,wind_speed_10m_max,wind_direction_10m_dominant',
+        }
+        air_params = {
+            'latitude': f'{lat:.4f}',
+            'longitude': f'{lon:.4f}',
+            'timezone': 'auto',
+            'current': 'pm2_5,pm10,nitrogen_dioxide,ozone,sulphur_dioxide,carbon_monoxide',
+        }
+        fc_r, air_r = await asyncio.gather(
+            self._om_get_json(session, OM_FORECAST_URL, fc_params),
+            self._om_get_json(session, OM_AIR_URL, air_params),
+            return_exceptions=True,
+        )
+        if isinstance(fc_r, Exception) or not isinstance(fc_r, dict):
+            raise fc_r if isinstance(fc_r, Exception) else ConnectionError('open-meteo detail failed')
+        tz_s = _clean_geo_tz(fc_r.get('timezone')) or loc.get('tz', '')
+        if tz_s and not loc.get('tz'):
+            loc = dict(loc, tz=tz_s)
+        self._cache_put_loc(target, loc)
+        if loc.get('id'):
+            self._cache_put_loc_id(loc['id'], loc)
+        city_zi = None
+        if tz_s:
+            with contextlib.suppress(Exception):
+                city_zi = ZoneInfo(tz_s)
+        if city_zi is None:
+            off_s = _finite_float(fc_r.get('utc_offset_seconds'))
+            if off_s is not None and -50400 <= off_s <= 50400:
+                city_zi = dt.timezone(dt.timedelta(seconds=int(off_s)))
+
+        cur = fc_r.get('current') or {}
+        if not isinstance(cur, dict) or _finite_float(cur.get('temperature_2m')) is None:
+            raise ConnectionError('open-meteo missing current')
+        is_day = True if cur.get('is_day') is None else bool(cur.get('is_day'))
+        now_txt, now_ic = _om_wmo_info(cur.get('weather_code'), is_day=is_day)
+        now_w_dir, now_w_sc = _om_wind_pair(cur.get('wind_direction_10m'), cur.get('wind_speed_10m'))
+        vis_f = _finite_float(cur.get('visibility'))
+        vis_s = ''
+        if vis_f is not None:
+            v_km = max(0.0, vis_f / 1000.0)
+            vis_s = f'{v_km:.1f}' if v_km < 10.0 else str(int(round(v_km)))
+
+        d_obj = fc_r.get('daily') or {}
+        d_dates = d_obj.get('time') or []
+        d_codes = d_obj.get('weather_code') or []
+        d_max = d_obj.get('temperature_2m_max') or []
+        d_min = d_obj.get('temperature_2m_min') or []
+        d_rise = d_obj.get('sunrise') or []
+        d_set = d_obj.get('sunset') or []
+        d_uv = d_obj.get('uv_index_max') or []
+        d_pr = d_obj.get('precipitation_sum') or []
+        d_ws = d_obj.get('wind_speed_10m_max') or []
+        d_wd = d_obj.get('wind_direction_10m_dominant') or []
+        daily7 = []
+        for i in range(min(7, len(d_dates))):
+            pm = d_pr[i] if i < len(d_pr) else None
+            cd = d_codes[i] if i < len(d_codes) else None
+            dt_txt, dt_ic = _om_wmo_info(cd, is_day=True, precip_mm=pm, is_daily=True)
+            nt_txt, nt_ic = _om_wmo_info(cd, is_day=False, precip_mm=pm, is_daily=True)
+            wd_s, ws_s = _om_wind_pair(d_wd[i] if i < len(d_wd) else None, d_ws[i] if i < len(d_ws) else None)
+            daily7.append({
+                'date': str(d_dates[i])[:12],
+                'max': _om_num_str(d_max[i] if i < len(d_max) else None, 0, 5),
+                'min': _om_num_str(d_min[i] if i < len(d_min) else None, 0, 5),
+                'text': dt_txt[:14],
+                'icon': dt_ic,
+                'text_night': nt_txt[:14],
+                'icon_night': nt_ic,
+                'sunrise': _om_hhmm(d_rise[i] if i < len(d_rise) else ''),
+                'sunset': _om_hhmm(d_set[i] if i < len(d_set) else ''),
+                'moonrise': '',
+                'moonset': '',
+                'moon_phase': '',
+                'uv': _om_num_str(d_uv[i] if i < len(d_uv) else None, 0, 4),
+                'humidity': _om_num_str(cur.get('relative_humidity_2m'), 0, 4) if i == 0 else '',
+                'vis': vis_s if i == 0 else '',
+                'precip': _om_num_str(pm, 1, 6),
+                'wind_dir': wd_s,
+                'wind_scale': ws_s,
+                'wind_dir_night': wd_s,
+                'wind_scale_night': ws_s,
+            })
+
+        h_obj = fc_r.get('hourly') or {}
+        h_times = h_obj.get('time') or []
+        h_temps = h_obj.get('temperature_2m') or []
+        h_codes = h_obj.get('weather_code') or []
+        h_pops = h_obj.get('precipitation_probability') or []
+        h_ws = h_obj.get('wind_speed_10m') or []
+        h_wd = h_obj.get('wind_direction_10m') or []
+        h_day = h_obj.get('is_day') or []
+        cur_hour_key = str(cur.get('time') or '')[:13]
+        start_i = 0
+        if len(h_times) > 24 and cur_hour_key:
+            for idx_h, ht in enumerate(h_times):
+                if str(ht)[:13] >= cur_hour_key:
+                    start_i = idx_h
+                    break
+        hourly = []
+        for i in range(start_i, min(len(h_times), start_i + 24)):
+            fxt = str(h_times[i] or '')
+            hm = _om_hhmm(fxt)
+            h_is_day = bool(h_day[i]) if i < len(h_day) and h_day[i] is not None else (6 <= int(hm[:2] or '12') < 19)
+            htxt, hic = _om_wmo_info(h_codes[i] if i < len(h_codes) else None, is_day=h_is_day)
+            hw_dir, hw_sc = _om_wind_pair(h_wd[i] if i < len(h_wd) else None, h_ws[i] if i < len(h_ws) else None)
+            item_h = {
+                'time': hm or fxt[:5],
+                'temp': _om_num_str(h_temps[i] if i < len(h_temps) else None, 0, 5),
+                'icon': hic,
+                'text': htxt[:12],
+                'pop': _om_num_str(h_pops[i] if i < len(h_pops) else 0, 0, 4),
+                'wind_dir': hw_dir,
+                'wind_scale': hw_sc,
+            }
+            with contextlib.suppress(ValueError, TypeError):
+                if fxt:
+                    parsed_dt = dt.datetime.fromisoformat(fxt)
+                    if parsed_dt.tzinfo is None:
+                        if city_zi is not None:
+                            parsed_dt = parsed_dt.replace(tzinfo=city_zi)
+                            item_h['ts'] = int(parsed_dt.timestamp())
+                    else:
+                        item_h['ts'] = int(parsed_dt.timestamp())
+            hourly.append(item_h)
+
+        air_cur = (air_r.get('current') if isinstance(air_r, dict) else None) if not isinstance(air_r, Exception) else None
+        air_short, air_detail = _om_air_from_current(air_cur)
+        d0 = daily7[0] if daily7 else {}
+        indices = _om_build_indices(
+            cur.get('temperature_2m'),
+            d_max[0] if d_max else None,
+            d_min[0] if d_min else None,
+            cur.get('relative_humidity_2m'),
+            now_w_sc,
+            d_uv[0] if d_uv else None,
+            d_pr[0] if d_pr else cur.get('precipitation'),
+            (air_short or {}).get('aqi'),
+        )
+        ts = int(time.time())
+        src_tag = 'open_meteo_fallback' if fallback else 'open_meteo'
+        obs_hm = _om_hhmm(cur.get('time'))
+        base = {
+            'ok': True,
+            'source': src_tag,
+            'city': loc['name'],
+            'cities': weather_cities(),
+            'tz': tz_s,
+            'updated': ts,
+            'now': {
+                'temp': _om_num_str(cur.get('temperature_2m'), 0, 4),
+                'feels': _om_num_str(cur.get('apparent_temperature'), 0, 4),
+                'text': now_txt[:12],
+                'icon': now_ic,
+                'humidity': _om_num_str(cur.get('relative_humidity_2m'), 0, 4),
+                'wind_dir': now_w_dir,
+                'wind_scale': now_w_sc,
+            },
+            'daily': [
+                {
+                    'date': d['date'], 'max': d['max'][:4], 'min': d['min'][:4],
+                    'text': d['text'][:12], 'icon': d['icon'],
+                    'text_night': d['text_night'][:12], 'icon_night': d['icon_night'],
+                    'sunrise': d['sunrise'], 'sunset': d['sunset'],
+                } for d in daily7[:3]
+            ],
+            'air': air_short,
+        }
+        det = {
+            'ok': True,
+            'source': src_tag,
+            'city': loc['name'],
+            'cities': weather_cities(),
+            'adm1': loc.get('adm1', ''),
+            'adm2': loc.get('adm2', ''),
+            'lat': f'{lat:.2f}',
+            'lon': f'{lon:.2f}',
+            'tz': tz_s,
+            'updated': ts,
+            'obs_hm': obs_hm,
+            'now': {
+                'temp': _om_num_str(cur.get('temperature_2m'), 0, 5),
+                'feels': _om_num_str(cur.get('apparent_temperature'), 0, 5),
+                'text': now_txt[:14],
+                'icon': now_ic,
+                'humidity': _om_num_str(cur.get('relative_humidity_2m'), 0, 4),
+                'wind_dir': now_w_dir,
+                'wind_scale': now_w_sc,
+                'wind_speed': _om_num_str(cur.get('wind_speed_10m'), 0, 6),
+                'pressure': _om_num_str(cur.get('surface_pressure'), 0, 6),
+                'vis': vis_s,
+                'precip': _om_num_str(cur.get('precipitation'), 1, 6) or (d0.get('precip') or '0.0'),
+                'cloud': _om_num_str(cur.get('cloud_cover'), 0, 4),
+                'dew': _om_num_str(cur.get('dew_point_2m'), 0, 5),
+            },
+            'hourly': hourly,
+            'hourly_at': ts if hourly else 0,
+            'daily': daily7,
+            'air': air_detail,
+            'indices': indices,
+            'alerts': [],
+        }
+        return base, det
+
+    async def _fetch(self, session, city=None):
         host, key = weather_credentials()
         has_jwt = await qweather_jwt_fast()
+        jwt_cfg = bool(has_jwt) or _qw_jwt_configured()
         if not host or (not key and not has_jwt):
+            if session is not None:
+                return await self._fetch_open_meteo(session, city=city, fallback=bool(host and jwt_cfg))
             raise RuntimeError('weather not configured')
-        city = get_config_city()
+        try:
+            return await self._fetch_qweather(session, host, key, city=city)
+        except Exception as exc:
+            if session is not None:
+                LOG.warning('qweather summary failed (%s), falling back to Open-Meteo', type(exc).__name__)
+                return await self._fetch_open_meteo(session, city=city, fallback=True)
+            raise
+
+    async def _fetch_qweather(self, session, host, key, city=None):
+        city = (city or get_config_city()).strip()
         loc = await self._ensure_loc(session, host, key, city)
         async def _safe_air_v1():
             with contextlib.suppress(Exception):
@@ -1465,7 +2571,7 @@ class Weather:
                 if a.get('aqi'):
                     air = {'aqi': s(a.get('aqi'), 5), 'category': s(a.get('category'), 8)}
         self.loc = loc
-        return {'ok': True, 'city': loc['name'], 'tz': loc.get('tz', ''), 'cities': weather_cities(), 'updated': int(time.time()),
+        return {'ok': True, 'source': 'qweather', 'city': loc['name'], 'tz': loc.get('tz', ''), 'cities': weather_cities(), 'updated': int(time.time()),
                 'now': {'temp': s(n.get('temp'), 4), 'feels': s(n.get('feelsLike'), 4), 'text': s(n.get('text')),
                         'icon': s(n.get('icon'), 4), 'humidity': s(n.get('humidity'), 4),
                         'wind_dir': s(n.get('windDir')), 'wind_scale': s(n.get('windScale'), 6)},
@@ -1474,10 +2580,23 @@ class Weather:
     async def _fetch_detail(self, session, city=None):
         host, key = weather_credentials()
         has_jwt = await qweather_jwt_fast()
+        jwt_cfg = bool(has_jwt) or _qw_jwt_configured()
         if not host or (not key and not has_jwt):
+            if session is not None:
+                return await self._fetch_detail_open_meteo(session, city=city, fallback=bool(host and jwt_cfg))
             raise RuntimeError('weather not configured')
+        try:
+            return await self._fetch_detail_qweather(session, host, key, city=city)
+        except Exception as exc:
+            if session is not None:
+                LOG.warning('qweather detail failed (%s: %s), falling back to Open-Meteo', city or get_config_city(), type(exc).__name__)
+                return await self._fetch_detail_open_meteo(session, city=city, fallback=True)
+            raise
+
+    async def _fetch_detail_qweather(self, session, host, key, city=None):
         city = (city or get_config_city()).strip()
         loc = await self._ensure_loc(session, host, key, city)
+        self._cache_put_loc(city, loc)
         s = lambda v, lim=16: str(v)[:lim] if v is not None else ''
         tasks = [
             self._get(session, host, key, '/v7/weather/now', {'location': loc['id']}),
@@ -1649,6 +2768,7 @@ class Weather:
         obs_m = re.search(r'T(\d{2}:\d{2})', s(n.get('obsTime'), 28))
         base = {
             'ok': True,
+            'source': 'qweather',
             'city': loc['name'],
             'cities': weather_cities(),
             'tz': loc.get('tz', ''),   # 城市自己的时区：语音按它说「今天」「明天」（多伦多的今天不是北京的今天）
@@ -1674,6 +2794,7 @@ class Weather:
         }
         det = {
             'ok': True,
+            'source': 'qweather',
             'city': loc['name'],
             'cities': weather_cities(),
             'adm1': loc.get('adm1', ''),
@@ -4948,20 +6069,40 @@ def make_app(inbox=None, countdowns=None):
         al_sig = alarms_memo.get('sig') if want_client_alarms else ()
         if al_sig is None:
             al_sig = tuple((x.get('id'), x.get('at'), x.get('label'), x.get('repeat')) for x in al_items)
-        w_city = get_config_city()
+        w_cfg_s = load_config()
+        w_city = w_cfg_s['city']
+        w_extras = tuple(w_cfg_s.get('extra_cities') or ())
+        w_cid = str((w_cfg_s.get('city_ids') or {}).get(w_city) or '')
+        qw_h_s, qw_k_s = weather_credentials()
+        w_qw_on = 1 if (qw_h_s and (qw_k_s or _qw_jwt_configured())) else 0
+        w_sig = f'{w_city}|{",".join(w_extras)}|{w_cid}|{w_qw_on}|{weather.seq}'
+        h_theme = get_config_home_theme()
+        theme_sig = (str(h_theme.get('active') or 'classic'), tuple(h_theme.get('dock_order') or ()), str(h_theme.get('backdrop') or ''), tuple(h_theme.get('dock_hidden') or ()))   # r86: + 隐藏的底栏按钮
+        ph_on = _plg_on('photos')
+        ph_sum = await _photos_summary_fast_async() if ph_on else {'count': 0, 'rev': 0, 'fit_mode': 'collage', 'interval': 15, 'active_album': ''}
+        ph_cmd_fresh = bool(ph_on and photo_cmd_box['seq'] > 0 and (time.monotonic() - photo_cmd_box['at']) < 12.0)
+        ph_out = {
+            **ph_sum,
+            'enabled': ph_on,
+            'cmd_seq': photo_cmd_box['seq'] if ph_on else 0,
+            'cmd_action': photo_cmd_box['action'] if ph_cmd_fresh else '',
+            'cmd_album': photo_cmd_box['album'] if ph_cmd_fresh else '',
+            'cmd_fresh': ph_cmd_fresh,
+        }
+        ph_sig = (ph_on, ph_sum['count'], ph_sum['rev'], ph_sum['fit_mode'], ph_sum['interval'], ph_sum['active_album'], ph_out['cmd_seq'], ph_cmd_fresh)
         if checkin_memo['data'] is None:
             await _io(_load_checkins)
         chk_sum = _checkins_summary(now_dt)
         sched_ver = sched_ver_box['ver']
-        sem_key = (tz_key_cur, value['music'], value['study'], tmr, ver, amb_owned, today_cd.isoformat(), countdowns.version, cd_oseq, cd_ofresh, cd_cseq, cd_cfresh, tw, al_sig, w_city, chk_sum, sched_ver, pflags_sig)
+        sem_key = (tz_key_cur, value['music'], value['study'], tmr, ver, amb_owned, today_cd.isoformat(), countdowns.version, cd_oseq, cd_ofresh, cd_cseq, cd_cfresh, tw, al_sig, w_sig, chk_sum, sched_ver, pflags_sig, theme_sig, ph_sig)
         if state_etag_memo['sem_key'] == sem_key and state_etag_memo.get('sem_bytes'):
             etag = state_etag_memo['etag']
             sem_bytes = state_etag_memo['sem_bytes']
         else:
             sem_bytes = json.dumps({'music': value['music'], 'study': value['study'], 'timer': tmr, 'messages': msgs,
                                     'ambient_owned': amb_owned, 'countdowns': dict(cds_sum, open_seq=cd_oseq, open_fresh=cd_ofresh, close_seq=cd_cseq, close_fresh=cd_cfresh),
-                                    'tutor_wake': tw, 'alarms': al_items, 'weather_city': w_city, 'checkins': chk_sum,
-                                    'schedules_ver': sched_ver, 'plugins': pflags},
+                                    'tutor_wake': tw, 'alarms': al_items, 'weather_city': w_city, 'weather_sig': w_sig, 'checkins': chk_sum,
+                                    'schedules_ver': sched_ver, 'plugins': pflags, 'home_theme': h_theme, 'photos': ph_out},
                                    ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             etag = _etag_of(sem_bytes)
             state_etag_memo.update(sem_key=sem_key, etag=etag, sem_bytes=sem_bytes)
@@ -4977,7 +6118,7 @@ def make_app(inbox=None, countdowns=None):
         host, key = weather_credentials()
         if not host:
             return False
-        if key:
+        if key or _qw_jwt_configured():
             return True
         return bool(await qweather_jwt_fast())
 
@@ -5031,7 +6172,7 @@ def make_app(inbox=None, countdowns=None):
                 city = new
                 if isinstance(body.get('city_id'), str) and _CITY_ID_RE.fullmatch(body['city_id'].strip()):
                     explicit_ids[city] = body['city_id'].strip()
-                elif new != cur['city'] and city not in explicit_ids:
+                elif new != cur['city'] and city not in explicit_ids and city not in cur['extra_cities']:
                     prev_ids.pop(city, None)
             if 'extra_cities' in body:
                 raw = body['extra_cities']
@@ -5048,30 +6189,43 @@ def make_app(inbox=None, countdowns=None):
             if fresh:
                 host, key = weather_credentials()
                 has_jwt = await qweather_jwt_fast()
-                if not host or (not key and not has_jwt):
-                    return web.json_response({'ok': False, 'error': '还没配置天气接口，先在管理后台填写'}, status=400)
+                qw_ok = bool(host and (key or has_jwt))
                 for c in fresh:
-                    try:
-                        loc = await weather._ensure_loc(request.app[SESSION], host, key, c, loc_id=explicit_ids.get(c))
-                        if isinstance(loc, dict) and loc.get('id'):
-                            fresh_ids[c] = str(loc['id'])
-                    except RuntimeError:
-                        return web.json_response({'ok': False, 'error': f'没找到「{c}」这个城市'}, status=400)
-                    except Exception:
-                        return web.json_response({'ok': False, 'error': '现在连不上天气服务，稍后再改'}, status=503)
+                    loc = None
+                    if qw_ok:
+                        try:
+                            loc = await weather._ensure_loc(request.app[SESSION], host, key, c, loc_id=explicit_ids.get(c))
+                        except RuntimeError:
+                            return web.json_response({'ok': False, 'error': f'没找到「{c}」这个城市'}, status=400)
+                        except Exception:
+                            # QWeather transiently unavailable -> fall back to Open-Meteo city lookup
+                            loc = None
+                    if loc is None:
+                        try:
+                            loc = await weather._om_ensure_loc(request.app[SESSION], c, loc_id=explicit_ids.get(c))
+                        except RuntimeError:
+                            return web.json_response({'ok': False, 'error': f'没找到「{c}」这个城市'}, status=400)
+                        except Exception:
+                            return web.json_response({'ok': False, 'error': '现在连不上天气服务，稍后再改'}, status=503)
+                    if isinstance(loc, dict) and loc.get('id'):
+                        fresh_ids[c] = str(loc['id'])
             merged_ids = {}
             for cname in [city] + extras:
-                cid = explicit_ids.get(cname) or fresh_ids.get(cname) or prev_ids.get(cname)
+                cid = fresh_ids.get(cname) or explicit_ids.get(cname) or prev_ids.get(cname)
                 if cid:
                     merged_ids[cname] = cid
             if city != cur['city'] or extras != cur['extra_cities'] or merged_ids != prev_ids:
                 for ch_c in fresh:
                     if merged_ids.get(ch_c) != prev_ids.get(ch_c):
+                        weather.locs.pop(ch_c, None)
                         if weather.loc and weather.loc.get('query') == ch_c:
                             weather.loc = None
                             weather.fetched = None
                             weather.data = None
                         weather.detail_map.pop(ch_c, None)
+                        dlk = weather.detail_locks.get(ch_c)
+                        if dlk is not None and not dlk.locked():
+                            weather.detail_locks.pop(ch_c, None)
                 def _save():
                     with _state_file_lock(CONFIG_PATH):
                         data = {}
@@ -5102,7 +6256,10 @@ def make_app(inbox=None, countdowns=None):
             return web.json_response({'ok': True, 'city': city, 'extra_cities': extras, 'city_ids': merged_ids})
 
     async def get_weather(request):
-        w, w_key = await weather.get_with_seq(request.app[SESSION], force=(request.query.get('force') == '1'))
+        force = (request.query.get('force') == '1')
+        if force:
+            _HOME_CFG_MEMO['checked_mono'] = 0.0
+        w, w_key = await weather.get_with_seq(request.app[SESSION], force=force)
         cities_tup = tuple(weather_cities())
         return _memo_resp(
             request,
@@ -5111,6 +6268,37 @@ def make_app(inbox=None, countdowns=None):
             lambda: {**w, 'cities': list(cities_tup)} if (isinstance(w, dict) and w.get('ok')) else w,
             4,
         )
+
+    async def post_weather_invalidate(request):
+        """Fast local-only cache invalidation called by Admin after saving weather APIs / JWT / cities."""
+        _HOME_CFG_MEMO['checked_mono'] = 0.0
+        weather_memo.clear()
+        weather_detail_memo.clear()
+        weather.loc = None
+        weather.locs.clear()
+        weather.locs_by_id.clear()
+        weather.fetched = None
+        weather.failed = None
+        weather.failed_city = None
+        weather.detail_fetched = None
+        weather.detail_failed = None
+        weather.last_force = 0.0
+        weather.cred_sig = None
+        weather.cfg_sig = None
+        for slot in weather.detail_map.values():
+            slot['fetched'] = None
+            slot['failed'] = None
+            slot['last_force'] = 0.0
+        weather.seq += 1
+        _forget_state()
+        cur_c = get_config_city()
+        if inbox.path == Path('/var/lib/thinksmart-home/messages.json'):
+            async def _bg_refresh(sess, c_main):
+                with contextlib.suppress(Exception):
+                    await weather.get_detail_with_seq(sess, force=True, city=c_main)
+                    _forget_state()
+            _spawn_bg(_bg_refresh(request.app[SESSION], cur_c))
+        return web.json_response({'ok': True, 'city': cur_c})
 
     _CN_VOICE_CITIES = frozenset({
         '呼和浩特', '包头', '鄂尔多斯', '临河', '巴彦淖尔', '乌兰察布', '赤峰', '通辽', '呼伦贝尔', '乌海', '阿拉善', '锡林浩特',
@@ -5123,23 +6311,29 @@ def make_app(inbox=None, countdowns=None):
     })
 
     async def get_weather_detail(request):
+        force = (request.query.get('force') == '1')
+        if force:
+            _HOME_CFG_MEMO['checked_mono'] = 0.0
         raw_city = (request.query.get('city') or '').strip()
         allowed = weather_cities()
         if raw_city and raw_city not in allowed and allowed:
             loc_name = str((weather.loc or {}).get('name') or '').strip()
             if loc_name and raw_city == loc_name:
                 raw_city = allowed[0]
-        norm_city = raw_city[:-1] if len(raw_city) > 2 and raw_city.endswith(('市', '区', '县')) else raw_city
-        if raw_city and raw_city not in allowed and norm_city in allowed:
-            raw_city = norm_city
-        elif raw_city and raw_city not in allowed and raw_city not in _CN_VOICE_CITIES:
-            if norm_city in _CN_VOICE_CITIES:
+        norm_city = _om_strip_city_suffix(raw_city)
+        if raw_city and raw_city not in allowed:
+            matched_allowed = next((a for a in allowed if a == norm_city or _om_strip_city_suffix(a) == norm_city), '')
+            if matched_allowed:
+                raw_city = matched_allowed
+            elif raw_city in _CN_VOICE_CITIES:
+                pass
+            elif norm_city in _CN_VOICE_CITIES:
                 raw_city = norm_city
             else:
                 raise web.HTTPBadRequest()
         target = raw_city or allowed[0]
         cities_tup = tuple(allowed)
-        w, w_seq = await weather.get_detail_with_seq(request.app[SESSION], force=(request.query.get('force') == '1'), city=target)
+        w, w_seq = await weather.get_detail_with_seq(request.app[SESSION], force=force, city=target)
         return _memo_resp(
             request,
             weather_detail_memo,
@@ -5814,7 +7008,7 @@ def make_app(inbox=None, countdowns=None):
         return await _muse_fwd_post(request, '/api/muse/call/start', {}, 20.0)
 
     async def muse_call_stop_api(request):
-        return await _muse_fwd_post(request, '/api/muse/call/stop', {}, 10.0)
+        return await _muse_fwd_post(request, '/api/muse/call/stop', {}, 18.0)
 
     async def muse_call_mute_api(request):
         if not _plg_on('muse'):
@@ -5854,15 +7048,65 @@ def make_app(inbox=None, countdowns=None):
             return _muse_disabled_resp()
         return await _muse_fwd_post(request, '/api/muse/reconnect', {}, 28.0)
 
+    async def muse_card_action_api(request):
+        if not _plg_on('muse'):
+            return _muse_disabled_resp()
+        body, err = await _read_json_body_resp(request)
+        if err is not None:
+            return err
+        return await _muse_fwd_post(request, '/api/muse/card/action', body, 30.0)
+
+    _muse_card_memo = {'sig': None, 'items': []}
+
+    def _latest_pending_muse_card():
+        if not _plg_on('muse'):
+            return None
+        try:
+            inb_env = (os.environ.get('THINKSMART_MUSE_INBOX') or '').strip()
+            p = Path(inb_env) if inb_env else Path('/var/lib/thinksmart-muse/inbox.json')
+            if p.is_symlink() or not p.is_file():
+                _muse_card_memo['sig'] = None
+                _muse_card_memo['items'] = []
+                return None
+            st = p.lstat()
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+            if _muse_card_memo['sig'] != sig:
+                raw = json.loads(p.read_text(encoding='utf-8'))
+                items = raw.get('items') if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+                _muse_card_memo['sig'] = sig
+                _muse_card_memo['items'] = items if isinstance(items, list) else []
+            now_s = int(time.time())
+            for it in reversed(_muse_card_memo['items']):
+                if not isinstance(it, dict) or it.get('role') == 'user':
+                    continue
+                card = it.get('card')
+                if not isinstance(card, dict) or not card.get('actions') or card.get('action_taken'):
+                    continue
+                if card.get('dnd_silent'):
+                    continue
+                at = int(it.get('at') or 0)
+                if at and (now_s - at) > 600:
+                    continue
+                return {'id': str(it.get('id') or ''), 'at': at, 'card': card}
+        except Exception:
+            pass
+        return None
+
     async def get_inbox(request):
         inbox.sync_disk()
         cd_seq = countdowns.open_ui_seq
         cd_fresh = countdowns.is_open_ui_fresh()
         cd_cseq = countdowns.close_ui_seq
         cd_cfresh = countdowns.is_close_ui_fresh()
+        ph_on = _plg_on('photos')
+        ph_seq = int(photo_cmd_box['seq']) if ph_on else 0
+        ph_act = str(photo_cmd_box['action']) if ph_on else ''
+        ph_fresh = bool(ph_on and ph_seq > 0 and (time.monotonic() - photo_cmd_box['at']) < 15.0)
         tw = await _tutor_wake_token_async()
-        return _memo_resp(request, inbox_memo, (inbox.version, cd_seq, cd_fresh, cd_cseq, cd_cfresh, tw),
-                          lambda: (lambda u: {'count': len(u), 'unread': u[:5], 'cd_open_seq': cd_seq, 'cd_open_fresh': cd_fresh, 'cd_close_seq': cd_cseq, 'cd_close_fresh': cd_cfresh, 'tutor_wake': tw})(inbox.unread()), 4)
+        mc = _latest_pending_muse_card()
+        mc_sig = (mc['id'], mc['at']) if isinstance(mc, dict) else None
+        return _memo_resp(request, inbox_memo, (inbox.version, cd_seq, cd_fresh, cd_cseq, cd_cfresh, ph_seq, ph_act, ph_fresh, tw, mc_sig),
+                          lambda: (lambda u: {'count': len(u), 'unread': u[:5], 'cd_open_seq': cd_seq, 'cd_open_fresh': cd_fresh, 'cd_close_seq': cd_cseq, 'cd_close_fresh': cd_cfresh, 'photo_cmd_seq': ph_seq, 'photo_cmd_action': ph_act, 'photo_cmd_fresh': ph_fresh, 'tutor_wake': tw, 'muse_pending_card': mc})(inbox.unread()), 4)
 
     async def post_ack(request):
         body = await body_of(request)
@@ -6985,6 +8229,8 @@ def make_app(inbox=None, countdowns=None):
     app.router.add_get('/apps.json', static_file('apps.json', 'application/json'))
     app.router.add_get('/study_tools.css', static_file('study_tools.css', 'text/css'))
     app.router.add_get('/study_tools.js', static_file('study_tools.js', 'application/javascript'))
+    app.router.add_get('/gallery.js', static_file('gallery.js', 'application/javascript'))   # 2026-12-17 Claude r84: 画报主题
+    app.router.add_get('/buddy.js', static_file('buddy.js', 'application/javascript'))   # 2026-12-17 Claude r85: 小伙伴主题
     app.router.add_get('/qrcode.js', get_qrcode_js)
     app.router.add_get('/muse-avatar.jpg', static_file('muse-avatar.jpg', 'image/jpeg'))
     app.router.add_get('/study_data.json', static_file('study_data.json', 'application/json'))
@@ -6994,6 +8240,7 @@ def make_app(inbox=None, countdowns=None):
     app.router.add_get('/api/home/cities/search', get_cities_search)
     app.router.add_get('/api/home/weather', get_weather)
     app.router.add_get('/api/home/weather/detail', get_weather_detail)
+    app.router.add_post('/api/home/weather/invalidate', post_weather_invalidate)
     app.router.add_get('/api/home/calendar', get_calendar)
     app.router.add_get('/api/home/music/lyrics', get_music_lyrics)
     app.router.add_post('/api/home/music', post_music)
@@ -7018,6 +8265,7 @@ def make_app(inbox=None, countdowns=None):
     app.router.add_post('/api/home/muse/quick-relay', muse_quick_relay_api)
     app.router.add_post('/api/home/muse/scene', muse_scene_api)
     app.router.add_post('/api/home/muse/reconnect', muse_reconnect_api)
+    app.router.add_post('/api/home/muse/card/action', muse_card_action_api)
     app.router.add_get('/api/home/inbox', get_inbox)
     app.router.add_post('/api/home/inbox/ack', post_ack)
     app.router.add_get('/api/home/messages', get_messages)
@@ -8291,32 +9539,89 @@ def make_app(inbox=None, countdowns=None):
     async def _wc_wx_pull(sess, tz, lat, lon):
         slot = wc_wx.setdefault(tz, {})
         host, key = weather_credentials()
-        if not host:
-            slot['fail_at'] = time.monotonic()
-            return
-        loc = {'location': f'{lon:.2f},{lat:.2f}', 'lang': 'zh'}
-        paths = ['/v7/weather/now']
-        if time.monotonic() - slot.get('fc_at', -1e9) >= WC_WX_FC_TTL:
-            paths += ['/v7/weather/24h', '/v7/weather/3d']
-        async with wc_wx_sem:
-            res = await asyncio.gather(*(weather._get(sess, host, key, p, loc) for p in paths), return_exceptions=True)
-        got = {p: r for p, r in zip(paths, res) if isinstance(r, dict)}
+        has_jwt = bool(await qweather_jwt_fast()) if host else False
+        want_fc = (time.monotonic() - slot.get('fc_at', -1e9)) >= WC_WX_FC_TTL
+        cur, hours, days = None, [], {}
         mono, wall = time.monotonic(), time.time()
-        cur = _wc_wx_now(got.get('/v7/weather/now', {}).get('now'), wall)
+        qw_tried = bool(host and (key or has_jwt))
+        if qw_tried:
+            loc = {'location': f'{lon:.2f},{lat:.2f}', 'lang': 'zh'}
+            paths = ['/v7/weather/now']
+            if want_fc:
+                paths += ['/v7/weather/24h', '/v7/weather/3d']
+            async with wc_wx_sem:
+                res = await asyncio.gather(*(weather._get(sess, host, key, p, loc) for p in paths), return_exceptions=True)
+            got = {p: r for p, r in zip(paths, res) if isinstance(r, dict)}
+            mono, wall = time.monotonic(), time.time()
+            cur = _wc_wx_now(got.get('/v7/weather/now', {}).get('now'), wall)
+            for h in (got.get('/v7/weather/24h', {}).get('hourly') or [])[:24]:
+                with contextlib.suppress(AttributeError, TypeError, ValueError):
+                    t = _wc_num(h.get('temp'))
+                    if t is not None:
+                        hours.append([int(dt.datetime.fromisoformat(str(h.get('fxTime'))).timestamp()), t,
+                                      str(h.get('icon') or '')[:4], str(h.get('text') or '')[:12]])
+            for d in (got.get('/v7/weather/3d', {}).get('daily') or [])[:3]:
+                with contextlib.suppress(AttributeError):
+                    lo, hi = _wc_num(d.get('tempMin')), _wc_num(d.get('tempMax'))
+                    if lo is not None and hi is not None:
+                        days[str(d.get('fxDate') or '')[:10]] = [lo, hi]
+        # Free-key Open-Meteo fallback for World Clock when QWeather is unconfigured or unavailable
+        if (not cur or (want_fc and not (hours and days))) and sess is not None:
+            try:
+                om_p = {
+                    'latitude': f'{lat:.4f}', 'longitude': f'{lon:.4f}', 'timezone': tz,
+                    'current': 'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code',
+                }
+                if want_fc:
+                    om_p.update(
+                        forecast_days=3, forecast_hours=24,
+                        hourly='temperature_2m,weather_code,is_day',
+                        daily='temperature_2m_max,temperature_2m_min',
+                    )
+                async with wc_wx_sem:
+                    om_r = await weather._om_get_json(sess, OM_FORECAST_URL, om_p, timeout_s=6)
+                mono, wall = time.monotonic(), time.time()
+                oc = om_r.get('current') or {}
+                if not cur and isinstance(oc, dict) and _finite_float(oc.get('temperature_2m')) is not None:
+                    is_d = True if oc.get('is_day') is None else bool(oc.get('is_day'))
+                    otxt, oic = _om_wmo_info(oc.get('weather_code'), is_day=is_d)
+                    cur = _wc_wx_now({
+                        'temp': _om_num_str(oc.get('temperature_2m'), 0, 5),
+                        'feels': _om_num_str(oc.get('apparent_temperature'), 0, 5),
+                        'humidity': _om_num_str(oc.get('relative_humidity_2m'), 0, 4),
+                        'icon': oic, 'text': otxt,
+                    }, wall)
+                if want_fc and not hours:
+                    tz_zi = None
+                    with contextlib.suppress(Exception):
+                        tz_zi = ZoneInfo(tz)
+                    oh = om_r.get('hourly') or {}
+                    hts, htm, hcd, hdy = oh.get('time') or [], oh.get('temperature_2m') or [], oh.get('weather_code') or [], oh.get('is_day') or []
+                    for i in range(min(24, len(hts))):
+                        with contextlib.suppress(ValueError, TypeError):
+                            tv = _wc_num(htm[i] if i < len(htm) else None)
+                            if tv is None:
+                                continue
+                            pdt = dt.datetime.fromisoformat(str(hts[i]))
+                            if pdt.tzinfo is None and tz_zi is not None:
+                                pdt = pdt.replace(tzinfo=tz_zi)
+                            if pdt.tzinfo is None:
+                                continue
+                            hd_f = True if (i >= len(hdy) or hdy[i] is None) else bool(hdy[i])
+                            htx, hic = _om_wmo_info(hcd[i] if i < len(hcd) else None, is_day=hd_f)
+                            hours.append([int(pdt.timestamp()), tv, hic, htx[:12]])
+                if want_fc and not days:
+                    od = om_r.get('daily') or {}
+                    dds, dmx, dmn = od.get('time') or [], od.get('temperature_2m_max') or [], od.get('temperature_2m_min') or []
+                    for i in range(min(3, len(dds))):
+                        lo = _wc_num(dmn[i] if i < len(dmn) else None)
+                        hi = _wc_num(dmx[i] if i < len(dmx) else None)
+                        if lo is not None and hi is not None:
+                            days[str(dds[i])[:10]] = [lo, hi]
+            except Exception:
+                pass
         if cur:
             slot['now'], slot['now_at'] = cur, mono
-        hours, days = [], {}
-        for h in (got.get('/v7/weather/24h', {}).get('hourly') or [])[:24]:
-            with contextlib.suppress(AttributeError, TypeError, ValueError):
-                t = _wc_num(h.get('temp'))
-                if t is not None:
-                    hours.append([int(dt.datetime.fromisoformat(str(h.get('fxTime'))).timestamp()), t,
-                                  str(h.get('icon') or '')[:4], str(h.get('text') or '')[:12]])
-        for d in (got.get('/v7/weather/3d', {}).get('daily') or [])[:3]:
-            with contextlib.suppress(AttributeError):
-                lo, hi = _wc_num(d.get('tempMin')), _wc_num(d.get('tempMax'))
-                if lo is not None and hi is not None:
-                    days[str(d.get('fxDate') or '')[:10]] = [lo, hi]
         if hours:
             slot['hours'] = hours
         if days:
@@ -8324,10 +9629,10 @@ def make_app(inbox=None, countdowns=None):
         if hours and days:
             slot['fc_at'] = mono
         was_bad = slot.pop('fail_at', None)
-        if not cur or (len(paths) > 1 and not (hours and days)):
+        if not cur or (want_fc and not (hours and days)):
             slot['fail_at'] = mono      # 哪样没查到：5 分钟后再试，别一直打
             if was_bad is None:
-                LOG.warning('worldclock weather %s: %d/%d ok', tz, len(got), len(paths))
+                LOG.warning('worldclock weather %s: cur=%s fc=%s', tz, bool(cur), bool(hours and days))
 
     def _wc_wx_item(slot):
         now_m, wall = time.monotonic(), time.time()
@@ -8348,7 +9653,6 @@ def make_app(inbox=None, countdowns=None):
         at = int(det.get('updated') or 0)
         h_at = int(det.get('hourly_at') or at)
         out = {'now': _wc_wx_now(det.get('now'), at)}
-        rows = [h for h in det.get('hourly') or [] if isinstance(h, dict)]
         now_cut = time.time() - 3600
         rows = [h for h in det.get('hourly') or [] if isinstance(h, dict)]
         if rows and all(isinstance(h.get('ts'), (int, float)) for h in rows):
@@ -9185,15 +10489,942 @@ def make_app(inbox=None, countdowns=None):
     app.router.add_get('/api/home/worldclock', worldclock_api)
     app.router.add_post('/api/home/worldclock', worldclock_api)
     app.router.add_get('/api/home/worldclock/weather', worldclock_weather_api)
+
+    # ---------- 学习工具箱：潮汐预报（和风海洋潮汐 + 日月天象 + 实时气象 + 离线天文兜底） ----------
+    tide_path = eff_state / 'tide.json'
+    tide_lock = asyncio.Lock()
+    tide_memo = {'data': None, 'etag': None, 'body': None}
+    tide_memo_lock = threading.Lock()
+    # (sid, date_iso, has_qw) -> (cached_mono, ttl_sec, payload_dict)
+    tide_data_cache: dict[tuple[str, str, bool], tuple[float, float, dict]] = {}
+    tide_wx_cache: dict[str, tuple[float, dict]] = {}
+    tide_wx_fail: dict[str, float] = {}
+    tide_station_cache: dict[tuple[str, bool], tuple[float, list[dict]]] = {}
+    tide_inflight: dict[tuple[str, str, bool], asyncio.Task] = {}
+    _RE_TIDE_SID = re.compile(r'^[A-Za-z0-9_-]{2,32}$')
+    _RE_TIDE_DATE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+    _TIDE_LIVE_TTL = 21600.0        # 6 hours: daily tide tables rarely change, saves QWeather quota
+    _TIDE_OFFLINE_ERR_TTL = 60.0    # 60s when QWeather is configured but transiently failed
+    _TIDE_OFFLINE_NOCRED_TTL = 600.0
+    _TIDE_WX_TTL = 900.0            # 15 min coastal weather cache
+    _TIDE_STATION_TTL = 600.0       # 10 min station search cache
+    # 18 live-verified official QWeather TSTA station IDs (verified against /geo/v2/poi/lookup & /v7/ocean/tide)
+    _BUILTIN_TIDE_STATIONS = [
+        {'id': 'P2951', 'name': '大连', 'adm': '辽宁 · 大连', 'lat': '38.87167', 'lon': '121.67833'},
+        {'id': 'P2717', 'name': '青岛', 'adm': '山东 · 青岛', 'lat': '36.08333', 'lon': '120.3'},
+        {'id': 'P2929', 'name': '厦门', 'adm': '福建 · 厦门', 'lat': '24.44833', 'lon': '118.07'},
+        {'id': 'P2429', 'name': '三亚', 'adm': '海南 · 三亚', 'lat': '18.24517', 'lon': '109.4975'},
+        {'id': 'P2236', 'name': '深圳蛇口', 'adm': '广东 · 深圳', 'lat': '22.45', 'lon': '113.88333'},
+        {'id': 'P2411', 'name': '舟山定海', 'adm': '浙江 · 舟山', 'lat': '29.99333', 'lon': '122.03333'},
+        {'id': 'P2743', 'name': '烟台', 'adm': '山东 · 烟台', 'lat': '37.555', 'lon': '121.39167'},
+        {'id': 'P2205', 'name': '威海', 'adm': '山东 · 威海', 'lat': '37.51333', 'lon': '122.13333'},
+        {'id': 'P2454', 'name': '秦皇岛', 'adm': '河北 · 秦皇岛', 'lat': '39.90667', 'lon': '119.60333'},
+        {'id': 'P2862', 'name': '连云港', 'adm': '江苏 · 连云港', 'lat': '34.78333', 'lon': '119.43333'},
+        {'id': 'P2462', 'name': '北海', 'adm': '广西 · 北海', 'lat': '21.46667', 'lon': '109.05'},
+        {'id': 'P2944', 'name': '海口', 'adm': '海南 · 海口', 'lat': '20.025', 'lon': '110.27667'},
+        {'id': 'P2244', 'name': '宁波北仑', 'adm': '浙江 · 宁波', 'lat': '29.93442', 'lon': '121.84833'},
+        {'id': 'P2288', 'name': '日照港', 'adm': '山东 · 日照', 'lat': '35.36667', 'lon': '119.56667'},
+        {'id': 'P2304', 'name': '珠海香洲', 'adm': '广东 · 珠海', 'lat': '22.28333', 'lon': '113.58333'},
+        {'id': 'P2289', 'name': '福州马尾', 'adm': '福建 · 福州', 'lat': '25.96283', 'lon': '119.46638'},
+        {'id': 'P2761', 'name': '上海吴淞', 'adm': '上海 · 上海', 'lat': '31.38333', 'lon': '121.5'},
+        {'id': 'P2643', 'name': '天津塘沽', 'adm': '天津 · 天津', 'lat': '38.98333', 'lon': '117.78333'},
+    ]
+    _BUILTIN_TIDE_BY_ID = {s['id']: s for s in _BUILTIN_TIDE_STATIONS}
+    # Auto-migrate broken/mismatched builtin station IDs from earlier tide.json files
+    _LEGACY_TIDE_ID_MAP = {
+        ('P2525', '青岛'): 'P2717',
+        ('P2313', '厦门'): 'P2929',
+        ('P2356', '三亚'): 'P2429',
+        ('P2381', '深圳赤湾'): 'P2236',
+        ('P2451', '舟山定海'): 'P2411',
+        ('P2532', '烟台'): 'P2743',
+        ('P2530', '威海'): 'P2205',
+        ('P2558', '秦皇岛'): 'P2454',
+        ('P2514', '连云港'): 'P2862',
+        ('P2347', '北海'): 'P2462',
+        ('P2351', '海口'): 'P2944',
+        ('P2450', '宁波北仑'): 'P2244',
+        ('P2517', '日照'): 'P2288',
+        ('P2374', '珠海'): 'P2304',
+        ('P2322', '福州'): 'P2289',
+    }
+    _DEFAULT_TIDE_CFG = {
+        'version': 1,
+        'active': 'P2951',
+        'stations': [dict(_BUILTIN_TIDE_STATIONS[0]), dict(_BUILTIN_TIDE_STATIONS[1]), dict(_BUILTIN_TIDE_STATIONS[2])],
+    }
+
+    def _norm_tide_coord(raw, lo: float, hi: float) -> str:
+        s = str(raw or '').strip()[:16]
+        if not s:
+            return ''
+        try:
+            v = float(s)
+        except (TypeError, ValueError):
+            return ''
+        if not math.isfinite(v) or v < lo or v > hi:
+            return ''
+        return f'{v:.5f}'.rstrip('0').rstrip('.') if '.' in f'{v:.5f}' else f'{v:.5f}'
+
+    def _norm_tide_station(raw) -> dict | None:
+        if not isinstance(raw, dict):
+            return None
+        sid = str(raw.get('id') or '').strip()
+        if not sid or not _RE_TIDE_SID.match(sid):
+            return None
+        raw_name = str(raw.get('name') or '').strip()[:24]
+        migrated_id = _LEGACY_TIDE_ID_MAP.get((sid, raw_name))
+        if migrated_id and migrated_id in _BUILTIN_TIDE_BY_ID:
+            return dict(_BUILTIN_TIDE_BY_ID[migrated_id])
+        fb = _BUILTIN_TIDE_BY_ID.get(sid) or {}
+        name = raw_name or str(fb.get('name') or sid).strip()[:24]
+        adm = str(raw.get('adm') or fb.get('adm') or '').strip()[:36]
+        lat = _norm_tide_coord(raw.get('lat'), -90.0, 90.0) or _norm_tide_coord(fb.get('lat'), -90.0, 90.0)
+        lon = _norm_tide_coord(raw.get('lon'), -180.0, 180.0) or _norm_tide_coord(fb.get('lon'), -180.0, 180.0)
+        return {'id': sid, 'name': name, 'adm': adm, 'lat': lat, 'lon': lon}
+
+    def _norm_tide_cfg(raw) -> dict:
+        if not isinstance(raw, dict):
+            return {'version': 1, 'active': _DEFAULT_TIDE_CFG['active'], 'stations': [dict(s) for s in _DEFAULT_TIDE_CFG['stations']]}
+        stations = []
+        seen = set()
+        remapped_active: dict[str, str] = {}
+        for item in (raw.get('stations') if isinstance(raw.get('stations'), list) else []):
+            old_sid = str(item.get('id') or '').strip() if isinstance(item, dict) else ''
+            st = _norm_tide_station(item)
+            if st:
+                if old_sid and old_sid != st['id']:
+                    remapped_active[old_sid] = st['id']
+                if st['id'] not in seen:
+                    seen.add(st['id'])
+                    stations.append(st)
+                    if len(stations) >= 12:
+                        break
+        if not stations:
+            stations = [dict(s) for s in _DEFAULT_TIDE_CFG['stations']]
+        act = str(raw.get('active') or '').strip()
+        act = remapped_active.get(act, act)
+        if act not in {s['id'] for s in stations}:
+            act = stations[0]['id']
+        return {'version': 1, 'active': act, 'stations': stations}
+
+    def _load_tide_cfg() -> dict:
+        with tide_memo_lock:
+            if tide_memo['data'] is not None:
+                return tide_memo['data']
+            try:
+                raw = json.loads(_read_regular_bytes(tide_path, 32768, private=True).decode('utf-8'))
+                data = _norm_tide_cfg(raw)
+            except Exception:
+                data = _norm_tide_cfg(None)
+            tide_memo['data'] = data
+            tide_memo['etag'] = None
+            tide_memo['body'] = None
+            return data
+
+    async def _save_tide_cfg(data: dict):
+        norm = _norm_tide_cfg(data)
+        await asyncio.get_running_loop().run_in_executor(_IO_POOL, _write_private_json, tide_path, norm)
+        with tide_memo_lock:
+            tide_memo['data'] = norm
+            tide_memo['etag'] = None
+            tide_memo['body'] = None
+
+    async def _tide_qw_creds() -> tuple[str | None, str | None]:
+        """Return (host, key) when QWeather is usable via EITHER Ed25519 JWT or API Key."""
+        host, key = weather_credentials()
+        if not host:
+            return None, None
+        await qweather_jwt_fast()
+        hdrs, _ = qweather_headers(key)
+        if not hdrs:
+            return None, None
+        return host, key
+
+    def _tide_lunar_info(day_obj: dt.date) -> dict:
+        lunar_day = 1
+        lunar_str = ''
+        if Solar is not None and hasattr(Solar, 'fromYmd'):
+            with contextlib.suppress(Exception):
+                lu = Solar.fromYmd(day_obj.year, day_obj.month, day_obj.day).getLunar()
+                lunar_day = int(lu.getDay() or 1)
+                lunar_str = f'{lu.getMonthInChinese()}月{lu.getDayInChinese()}'
+        if lunar_day in (1, 2, 3, 4, 15, 16, 17, 18):
+            tide_kind = '大潮 (活汛)'
+        elif lunar_day in (7, 8, 9, 10, 11, 22, 23, 24, 25, 26):
+            tide_kind = '小潮 (死汛)'
+        else:
+            tide_kind = '中潮'
+        return {'lunar_day': lunar_day, 'lunar_str': lunar_str, 'tide_kind': tide_kind}
+
+    def _tide_astro_moon_fallback(ld: int) -> tuple[str, int, float]:
+        phase_val = round(((ld - 1) % 29.53) / 29.53, 2)
+        illum = int(round((1.0 - math.cos(2.0 * math.pi * phase_val)) * 50.0))
+        phase_names = [(0.03, '新月'), (0.22, '蛾眉月'), (0.28, '上弦月'), (0.47, '盈凸月'), (0.53, '满月'), (0.72, '亏凸月'), (0.78, '下弦月'), (0.97, '残月'), (1.01, '新月')]
+        pname = next((n for thr, n in phase_names if phase_val <= thr), '蛾眉月')
+        return pname, illum, phase_val
+
+    def _offline_tide_payload(st: dict, day_obj: dt.date, lu_info: dict) -> dict:
+        ld = lu_info['lunar_day']
+        phase_shift = ((ld - 1) * 0.805) % 12.42
+        spring_factor = 0.72 + 0.28 * math.cos(2.0 * math.pi * (ld - 2) / 14.765)
+        amp = round(1.35 * spring_factor, 2)
+        base = 1.95
+        hourly = []
+        for hr in range(24):
+            val = base + amp * math.cos(2.0 * math.pi * (hr - phase_shift) / 12.42)
+            hourly.append({'time': f'{hr:02d}:00', 'hour': hr, 'height': round(max(0.1, val), 2)})
+        table = []
+        for k in range(-1, 4):
+            h_hi = phase_shift + k * 12.42
+            if 0.0 <= h_hi < 24.0:
+                hh = int(h_hi)
+                mm = int(round((h_hi - hh) * 60))
+                if mm == 60:
+                    hh, mm = min(23, hh + 1), 0
+                table.append({'time': f'{hh:02d}:{mm:02d}', 'height': round(base + amp, 2), 'type': 'H'})
+            h_lo = phase_shift + (k + 0.5) * 12.42
+            if 0.0 <= h_lo < 24.0:
+                hh = int(h_lo)
+                mm = int(round((h_lo - hh) * 60))
+                if mm == 60:
+                    hh, mm = min(23, hh + 1), 0
+                table.append({'time': f'{hh:02d}:{mm:02d}', 'height': round(max(0.1, base - amp), 2), 'type': 'L'})
+        table.sort(key=lambda x: x['time'])
+        pname, illum, phase_val = _tide_astro_moon_fallback(ld)
+        return {
+            'hourly': hourly,
+            'table': table,
+            'sunrise': '06:30',
+            'sunset': '17:30',
+            'moonrise': '',
+            'moonset': '',
+            'moon_phase': pname,
+            'moon_illum': illum,
+            'moon_value': phase_val,
+            'weather': None,
+            'offline': True,
+            'source': '离线天文估算',
+        }
+
+    def _synth_hourly_from_table(table: list[dict]) -> list[dict]:
+        """Fallback cosine interpolation when QWeather returns tideTable without tideHourly."""
+        pts = []
+        for x in table:
+            t_s = str(x.get('time') or '')
+            if ':' not in t_s:
+                continue
+            with contextlib.suppress(Exception):
+                hh, mm = map(int, t_s.split(':')[:2])
+                pts.append((hh * 60 + mm, float(x['height'])))
+        if len(pts) < 2:
+            return []
+        pts.sort(key=lambda p: p[0])
+        out = []
+        for hr in range(24):
+            m = hr * 60
+            if m <= pts[0][0]:
+                h = pts[0][1]
+            elif m >= pts[-1][0]:
+                h = pts[-1][1]
+            else:
+                h = pts[0][1]
+                for idx in range(len(pts) - 1):
+                    m1, h1 = pts[idx]
+                    m2, h2 = pts[idx + 1]
+                    if m1 <= m <= m2:
+                        u = (m - m1) / max(1, m2 - m1)
+                        h = h1 + (h2 - h1) * 0.5 * (1.0 - math.cos(math.pi * u))
+                        break
+            out.append({'time': f'{hr:02d}:00', 'hour': hr, 'height': round(h, 2)})
+        return out
+
+    def _hhmm_from_iso(s) -> str:
+        raw = str(s or '').strip()
+        m = re.search(r'T(\d{2}:\d{2})', raw)
+        return m.group(1) if m else (raw[:5] if re.match(r'^\d{2}:\d{2}', raw) else '')
+
+    def _enrich_tide_metrics(payload: dict, lunar_day: int = 1) -> dict:
+        hourly = payload.get('hourly') or []
+        table = payload.get('table') or []
+        heights = [float(x['height']) for x in hourly] + [float(x['height']) for x in table]
+        h_max = max(heights) if heights else 3.0
+        h_min = min(heights) if heights else 0.0
+        rng = max(0.0, h_max - h_min)
+        # Blend lunar spring/neap cycle (lag ~2.5d after syzygy) with actual range so score matches 大潮/中潮/小潮 across all China seas
+        spring_phase = 0.5 * (1.0 + math.cos(2.0 * math.pi * (lunar_day - 2.5) / 14.765))
+        base_score = 2.0 + 7.5 * spring_phase
+        rng_adj = -1.0 if rng < 0.6 else (0.5 if rng >= 2.5 else 0.0)
+        score = max(1, min(10, int(round(base_score + rng_adj))))
+        fish_stars = 3 if score >= 7 else (2 if score >= 4 else 1)
+        hi_mins, lo_mins = [], []
+        for x in table:
+            if ':' in str(x.get('time')):
+                with contextlib.suppress(Exception):
+                    p = str(x['time']).split(':')
+                    mins = int(p[0]) * 60 + int(p[1])
+                    if x.get('type') == 'H':
+                        hi_mins.append(mins)
+                    else:
+                        lo_mins.append(mins)
+        hi_mins.sort()
+        lo_mins.sort()
+        interval = ''
+        if len(hi_mins) >= 2 and hi_mins[1] > hi_mins[0]:
+            diff = hi_mins[1] - hi_mins[0]
+            interval = f'{diff // 60:02d}:{diff % 60:02d}'
+        elif len(lo_mins) >= 2 and lo_mins[1] > lo_mins[0]:
+            diff = lo_mins[1] - lo_mins[0]
+            interval = f'{diff // 60:02d}:{diff % 60:02d}'
+        elif table and len(table) <= 2:
+            interval = '24:50'  # Diurnal tide port (e.g. 北海/海口/三亚/秦皇岛)
+        payload['range_m'] = round(rng, 2)
+        payload['tide_score'] = score
+        payload['fish_stars'] = fish_stars
+        payload['interval'] = interval or '12:25'
+        return payload
+
+    async def tide_config_api(request):
+        if request.method == 'GET':
+            d = _load_tide_cfg() if tide_memo['data'] is not None else await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_tide_cfg)
+            with tide_memo_lock:
+                if tide_memo['body'] is None:
+                    raw_b = json.dumps({'ok': True, **d}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                    tide_memo['body'] = raw_b
+                    tide_memo['etag'] = f'"{hashlib.blake2b(raw_b, digest_size=8).hexdigest()}"'
+                et, body_b = tide_memo['etag'], tide_memo['body']
+            hdrs = {'ETag': et, 'Cache-Control': 'no-store'}
+            if etag_matches(request.headers.get('If-None-Match'), et):
+                return web.Response(status=304, headers=hdrs)
+            return web.Response(body=body_b, content_type='application/json', charset='utf-8', headers=hdrs)
+        if not _plg_on('tide'):
+            return _plg_off_resp('潮汐预报插件已关闭')
+        body = await body_of(request)
+        act = str(body.get('action') or '').strip()
+        async with tide_lock:
+            cur = _load_tide_cfg() if tide_memo['data'] is not None else await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_tide_cfg)
+            data = {'version': 1, 'active': cur['active'], 'stations': [dict(s) for s in cur['stations']]}
+            if act == 'select':
+                sid = str(body.get('id') or '').strip()
+                if sid not in {s['id'] for s in data['stations']}:
+                    raise web.HTTPBadRequest()
+                data['active'] = sid
+            elif act == 'add':
+                st = _norm_tide_station(body.get('station') or body)
+                if not st:
+                    raise web.HTTPBadRequest()
+                if st['id'] not in {s['id'] for s in data['stations']}:
+                    if len(data['stations']) >= 12:
+                        return web.json_response({'ok': False, 'error': '最多收藏 12 个潮汐站点'}, status=400)
+                    data['stations'].append(st)
+                data['active'] = st['id']
+            elif act == 'remove':
+                sid = str(body.get('id') or '').strip()
+                if not sid:
+                    raise web.HTTPBadRequest()
+                data['stations'] = [s for s in data['stations'] if s['id'] != sid]
+                if not data['stations']:
+                    data['stations'] = [dict(_DEFAULT_TIDE_CFG['stations'][0])]
+                if data['active'] == sid:
+                    data['active'] = data['stations'][0]['id']
+            elif act == 'reset':
+                data = _norm_tide_cfg(None)
+            else:
+                raise web.HTTPBadRequest()
+            await _save_tide_cfg(data)
+            return web.json_response({'ok': True, **data})
+
+    async def tide_stations_api(request):
+        if not _plg_on('tide'):
+            return _plg_off_resp('潮汐预报插件已关闭')
+        q = str(request.query.get('q') or '').strip()[:32]
+        ql = q.lower()
+        host, key = await _tide_qw_creds()
+        now_m = time.monotonic()
+        sc_key = (ql, bool(host))
+        sc_hit = tide_station_cache.get(sc_key)
+        if sc_hit and (now_m - sc_hit[0]) < _TIDE_STATION_TTL:
+            return web.json_response({'ok': True, 'stations': sc_hit[1]}, headers={'Cache-Control': 'no-store'})
+        out: list[dict] = []
+        seen: set[str] = set()
+        qw_ok = not (q and host)
+        if q and host:
+            try:
+                sess = request.app.get(SESSION)
+                if sess is not None:
+                    j = await weather._get(sess, host, key, '/geo/v2/poi/lookup', {'location': q, 'type': 'TSTA', 'lang': 'zh'})
+                else:
+                    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_get_ssl_ctx())) as tmp_sess:
+                        j = await weather._get(tmp_sess, host, key, '/geo/v2/poi/lookup', {'location': q, 'type': 'TSTA', 'lang': 'zh'})
+                qw_ok = True
+                for p in (j.get('poi') if isinstance(j, dict) else []) or []:
+                    if not isinstance(p, dict):
+                        continue
+                    sid = str(p.get('id') or '').strip()
+                    if not sid or sid in seen or not _RE_TIDE_SID.match(sid):
+                        continue
+                    seen.add(sid)
+                    adm = ' · '.join(x for x in (str(p.get('adm1') or '').strip(), str(p.get('adm2') or '').strip()) if x)
+                    out.append({
+                        'id': sid,
+                        'name': str(p.get('name') or sid).strip()[:24],
+                        'adm': adm[:36],
+                        'lat': _norm_tide_coord(p.get('lat'), -90.0, 90.0),
+                        'lon': _norm_tide_coord(p.get('lon'), -180.0, 180.0),
+                    })
+            except Exception:
+                qw_ok = False
+        for s in _BUILTIN_TIDE_STATIONS:
+            if s['id'] in seen:
+                continue
+            if not ql or ql in s['name'].lower() or ql in s['adm'].lower() or ql in s['id'].lower():
+                seen.add(s['id'])
+                out.append(dict(s))
+        res_list = out[:24]
+        if qw_ok:
+            if len(tide_station_cache) >= 48:
+                tide_station_cache.clear()
+            tide_station_cache[sc_key] = (now_m, res_list)
+        return web.json_response({'ok': True, 'stations': res_list}, headers={'Cache-Control': 'no-store'})
+
+    async def _tide_fetch_wx_now(app_sess, host: str, key: str | None, sid: str, loc_ll: str, now_m: float, force: bool = False) -> dict | None:
+        wx_hit = None if force else tide_wx_cache.get(sid)
+        if wx_hit and (now_m - wx_hit[0]) < _TIDE_WX_TTL:
+            return wx_hit[1]
+        if not force and (now_m - tide_wx_fail.get(sid, -1e9)) < 60.0:
+            return tide_wx_cache[sid][1] if sid in tide_wx_cache else None
+        wx_now = None
+        if host:
+            with contextlib.suppress(Exception):
+                if app_sess is not None:
+                    res = await weather._get(app_sess, host, key, '/v7/weather/now', {'location': loc_ll, 'lang': 'zh'})
+                else:
+                    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_get_ssl_ctx())) as tmp_sess:
+                        res = await weather._get(tmp_sess, host, key, '/v7/weather/now', {'location': loc_ll, 'lang': 'zh'})
+                if isinstance(res, dict) and isinstance(res.get('now'), dict):
+                    n = res['now']
+                    wx_now = {
+                        'temp': str(n.get('temp') or ''),
+                        'text': str(n.get('text') or ''),
+                        'wind_dir': str(n.get('windDir') or ''),
+                        'wind_scale': str(n.get('windScale') or ''),
+                        'wind_speed': str(n.get('windSpeed') or ''),
+                        'pressure': str(n.get('pressure') or ''),
+                        'humidity': str(n.get('humidity') or ''),
+                    }
+        if wx_now is None and app_sess is not None and ',' in loc_ll:
+            with contextlib.suppress(Exception):
+                lon_s, lat_s = loc_ll.split(',', 1)
+                lat_f, lon_f = _finite_float(lat_s), _finite_float(lon_s)
+                if lat_f is not None and lon_f is not None:
+                    om_r = await weather._om_get_json(app_sess, OM_FORECAST_URL, {
+                        'latitude': f'{lat_f:.4f}', 'longitude': f'{lon_f:.4f}', 'timezone': 'auto',
+                        'current': 'temperature_2m,relative_humidity_2m,is_day,weather_code,surface_pressure,wind_speed_10m,wind_direction_10m',
+                    }, timeout_s=6)
+                    oc = om_r.get('current') or {}
+                    if isinstance(oc, dict) and _finite_float(oc.get('temperature_2m')) is not None:
+                        is_d = True if oc.get('is_day') is None else bool(oc.get('is_day'))
+                        otxt, _oic = _om_wmo_info(oc.get('weather_code'), is_day=is_d)
+                        owd, ows = _om_wind_pair(oc.get('wind_direction_10m'), oc.get('wind_speed_10m'))
+                        wx_now = {
+                            'temp': _om_num_str(oc.get('temperature_2m'), 0, 5),
+                            'text': otxt,
+                            'wind_dir': owd,
+                            'wind_scale': ows,
+                            'wind_speed': _om_num_str(oc.get('wind_speed_10m'), 0, 6),
+                            'pressure': _om_num_str(oc.get('surface_pressure'), 0, 6),
+                            'humidity': _om_num_str(oc.get('relative_humidity_2m'), 0, 4),
+                        }
+        if wx_now is not None:
+            if len(tide_wx_cache) >= 32:
+                tide_wx_cache.pop(next(iter(tide_wx_cache)), None)
+            tide_wx_cache[sid] = (now_m, wx_now)
+            tide_wx_fail.pop(sid, None)
+            return wx_now
+        if len(tide_wx_fail) >= 32:
+            tide_wx_fail.pop(next(iter(tide_wx_fail)), None)
+        tide_wx_fail[sid] = now_m
+        return tide_wx_cache[sid][1] if sid in tide_wx_cache else None
+
+    async def tide_data_api(request):
+        if not _plg_on('tide'):
+            return _plg_off_resp('潮汐预报插件已关闭')
+        cfg = _load_tide_cfg() if tide_memo['data'] is not None else await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_tide_cfg)
+        sid = str(request.query.get('station') or cfg['active']).strip()
+        if not _RE_TIDE_SID.match(sid):
+            raise web.HTTPBadRequest()
+        st = next((s for s in cfg['stations'] if s['id'] == sid), None) or _BUILTIN_TIDE_BY_ID.get(sid) or {'id': sid, 'name': sid, 'adm': '', 'lat': '', 'lon': ''}
+        date_s = str(request.query.get('date') or '').strip()
+        now_dt = dt.datetime.now(_local_tz())
+        today = now_dt.date()
+        if date_s and _RE_TIDE_DATE.match(date_s):
+            try:
+                day_obj = dt.date.fromisoformat(date_s)
+            except ValueError:
+                day_obj = today
+        else:
+            day_obj = today
+        date_iso = day_obj.isoformat()
+        date_ymd = day_obj.strftime('%Y%m%d')
+        lu_info = _tide_lunar_info(day_obj)
+
+        host, key = await _tide_qw_creds()
+        has_qw = bool(host)
+        ckey = (sid, date_iso, has_qw)
+        now_m = time.monotonic()
+        force = request.query.get('refresh') == '1'
+        cached = None if force else tide_data_cache.get(ckey)
+        loc_ll = f"{st['lon']},{st['lat']}" if (st.get('lon') and st.get('lat')) else ''
+        if cached and (now_m - cached[0]) < cached[1]:
+            res_body = dict(cached[2])
+            if day_obj == today and loc_ll:
+                # Refresh coastal live weather independently every 15 min (QWeather or Open-Meteo fallback)
+                res_body['weather'] = await _tide_fetch_wx_now(request.app.get(SESSION), host if has_qw else '', key if has_qw else None, sid, loc_ll, now_m, force=False)
+            elif day_obj != today:
+                res_body['weather'] = None
+            return web.json_response({'ok': True, **res_body}, headers={'Cache-Control': 'no-store'})
+
+        async def _compute_tide() -> dict:
+            payload = None
+            delta_days = (day_obj - today).days
+            # QWeather /v7/ocean/tide serves today through +9 days (past dates always error)
+            if has_qw and 0 <= delta_days <= 9:
+                try:
+                    async def _pull_qw(sess):
+                        tasks = [weather._get(sess, host, key, '/v7/ocean/tide', {'location': sid, 'date': date_ymd})]
+                        if loc_ll:
+                            tasks.append(weather._get(sess, host, key, '/v7/astronomy/sun', {'location': loc_ll, 'date': date_ymd}))
+                            tasks.append(weather._get(sess, host, key, '/v7/astronomy/moon', {'location': loc_ll, 'date': date_ymd}))
+                            if day_obj == today:
+                                wx_hit = None if force else tide_wx_cache.get(sid)
+                                if not wx_hit or (now_m - wx_hit[0]) >= _TIDE_WX_TTL:
+                                    tasks.append(weather._get(sess, host, key, '/v7/weather/now', {'location': loc_ll, 'lang': 'zh'}))
+                        return await asyncio.gather(*tasks, return_exceptions=True)
+
+                    app_sess = request.app.get(SESSION)
+                    if app_sess is not None:
+                        results = await _pull_qw(app_sess)
+                    else:
+                        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_get_ssl_ctx())) as tmp_sess:
+                            results = await _pull_qw(tmp_sess)
+                    jt = results[0] if isinstance(results[0], dict) else {}
+                    raw_h = jt.get('tideHourly') if isinstance(jt.get('tideHourly'), list) else []
+                    raw_t = jt.get('tideTable') if isinstance(jt.get('tideTable'), list) else []
+                    if raw_h or raw_t:
+                        hourly = []
+                        seen_hrs = set()
+                        for i, h_it in enumerate(raw_h[:24]):
+                            with contextlib.suppress(Exception):
+                                hhmm = _hhmm_from_iso(h_it.get('fxTime')) or f'{i:02d}:00'
+                                hr = int(hhmm.split(':')[0])
+                                hv = float(h_it.get('height'))
+                                if 0 <= hr <= 23 and hr not in seen_hrs and math.isfinite(hv):
+                                    seen_hrs.add(hr)
+                                    hourly.append({'time': hhmm, 'hour': hr, 'height': round(hv, 2)})
+                        hourly.sort(key=lambda x: x['hour'])
+                        table = []
+                        for t_it in raw_t[:6]:
+                            with contextlib.suppress(Exception):
+                                ttype = 'H' if str(t_it.get('type') or '').upper() == 'H' else 'L'
+                                tm = _hhmm_from_iso(t_it.get('fxTime'))
+                                tv = float(t_it.get('height'))
+                                if tm and math.isfinite(tv):
+                                    table.append({'time': tm, 'height': round(tv, 2), 'type': ttype})
+                        table.sort(key=lambda x: x['time'])
+                        if not hourly and table:
+                            hourly = _synth_hourly_from_table(table)
+                        jsun = results[1] if len(results) > 1 and isinstance(results[1], dict) else {}
+                        jmoon = results[2] if len(results) > 2 and isinstance(results[2], dict) else {}
+                        mp_list = jmoon.get('moonPhase') if isinstance(jmoon.get('moonPhase'), list) else []
+                        mp_idx = min(now_dt.hour if day_obj == today else 12, len(mp_list) - 1) if mp_list else 0
+                        mp0 = mp_list[mp_idx] if mp_list and isinstance(mp_list[mp_idx], dict) else {}
+                        fb_pname, fb_illum, fb_pval = _tide_astro_moon_fallback(lu_info['lunar_day'])
+                        wx_now = None
+                        if day_obj == today:
+                            if len(results) > 3 and isinstance(results[3], dict) and isinstance(results[3].get('now'), dict):
+                                n = results[3]['now']
+                                wx_now = {
+                                    'temp': str(n.get('temp') or ''),
+                                    'text': str(n.get('text') or ''),
+                                    'wind_dir': str(n.get('windDir') or ''),
+                                    'wind_scale': str(n.get('windScale') or ''),
+                                    'wind_speed': str(n.get('windSpeed') or ''),
+                                    'pressure': str(n.get('pressure') or ''),
+                                    'humidity': str(n.get('humidity') or ''),
+                                }
+                                if len(tide_wx_cache) >= 32:
+                                    tide_wx_cache.clear()
+                                tide_wx_cache[sid] = (now_m, wx_now)
+                                tide_wx_fail.pop(sid, None)
+                            elif sid in tide_wx_cache:
+                                wx_now = tide_wx_cache[sid][1]
+                        payload = {
+                            'hourly': hourly,
+                            'table': table,
+                            'sunrise': _hhmm_from_iso(jsun.get('sunrise')),
+                            'sunset': _hhmm_from_iso(jsun.get('sunset')),
+                            'moonrise': _hhmm_from_iso(jmoon.get('moonrise')),
+                            'moonset': _hhmm_from_iso(jmoon.get('moonset')),
+                            'moon_phase': str(mp0.get('name') or '') or fb_pname,
+                            'moon_illum': int(float(mp0.get('illumination') or 0)) if str(mp0.get('illumination') or '').replace('.', '', 1).isdigit() else fb_illum,
+                            'moon_value': round(float(mp0.get('value') or 0.0), 3) if str(mp0.get('value') or '').replace('.', '', 1).isdigit() else fb_pval,
+                            'weather': wx_now,
+                            'offline': False,
+                            'source': '和风海洋潮汐',
+                        }
+                except Exception:
+                    payload = None
+
+            if payload is None:
+                payload = _offline_tide_payload(st, day_obj, lu_info)
+                if day_obj == today and loc_ll:
+                    payload['weather'] = await _tide_fetch_wx_now(request.app.get(SESSION), '', None, sid, loc_ll, now_m, force=force)
+            _enrich_tide_metrics(payload, lu_info['lunar_day'])
+            body_out = {
+                'station': st,
+                'date': date_iso,
+                'weekday': ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][day_obj.weekday()],
+                'lunar': lu_info['lunar_str'],
+                'lunar_day': lu_info['lunar_day'],
+                'tide_kind': lu_info['tide_kind'],
+                **payload,
+            }
+            ttl = _TIDE_LIVE_TTL if not payload.get('offline') else (_TIDE_OFFLINE_ERR_TTL if has_qw else _TIDE_OFFLINE_NOCRED_TTL)
+            if len(tide_data_cache) >= 48:
+                tide_data_cache.clear()
+            tide_data_cache[ckey] = (time.monotonic(), ttl, body_out)
+            return body_out
+
+        # Coalesce concurrent requests for the same (station, date) to avoid duplicate QWeather bursts
+        inflight = None if force else tide_inflight.get(ckey)
+        if inflight is None or inflight.done():
+            inflight = asyncio.create_task(_compute_tide())
+            tide_inflight[ckey] = inflight
+            inflight.add_done_callback(lambda _t, k=ckey, task=inflight: tide_inflight.pop(k, None) if tide_inflight.get(k) is task else None)
+        res_body = await asyncio.shield(inflight)
+        return web.json_response({'ok': True, **res_body}, headers={'Cache-Control': 'no-store'})
+
+    app.router.add_get('/api/home/tide/config', tide_config_api)
+    app.router.add_post('/api/home/tide/config', tide_config_api)
+    app.router.add_get('/api/home/tide/stations', tide_stations_api)
+    app.router.add_get('/api/home/tide/data', tide_data_api)
     app.router.add_get('/api/home/checkins', checkins_api)
     app.router.add_post('/api/home/checkins', checkins_api)
+
+    # ---- Digital Photo Frame APIs (shared storage via thinksmart_photos) ----
+    photo_sum_memo = {'sig': None, 'val': {'count': 0, 'rev': 1, 'fit_mode': 'collage', 'interval': 15, 'active_album': ''}}
+    photo_cmd_box = {'seq': 0, 'action': '', 'album': '', 'at': 0.0}
+
+    async def _photos_summary_fast_async():
+        if _ts_photos is None:
+            return dict(photo_sum_memo['val'])
+        idx_p = _ts_photos.photos_root(STATE) / 'index.json'
+        try:
+            st = idx_p.stat()
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if sig == photo_sum_memo['sig'] and photo_sum_memo['val'] is not None:
+            return dict(photo_sum_memo['val'])
+        val = await _io(lambda: _ts_photos.state_summary(STATE))
+        photo_sum_memo['sig'] = sig
+        photo_sum_memo['val'] = val
+        return dict(val)
+
+    async def get_photos_playback(request):
+        if not _plg_on('photos'):
+            return _plg_off_resp('电子相框插件已关闭')
+        if _ts_photos is None:
+            return web.json_response({'ok': False, 'error': '电子相框模块未安装', 'photos': [], 'albums': []}, status=503)
+        alb = (request.query.get('album') or '').strip()[:32]
+        res = await _io(lambda: _ts_photos.list_playback(STATE, album_override=alb))
+        return web.json_response(res, headers={'Cache-Control': 'no-cache'})
+
+    async def _photo_io(fn):
+        return await asyncio.get_running_loop().run_in_executor(_PHOTO_POOL, fn)
+
+    async def _photo_bg_io(fn):
+        return await asyncio.get_running_loop().run_in_executor(_PHOTO_BG_POOL, fn)
+
+    async def get_photo_file(request):
+        if not _plg_on('photos') or _ts_photos is None:
+            raise web.HTTPNotFound()
+        pid = request.match_info.get('id', '')
+        thumb = request.query.get('thumb') == '1' or request.query.get('size') == 'thumb'
+        local_fp = _ts_photos.resolve_photo_file(pid, thumb=thumb, home_state=STATE)
+        inm = request.headers.get('If-None-Match')
+        if local_fp is not None and inm:
+            try:
+                st = local_fp.stat()
+                loc_etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+                if etag_matches(inm, loc_etag):
+                    return web.Response(status=304, headers={'ETag': loc_etag, 'Cache-Control': 'public, max-age=86400, immutable'})
+            except OSError:
+                pass
+        runner = _io if local_fp is not None else _photo_io
+        try:
+            loaded = await runner(lambda: _ts_photos.load_photo_media(pid, thumb=thumb, home_state=STATE))
+        except _ts_photos.PhotoError as e:
+            return web.Response(status=e.status, text=e.message)
+        except Exception:
+            return web.Response(status=502, text='NAS 照片暂时无法读取')
+        if loaded is None:
+            raise web.HTTPNotFound()
+        raw, etag, meta, is_remote = loaded
+        cc = 'public, max-age=600' if is_remote else 'public, max-age=86400, immutable'
+        if etag_matches(request.headers.get('If-None-Match'), etag):
+            return web.Response(status=304, headers={'ETag': etag, 'Cache-Control': cc})
+        hdrs = {
+            'ETag': etag,
+            'Cache-Control': cc,
+            'X-Content-Type-Options': 'nosniff',
+        }
+        if meta:
+            if meta.get('w'):
+                hdrs['X-Photo-W'] = str(meta['w'])
+            if meta.get('h'):
+                hdrs['X-Photo-H'] = str(meta['h'])
+            if meta.get('orientation'):
+                hdrs['X-Photo-Ori'] = str(meta['orientation'])
+            if meta.get('bg_color'):
+                hdrs['X-Photo-Bg'] = str(meta['bg_color'])
+            if meta.get('taken_at'):
+                hdrs['X-Photo-Taken'] = str(meta['taken_at'])
+        return web.Response(body=raw, content_type='image/webp', headers=hdrs)
+
+    async def post_photo_prefetch(request):
+        if not _plg_on('photos'):
+            return _plg_off_resp('电子相框插件已关闭')
+        if _ts_photos is None:
+            return web.json_response({'ok': False, 'error': '电子相框模块未安装'}, status=503)
+        body = await body_of(request, 8192)
+        raw_ids = body.get('ids') if isinstance(body.get('ids'), list) else []
+        wait_first = bool(body.get('wait_first', False))
+        runner = _photo_io if wait_first else _io
+        try:
+            res = await runner(lambda: _ts_photos.prefetch_photos(raw_ids, home_state=STATE, wait_first=wait_first))
+        except _ts_photos.PhotoError as e:
+            return web.json_response({'ok': False, 'error': e.message}, status=e.status)
+        except Exception as e:
+            return web.json_response({'ok': False, 'error': str(e)}, status=500)
+        return web.json_response(res, headers={'Cache-Control': 'no-cache'})
+
+    async def post_photo_favorite(request):
+        if not _plg_on('photos'):
+            return _plg_off_resp('电子相框插件已关闭')
+        if _ts_photos is None:
+            return web.json_response({'ok': False, 'error': '电子相框模块未安装'}, status=503)
+        body = await body_of(request, 2048)
+        pid = str(body.get('id') or '').strip().lower()
+        fav = bool(body.get('favorite', True))
+        try:
+            res = await _io(lambda: _ts_photos.update_photos([pid], {'favorite': fav}, home_state=STATE))
+        except _ts_photos.PhotoError as e:
+            return web.json_response({'ok': False, 'error': e.message}, status=e.status)
+        _forget_state()
+        return web.json_response({'ok': True, 'id': pid, 'favorite': fav, 'rev': res.get('rev')})
+
+    async def post_photo_hide(request):
+        if not _plg_on('photos'):
+            return _plg_off_resp('电子相框插件已关闭')
+        if _ts_photos is None:
+            return web.json_response({'ok': False, 'error': '电子相框模块未安装'}, status=503)
+        body = await body_of(request, 2048)
+        pid = str(body.get('id') or '').strip().lower()
+        hid = bool(body.get('hidden', True))
+        try:
+            res = await _io(lambda: _ts_photos.update_photos([pid], {'hidden': hid}, home_state=STATE))
+        except _ts_photos.PhotoError as e:
+            return web.json_response({'ok': False, 'error': e.message}, status=e.status)
+        _forget_state()
+        return web.json_response({'ok': True, 'id': pid, 'hidden': hid, 'rev': res.get('rev')})
+
+    async def post_photo_settings(request):
+        if not _plg_on('photos'):
+            return _plg_off_resp('电子相框插件已关闭')
+        if _ts_photos is None:
+            return web.json_response({'ok': False, 'error': '电子相框模块未安装'}, status=503)
+        body = await body_of(request, 4096)
+        try:
+            res = await _io(lambda: _ts_photos.update_settings(body, home_state=STATE))
+        except _ts_photos.PhotoError as e:
+            return web.json_response({'ok': False, 'error': e.message}, status=e.status)
+        _forget_state()
+        return web.json_response({'ok': True, 'settings': res.get('settings'), 'rev': res.get('rev')})
+
+    async def post_photo_tool(request):
+        internal(request)
+        if not _plg_on('photos'):
+            return web.json_response({'ok': False, 'disabled': True, 'text': '电子相框插件已在「设置 → 插件中心」关闭，如需使用请先在设置或管理后台重新开启。'})
+        if _ts_photos is None:
+            return web.json_response({'ok': False, 'text': '电子相框模块还没有安装'})
+        body = await body_of(request, 4096)
+        raw_act = str(body.get('action') or 'open').strip().lower()
+        act_map = {
+            '打开': 'open', '开始': 'open', '播放': 'open', '看照片': 'open', '电子相框': 'open', '相框': 'open',
+            '关闭': 'close', '退出': 'close', '返回': 'close', '关掉': 'close',
+            '下一张': 'next', '换一张': 'next', '切换': 'next', '下张': 'next',
+            '上一张': 'prev', '上张': 'prev', '前一张': 'prev',
+            '暂停': 'pause', '停一下': 'pause', '定格': 'pause',
+            '继续': 'resume', '继续播放': 'resume', '恢复': 'resume',
+            '切换相册': 'album', '相册': 'album',
+            '状态': 'status', '查询': 'status', '有几张': 'status',
+        }
+        act = act_map.get(raw_act, raw_act)
+        alb_q = str(body.get('album') or '').strip()[:32]
+        lib = await _io(lambda: _ts_photos.list_playback(STATE))
+        vis_cnt = int(lib.get('total_visible') or 0)
+        albums = lib.get('albums') or []
+
+        if act == 'status':
+            if vis_cnt <= 0:
+                return web.json_response({'ok': True, 'text': '相框里还没有照片，可以在手机管理后台的电子相框页面上传照片。'})
+            alb_names = '、'.join(a['name'] for a in albums if a.get('count', 0) > 0) or '家庭相册'
+            return web.json_response({'ok': True, 'text': f'电子相框里共有 {vis_cnt} 张照片，包含相册：{alb_names}。'})
+
+        chosen_album = str((lib.get('settings') or {}).get('active_album') or '') if act == 'open' else ''
+        chosen_label = ''
+        if act == 'album' or (act == 'open' and alb_q):
+            alb_low = alb_q.lower()
+            if alb_low in ('全部', '所有', 'all', ''):
+                chosen_album = ''
+                chosen_label = '全部照片'
+            elif alb_low in ('收藏', '精选', '喜欢', '我的收藏', '__fav__', 'fav'):
+                chosen_album = '__fav__'
+                chosen_label = '精选收藏'
+            else:
+                match = next((a for a in albums if str(a['id']).lower() == alb_low or str(a['name']).lower() == alb_low), None)
+                if match is None:
+                    match = next((a for a in albums if alb_low in str(a['name']).lower()), None)
+                if match is None:
+                    avail = '、'.join(a['name'] for a in albums) or '家庭相册'
+                    return web.json_response({'ok': False, 'text': f'没有找到叫「{alb_q}」的相册，目前有：{avail}。'})
+                chosen_album = match['id']
+                chosen_label = match['name']
+            try:
+                await _io(lambda: _ts_photos.update_settings({'active_album': chosen_album}, home_state=STATE))
+            except _ts_photos.PhotoError as e:
+                return web.json_response({'ok': False, 'text': e.message}, status=e.status)
+
+        if act not in ('open', 'close', 'next', 'prev', 'pause', 'resume', 'album'):
+            return web.json_response({'ok': False, 'text': f'不支持的相框操作：{raw_act}'}, status=400)
+
+        photo_cmd_box['seq'] += 1
+        photo_cmd_box['action'] = 'open' if act == 'album' else act
+        photo_cmd_box['album'] = chosen_album
+        photo_cmd_box['at'] = time.monotonic()
+        _forget_state()
+
+        if act == 'open':
+            if vis_cnt <= 0:
+                return web.json_response({'ok': True, 'text': '已打开电子相框，不过里面还没有照片，可以在管理后台上传。'})
+            extra = f'，当前播放{chosen_label}' if chosen_label else ''
+            return web.json_response({'ok': True, 'text': f'好的，已打开电子相框{extra}。'})
+        if act == 'album':
+            return web.json_response({'ok': True, 'text': f'好的，已切换到「{chosen_label}」并打开相框。'})
+        if act == 'close':
+            return web.json_response({'ok': True, 'text': '好的，已退出电子相框。'})
+        if act == 'next':
+            return web.json_response({'ok': True, 'text': '好的，已切换到下一张照片。'})
+        if act == 'prev':
+            return web.json_response({'ok': True, 'text': '好的，已切回上一张照片。'})
+        if act == 'pause':
+            return web.json_response({'ok': True, 'text': '好的，已暂停照片轮播。'})
+        return web.json_response({'ok': True, 'text': '好的，继续轮播照片。'})
+
+    nas_auto_task = {'t': None}
+
+    async def _boot_nas_photo_sync(_app_inst):
+        if _ts_photos is None or STATE != Path('/var/lib/thinksmart-home'):
+            return
+        async def _nas_loop():
+            await asyncio.sleep(10.0)
+            did_boot_opt = False
+            last_nas_check = -600.0
+            while True:
+                if _plg_on('photos'):
+                    if not did_boot_opt:
+                        did_boot_opt = True
+                        # 1. Boot maintenance: re-optimize any oversized local photos once
+                        with contextlib.suppress(Exception):
+                            opt = await _photo_bg_io(lambda: _ts_photos.optimize_existing_local_photos(STATE))
+                            if opt.get('optimized'):
+                                _forget_state()
+                    # 2. Ultra-lightweight 30s watcher: any raw image copied to photos/import/ or photos/ is auto-oriented & compressed to native WebP
+                    with contextlib.suppress(Exception):
+                        if await _photo_bg_io(lambda: _ts_photos.has_local_inbox_files(STATE)):
+                            imp = await _photo_bg_io(lambda: _ts_photos.ingest_local_inbox(STATE))
+                            if imp.get('imported'):
+                                _forget_state()
+                    # 3. Scheduled NAS auto-sync check every 10 minutes
+                    now_m = time.monotonic()
+                    if (now_m - last_nas_check) >= 600.0:
+                        last_nas_check = now_m
+                        with contextlib.suppress(Exception):
+                            lib = await _photo_bg_io(lambda: _ts_photos.list_library(STATE, redact_nas=False))
+                            nas = lib.get('nas') or {}
+                            hrs = int(nas.get('auto_sync_hours') or 0)
+                            if nas.get('enabled') and nas.get('host') and hrs > 0:
+                                last_at = int(nas.get('last_sync_at') or 0)
+                                interval_s = 1800 if nas.get('last_sync_ok') is False else (hrs * 3600)
+                                if (time.time() - last_at) >= interval_s:
+                                    await _photo_bg_io(lambda: _ts_photos.sync_nas_blocking(STATE))
+                                    _forget_state()
+                await asyncio.sleep(30.0)
+        nas_auto_task['t'] = asyncio.create_task(_nas_loop())
+
+    async def _stop_nas_photo_sync(_app_inst):
+        t = nas_auto_task.get('t')
+        if t is not None:
+            t.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+
+    app.on_startup.append(_boot_nas_photo_sync)
+    app.on_cleanup.append(_stop_nas_photo_sync)
+
+    async def post_photo_sync(request):
+        internal(request)
+        if not _plg_on('photos') or _ts_photos is None:
+            return web.json_response({'ok': False, 'plugin_disabled': 'photos', 'error': '电子相框插件未开启'}, status=409)
+        try:
+            res = await _photo_bg_io(lambda: _ts_photos.sync_nas_blocking(STATE, prefetch_after=False))
+            _forget_state()
+            return web.json_response({
+                'ok': bool(res.get('ok', True)) if isinstance(res, dict) else True,
+                'added': int((res or {}).get('added', 0)) if isinstance(res, dict) else 0,
+                'removed': int((res or {}).get('pruned', (res or {}).get('removed', 0))) if isinstance(res, dict) else 0,
+                'total': int((res or {}).get('total', 0)) if isinstance(res, dict) else 0,
+                'message': str((res or {}).get('message') or 'NAS 照片同步完成') if isinstance(res, dict) else 'NAS 照片同步完成',
+            })
+        except Exception as exc:
+            st_err = int(getattr(exc, 'status', 502) or 502)
+            if not (400 <= st_err < 600):
+                st_err = 502
+            err_txt = str(exc or '').strip()
+            msg = err_txt if err_txt.startswith('NAS ') else f'NAS 同步失败：{err_txt}'
+            out_err: dict[str, object] = {'ok': False, 'error': msg}
+            if st_err == 409 and '正在同步' in err_txt:
+                out_err['busy'] = True
+            return web.json_response(out_err, status=st_err)
+
+    app.router.add_get('/api/home/photos', get_photos_playback)
+    app.router.add_get('/api/home/photos/file/{id}', get_photo_file)
+    app.router.add_post('/api/home/photos/prefetch', post_photo_prefetch)
+    app.router.add_post('/api/home/photos/favorite', post_photo_favorite)
+    app.router.add_post('/api/home/photos/hide', post_photo_hide)
+    app.router.add_post('/api/home/photos/settings', post_photo_settings)
+    app.router.add_post('/api/home/photos/tool', post_photo_tool)
+    app.router.add_post('/api/home/photos/sync', post_photo_sync)
     async def preflight(_request):
         return web.Response(status=204)
 
     for path in (
         '/api/home/inbox', '/api/home/inbox/ack', '/api/home/orient', '/api/home/messages/play',
         '/api/home/config', '/api/home/cities/search', '/api/home/state', '/api/home/weather', '/api/home/weather/detail', '/api/home/alarms',
-        '/api/home/countdowns', '/api/home/countdowns/convert', '/api/home/dict', '/api/home/fx', '/api/home/vocab', '/api/home/schedules', '/api/home/worldclock', '/api/home/checkins',
+        '/api/home/countdowns', '/api/home/countdowns/convert', '/api/home/dict', '/api/home/fx', '/api/home/vocab', '/api/home/schedules', '/api/home/worldclock', '/api/home/tide/config', '/api/home/tide/stations', '/api/home/tide/data', '/api/home/checkins',
+        '/api/home/photos', '/api/home/photos/prefetch', '/api/home/photos/favorite', '/api/home/photos/hide', '/api/home/photos/settings',
+        '/api/home/muse/card/action',
     ):
         app.router.add_route('OPTIONS', path, preflight)
     return app

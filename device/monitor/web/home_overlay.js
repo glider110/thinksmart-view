@@ -71,7 +71,7 @@
   .app{contain:layout style paint;transition:visibility 0s linear 0s}
   html.ts-homeload .app{visibility:hidden!important;pointer-events:none!important;transition:none!important}
   html.ts-xz-covered .app{visibility:hidden!important;pointer-events:none!important;transition:visibility 0s linear .14s}
-  html.ts-xz-covered body>*:not(#tsHomeLayer):not(#tsSubLayer):not(#tsSaverLayer):not(#tsMsgCard):not(#tsVoicePill):not(#tsNotice):not(#sheet):not(#settings):not(#wifi):not(#toast):not(#hud):not(#powerOff):not(#ring):not(#tsRotCover):not(#tsVoiceCard):not(#tsOrHint):not(.tskb-dock):not(style):not(script){visibility:hidden!important;pointer-events:none!important;transition:visibility 0s linear .14s}
+  html.ts-xz-covered body>*:not(#tsHomeLayer):not(#tsSubLayer):not(#tsSaverLayer):not(#tsMsgCard):not(#tsMuseActCard):not(#tsVoicePill):not(#tsNotice):not(#sheet):not(#settings):not(#wifi):not(#toast):not(#hud):not(#powerOff):not(#ring):not(#tsRotCover):not(#tsVoiceCard):not(#tsOrHint):not(.tskb-dock):not(style):not(script){visibility:hidden!important;pointer-events:none!important;transition:visibility 0s linear .14s}
   #settings,#wifi,#sheet{z-index:9200}
   #wifi{z-index:9205}
   #sheet{z-index:9210}
@@ -128,6 +128,24 @@
   html.ts-portrait.ts-rot270 #tsMsgCard{left:0;transform:rotate(-90deg) translate(-50%,22px)}
   html.ts-portrait.ts-rot270 #tsMsgCard.show{animation-name:tsMsgDropQ}
   html.ts-portrait #tsMsgCard .tm-t{max-height:200px}
+  #tsMuseActCard{position:fixed;left:50%;top:22px;transform:translateX(-50%);z-index:9495;width:min(820px,calc(100vw - 44px));padding:20px 24px;border-radius:26px;background:#101b2c;border:2px solid #4fa89b;box-shadow:0 16px 36px rgba(0,0,0,.55);color:#f3f6fb;display:none;flex-direction:column;gap:12px;font-family:"Noto Sans CJK SC","PingFang SC",sans-serif}
+  #tsMuseActCard.show{display:flex}
+  #tsMuseActCard[data-tone="warn"]{border-color:#e0a448}
+  #tsMuseActCard[data-tone="alert"]{border-color:#e05a4f}
+  #tsMuseActCard .tma-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:18px;font-weight:700;color:#7dd8c9}
+  #tsMuseActCard .tma-ttl{font-size:25px;font-weight:700;line-height:1.3}
+  #tsMuseActCard .tma-body{font-size:20px;line-height:1.45;color:#d6deea;white-space:pre-line;max-height:140px;overflow:hidden}
+  #tsMuseActCard .tma-acts{display:flex;flex-wrap:wrap;gap:12px;margin-top:4px}
+  #tsMuseActCard .tma-btn{height:56px;min-width:120px;padding:0 22px;border:0;border-radius:16px;font:700 20px "Noto Sans CJK SC","PingFang SC",sans-serif;cursor:pointer;touch-action:manipulation;background:#20314a;color:#eef3fa}
+  #tsMuseActCard .tma-btn.primary{background:#2d9d8f;color:#fff}
+  #tsMuseActCard .tma-btn.danger{background:#d44b3e;color:#fff}
+  #tsMuseActCard .tma-btn:disabled{opacity:.55}
+  html.ts-light #tsMuseActCard{background:#f7f4ee;color:#18191b;box-shadow:0 12px 28px rgba(24,20,14,.2)}
+  html.ts-light #tsMuseActCard .tma-body{color:#3c4048}
+  html.ts-light #tsMuseActCard .tma-btn{background:#e5dfd4;color:#18191b}
+  html.ts-portrait #tsMuseActCard{top:50%;left:100%;width:740px;max-width:none;transform-origin:0 0;transform:rotate(90deg) translate(-50%,22px)}
+  html.ts-portrait.ts-rot270 #tsMuseActCard{left:0;transform:rotate(-90deg) translate(-50%,22px)}
+  html.ts-saver-on #tsMuseActCard{opacity:0!important;visibility:hidden!important;pointer-events:none!important}
   /* 第二轮：转的时候先用底色盖住，新的排版画好再淡出，看不到半截的页面 */
   #tsRotCover{position:fixed;inset:0;z-index:9990;background:#0a111e;opacity:0;visibility:hidden;pointer-events:none;transition:opacity .13s ease,visibility 0s linear .13s}
   #tsRotCover.on{opacity:1;visibility:visible;transition:none}
@@ -268,7 +286,45 @@
   #tsSaverLayer.guard{visibility:visible;pointer-events:auto;z-index:9995}
   #tsSaverLayer.blank-dim{transition:none}
   #tsSaverLayer[data-style="flip"]{--sv-w:1160px;--sv-dw:224px;--sv-dh:376px;--sv-dg:22px}
+  #tsSaverLayer[data-style="photo"]{--sv-w:1160px;--sv-dw:224px;--sv-dh:376px;--sv-dg:22px}
   #tsSaverLayer[data-style="black"] .ts-sv-stage{display:none!important}
+  #tsSaverLayer[data-style="photo"].has-photos .ts-sv-stage{display:none!important}
+  #tsSaverLayer:not(.on)[data-style="photo"] .ts-sv-stage{display:none!important}
+  #tsSaverLayer[data-style="photo"]:not(.has-photos) .ts-sv-flip{display:flex;justify-content:space-between}
+  html.ts-portrait #tsSaverLayer[data-style="photo"]:not(.has-photos){--sv-w:664px;--sv-dw:236px;--sv-dh:370px;--sv-dg:26px;--sv-cw:664px;--sv-ch:486px}
+  html.ts-portrait #tsSaverLayer[data-style="photo"]:not(.has-photos) .ts-sv-flip{flex-direction:column;gap:26px}
+  .ts-sv-photo{position:absolute;inset:0;z-index:1;display:none;background:#080a0f;overflow:hidden}
+  #tsSaverLayer[data-style="photo"].has-photos .ts-sv-photo{display:block}
+  #tsSaverLayer.night .ts-sv-photo::after{content:"";position:absolute;inset:0;z-index:6;pointer-events:none;background:rgba(0,0,0,.44)}
+  #tsSaverLayer.blank-dim .ts-sv-photo{opacity:.42}
+  #tsSaverLayer.blank-dim.night-dim .ts-sv-photo{opacity:.28}
+  .ts-svp-layer{position:absolute;inset:0;opacity:0;transition:opacity .85s ease;overflow:hidden;display:flex;align-items:center;justify-content:center}
+  #tsSaverLayer.blank-dim .ts-svp-layer{transition:none}
+  .ts-svp-layer.active{opacity:1;z-index:2}
+  .ts-svp-layer.leaving{opacity:0;z-index:1}
+  .ts-svp-bg{position:absolute;inset:0}
+  .ts-svp-single{position:relative;z-index:2;width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  .ts-svp-single img{max-width:100%;max-height:100%;object-fit:contain;display:block;border-radius:6px;box-shadow:0 12px 32px rgba(0,0,0,.48)}
+  .ts-svp-single.cover img{width:100%;height:100%;max-width:none;max-height:none;object-fit:cover;border-radius:0;box-shadow:none}
+  .ts-svp-pair{position:relative;z-index:2;width:100%;height:100%;padding:18px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:minmax(0,1fr);gap:16px}
+  .ts-svp-pair.vertical{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) minmax(0,1fr)}
+  .ts-svp-slot{position:relative;min-width:0;min-height:0;border-radius:16px;overflow:hidden;background:rgba(12,15,22,.6);box-shadow:0 12px 28px rgba(0,0,0,.45);border:1px solid rgba(255,255,255,.09)}
+  .ts-svp-slot img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+  @keyframes tsSvpKb{0%{transform:scale(1)}100%{transform:scale(1.05)}}
+  #tsSaverLayer.on .ts-sv-photo.kb .ts-svp-layer.active img,#tsSaverLayer.on .ts-sv-photo.kb .ts-svp-layer.leaving img{animation:tsSvpKb var(--svp-kb-d,18s) ease-out forwards}
+  #tsSaverLayer:not(.on) .ts-sv-photo img,#tsSaverLayer.blank-dim .ts-sv-photo img{animation:none!important}
+  .ts-svp-scrim{position:absolute;left:0;right:0;bottom:0;height:210px;z-index:4;pointer-events:none;background:linear-gradient(180deg,rgba(0,0,0,0) 0%,rgba(0,0,0,.58) 100%)}
+  .ts-svp-hud{position:absolute;left:32px;right:32px;bottom:26px;z-index:5;display:flex;align-items:flex-end;justify-content:space-between;gap:18px;pointer-events:none;transform:translate3d(var(--sv-dx,0px),var(--sv-dy,0px),0);transition:transform .65s ease}
+  .ts-svp-cl{display:flex;flex-direction:column;gap:4px;text-shadow:0 2px 14px rgba(0,0,0,.78)}
+  .ts-svp-t{font-size:66px;line-height:70px;font-weight:700;letter-spacing:-1px;font-variant-numeric:tabular-nums;color:#fff}
+  .ts-svp-m{display:flex;align-items:center;gap:14px;font-size:20px;line-height:26px;color:rgba(255,255,255,.88)}
+  .ts-svp-cr{max-width:520px;display:flex;flex-direction:column;align-items:flex-end;gap:6px;text-align:right;text-shadow:0 2px 12px rgba(0,0,0,.78)}
+  .ts-svp-cap{font-size:24px;line-height:32px;font-weight:700;color:#fff}
+  .ts-svp-sub{font-size:20px;line-height:26px;color:rgba(255,255,255,.86);padding:4px 14px;border-radius:999px;background:rgba(0,0,0,.44);border:1px solid rgba(255,255,255,.16)}
+  .ts-svp-nt{display:flex;align-items:center;gap:14px;font-size:20px;line-height:26px;color:var(--sv-acc)}
+  html.ts-portrait .ts-svp-hud{left:22px;right:22px;bottom:22px;flex-direction:column;align-items:flex-start;gap:10px}
+  html.ts-portrait .ts-svp-cr{align-items:flex-start;text-align:left;max-width:100%}
+  html.ts-portrait .ts-svp-t{font-size:56px;line-height:60px}
   html.ts-portrait #tsSaverLayer{inset:auto;left:0;top:0;width:100vh;height:100vw;transform-origin:0 0;transform:translateX(100vw) rotate(90deg)}
   html.ts-portrait.ts-rot270 #tsSaverLayer{transform:translateY(100vh) rotate(-90deg)}
   html.ts-portrait #tsSaverLayer[data-style="classic"]{--sv-w:482px;--sv-dw:226px;--sv-dh:346px;--sv-dg:30px}
@@ -320,7 +376,7 @@
   #tsSaverLayer.night .ts-sv-half{filter:brightness(.62)}
   /* 下面一行：左边日期农历，右边天气和要留意的事 */
   .ts-sv-foot{display:flex;justify-content:space-between;align-items:flex-start;margin-top:50px}
-  #tsSaverLayer[data-style="flip"] .ts-sv-foot{margin-top:42px;padding:0 8px}
+  #tsSaverLayer[data-style="flip"] .ts-sv-foot,#tsSaverLayer[data-style="photo"]:not(.has-photos) .ts-sv-foot{margin-top:42px;padding:0 8px}
   .ts-sv-fl,.ts-sv-fr{display:flex;flex-direction:column;gap:8px}
   .ts-sv-fl{flex:none;width:0}            /* 左列不占宽：上下两行各排各的，右列总是和数字的右边对齐 */
   .ts-sv-fr{flex:1;min-width:0;align-items:flex-end}
@@ -334,7 +390,7 @@
   .ts-sv-it{display:inline-flex;align-items:center;gap:9px;font-variant-numeric:tabular-nums}
   .ts-sv-it svg{flex:none;width:25px;height:25px}
   .ts-sv-it.hot{color:var(--sv-acc)}
-  .ts-sv-pill{position:absolute;bottom:26px;left:50%;transform:translateX(-50%);padding:0 24px;border-radius:999px;background:#1b1d22;box-shadow:inset 0 0 0 1px #33363e;color:#e6e9ef;font-size:20px;line-height:46px;font-weight:700;opacity:0;pointer-events:none;transition:opacity .2s ease;white-space:nowrap}
+  .ts-sv-pill{position:absolute;z-index:10;bottom:26px;left:50%;transform:translateX(-50%);padding:0 24px;border-radius:999px;background:#1b1d22;box-shadow:inset 0 0 0 1px #33363e;color:#e6e9ef;font-size:20px;line-height:46px;font-weight:700;opacity:0;pointer-events:none;transition:opacity .2s ease;white-space:nowrap}
   html.ts-portrait #tsSaverLayer .ts-sv-pill{bottom:18px}
   .ts-sv-pill.show{opacity:1}
   #tsSaverLayer.blank-dim .ts-sv-pill{display:none!important}
@@ -470,7 +526,7 @@
   }
 
   /* ---------------- message card (unread phone messages, until 「收到」) ---------------- */
-  let card = null, dismissInboxById = () => {}, triggerInboxPoll = () => {}, isHomeActiveView = () => false, isSaverOn = () => false, syncInboxSchedule = () => {}, stopOverlayClip = () => {}, inboxUnread = () => ({ n: 0, due: false });
+  let card = null, dismissInboxById = () => {}, triggerInboxPoll = () => {}, isHomeActiveView = () => false, isSaverOn = () => false, syncInboxSchedule = () => {}, stopOverlayClip = () => {}, inboxUnread = () => ({ n: 0, due: false }), musePageOpen = false, hideMuseActCard = () => {};
   if (!framed) {
     card = document.createElement('div'); card.id = 'tsMsgCard'; card.setAttribute('role', 'alert');
     card.innerHTML = `<div class="tm-b"><div class="tm-h"><span class="tm-tag">${msgIco}新留言</span><span id="tsMsgMeta"></span></div><div class="tm-t" id="tsMsgText"></div></div><button id="tsMsgAck">收到</button><button id="tsMsgDismiss" style="display:none">收到</button>`;
@@ -553,7 +609,79 @@
       if (msgDismissEl) msgDismissEl.style.display = isReplaying ? '' : 'none';
       shownMsg = m.id; if (!card.classList.contains('show')) card.classList.add('show');
     }
-    let inboxFetching = false, inboxPending = false, inboxAckEpoch = 0, retryMsgId = null, overlayClipUntil = 0, lastCdOpenSeq = null, lastCdCloseSeq = null;
+    let inboxFetching = false, inboxPending = false, inboxAckEpoch = 0, retryMsgId = null, overlayClipUntil = 0, lastCdOpenSeq = null, lastCdCloseSeq = null, lastPhotoCmdSeq = null;
+    const museActEl = document.createElement('div');
+    museActEl.id = 'tsMuseActCard';
+    museActEl.setAttribute('role', 'dialog');
+    museActEl.setAttribute('aria-label', 'Muse 操作确认');
+    document.body.appendChild(museActEl);
+    let museActShownId = '', museActBusy = false;
+    const museActDismissed = new Set();
+    hideMuseActCard = () => {
+      if (museActShownId) { museActShownId = ''; museActEl.classList.remove('show'); }
+    };
+    const escHtml = s => String(s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    function handleMusePendingCard(mc) {
+      const musePg = document.getElementById('musePage');
+      const museOpen = musePageOpen || !!(musePg && musePg.classList.contains('show'));
+      if (!mc || typeof mc !== 'object' || !mc.id || !mc.card || !Array.isArray(mc.card.actions) || !mc.card.actions.length || document.body.classList.contains('ringing') || museOpen) {
+        if (museActShownId) { museActShownId = ''; museActEl.classList.remove('show'); }
+        return;
+      }
+      if (museActDismissed.has(mc.id) || museActBusy) return;
+      if (museActShownId === mc.id && museActEl.classList.contains('show')) return;
+      museActShownId = mc.id;
+      const c = mc.card;
+      museActEl.dataset.tone = c.tone || 'info';
+      const kpi = c.metric ? ` · ${c.metric}${c.delta ? ' (' + c.delta + ')' : ''}` : '';
+      museActEl.innerHTML = `<div class="tma-hd"><span>Muse 确认卡片${c.badge ? ' · ' + escHtml(c.badge) : ''}</span><button class="tma-btn" style="height:36px;min-width:64px;padding:0 12px;font-size:15px" type="button" data-tma-close="1">稍后</button></div>`
+        + `<div class="tma-ttl">${escHtml(c.title || 'Muse 提醒')}${escHtml(kpi)}</div>`
+        + `<div class="tma-body">${escHtml(c.body || '')}</div>`
+        + `<div class="tma-acts">` + c.actions.map(a => `<button class="tma-btn${a.style === 'primary' ? ' primary' : (a.style === 'danger' ? ' danger' : '')}" type="button" data-tma-act="${escHtml(a.id || '')}">${escHtml(a.label || a.id || '确认')}</button>`).join('') + `</div>`;
+      museActEl.classList.add('show');
+    }
+    museActEl.onclick = async e => {
+      if (e.target.closest('[data-tma-close]')) {
+        if (museActShownId) museActDismissed.add(museActShownId);
+        museActShownId = '';
+        museActEl.classList.remove('show');
+        return;
+      }
+      const btn = e.target.closest('[data-tma-act]');
+      if (!btn || museActBusy || !museActShownId) return;
+      const cid = museActShownId, aid = btn.dataset.tmaAct || '';
+      museActBusy = true;
+      museActEl.querySelectorAll('button').forEach(b => { b.disabled = true; });
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const to = ctrl ? setTimeout(() => ctrl.abort(), 30000) : 0;
+      try {
+        const r = await fetch(HOME + '/api/home/muse/card/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ card_id: cid, action_id: aid }),
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+        const j = await r.json().catch(() => ({}));
+        if (typeof window.toast === 'function') window.toast((j && (j.message || j.error)) || (r.ok ? '已执行' : '执行失败'));
+        const shouldDismiss = r.ok || !!(j && (j.already_handled || j.card_missing)) || (r.status === 409 && j && j.retryable === false);
+        if (shouldDismiss) {
+          museActDismissed.add(cid);
+          museActShownId = '';
+          museActEl.classList.remove('show');
+          inboxEtag = '';
+        } else if (j && j.retryable === false) {
+          museActEl.querySelectorAll('button').forEach(b => { b.disabled = (b === btn); });
+        } else {
+          museActEl.querySelectorAll('button').forEach(b => { b.disabled = false; });
+        }
+      } catch (err) {
+        museActEl.querySelectorAll('button').forEach(b => { b.disabled = false; });
+        if (typeof window.toast === 'function') window.toast('执行失败，请重试');
+      } finally {
+        if (to) clearTimeout(to);
+        museActBusy = false;
+      }
+    };
     stopOverlayClip = () => {
       if (Date.now() < overlayClipUntil) {
         overlayClipUntil = 0;
@@ -585,11 +713,12 @@
     };
     async function pollInbox() {
       if (document.hidden || isBlankPhase()) { clearTimeout(inboxTimer); inboxTimer = 0; inboxNextDue = 0; return; }
-      if (!pluginOn('messages')) {
-        if (unreadCache.length || unreadTotal || shownMsg !== null) {
-          unreadCache = []; unreadTotal = 0; shownMsg = null;
-          card?.classList.remove('show');
-        }
+      const msgOn = pluginOn('messages');
+      if (!msgOn && (unreadCache.length || unreadTotal || shownMsg !== null)) {
+        unreadCache = []; unreadTotal = 0; shownMsg = null;
+        card?.classList.remove('show');
+      }
+      if (!msgOn && !pluginOn('photos') && !pluginOn('countdown') && !pluginOn('muse')) {
         armInboxTimer(10000);
         return;
       }
@@ -631,6 +760,32 @@
             if (!homeOk) setTimeout(sendCloseCd, 140);
           }
         }
+        const phSeq = Number(j?.photo_cmd_seq) || 0;
+        if (lastPhotoCmdSeq === null) {
+          lastPhotoCmdSeq = phSeq;
+        } else if (phSeq > lastPhotoCmdSeq) {
+          lastPhotoCmdSeq = phSeq;
+          const phAct = String(j?.photo_cmd_action || '');
+          if (isXZ && pluginOn('photos') && j?.photo_cmd_fresh && !document.body.classList.contains('ringing')) {
+            if (phAct === 'open' || phAct === 'next' || phAct === 'prev') {
+              if (typeof window.__tsWakeSaver === 'function') window.__tsWakeSaver();
+              closeBrightness(false);
+              forceCloseSheets();
+              if (typeof vcDismissCard === 'function') vcDismissCard();
+              if (subOpen) closeSub(true);
+              else showHome();
+              if (phAct === 'open') {
+                const sendOpenPh = () => { try { homeFrameRef?.contentWindow?.postMessage({ ts: 'home', openPhotos: true }, HOME); } catch (e) {} };
+                sendOpenPh();
+                if (!homeOk) setTimeout(sendOpenPh, 140);
+              }
+            } else if (phAct === 'close' || phAct === 'pause' || phAct === 'resume') {
+              try { homeFrameRef?.contentWindow?.postMessage({ ts: 'home', photoCmd: phAct }, HOME); } catch (e) {}
+            }
+          }
+        }
+        if (typeof handleMusePendingCard === 'function') handleMusePendingCard(j?.muse_pending_card);
+        if (!msgOn) return;
         const nextTotal = Number(j?.count) || 0;
         if (nextTotal === 0 && unreadTotal === 0 && unreadCache.length === 0 && shownMsg === null) return;
         unreadCache = Array.isArray(j?.unread) ? j.unread.slice() : [];
@@ -763,7 +918,8 @@
   let homeOk = false, readyTimer = 0;
   let subOpen = false, subUrl = '', subShowTimer = 0, activeSub = null;
   let saverShown = false, triggerOrientPoll = () => {};
-  const isBlankPhase = () => typeof window.__tsIsBlankPhase === 'function' && window.__tsIsBlankPhase();
+  // 2026-12-17 Claude r85：写成函数声明（会提前），开机那次查留言在这一行之前就要用到它
+  function isBlankPhase() { return typeof window.__tsIsBlankPhase === 'function' && window.__tsIsBlankPhase(); }
   const subEntries = new Map(), subPauseTimers = new Map(), subEvictTimers = new Map();
   const BUSY = new Set(['listening', 'thinking', 'speaking']);
   const AUDIO_BUSY = new Set(['connecting', 'listening', 'thinking', 'speaking']);
@@ -794,6 +950,14 @@
   document.body.appendChild(voicePill);
   const voicePillTxt = $('tsVoicePillTxt');
   let vcShown = false, tutorAudioPausedForVoice = false, vcTool = () => '', vcSync = () => {};   // 卡片那段在后面，先留好钩子
+  window.__tsSetMusePageOpen = on => {
+    const next = !!on;
+    if (next) hideMuseActCard();
+    if (next !== musePageOpen) {
+      musePageOpen = next;
+      syncVoicePill();
+    }
+  };
   const isRecognising = () => { try { return !!(typeof ui !== 'undefined' && ui.status && ui.status.recognising); } catch (e) { return false; } };
   const isWakeSilent = () => { try { return !!((typeof ui !== 'undefined' && ui.status && ui.status.wake_silent) || window.__tsUi?.status?.wake_silent); } catch (e) { return false; } };
   const isMuseRoute = () => { try { return ((typeof ui !== 'undefined' && ui.status && ui.status.active_route) || window.__tsUi?.status?.active_route) === 'muse'; } catch (e) { return false; } };
@@ -830,7 +994,8 @@
     } else {
       tutorAudioPausedForVoice = false;
     }
-    const lbl = !vcShown && !ringing ? voiceStateText(st) : '';
+    const hideForMusePage = musePageOpen && isHomeActiveView() && (isMuseCall() || isMuseRoute());
+    const lbl = !vcShown && !ringing && !hideForMusePage ? voiceStateText(st) : '';
     if (lbl) {
       if (voicePill.dataset.st !== st) voicePill.dataset.st = st;
       if (voicePillTxt.textContent !== lbl) voicePillTxt.textContent = lbl;
@@ -849,6 +1014,34 @@
       if (b) b.style.transform = `scaleY(${(0.2 + v * (0.42 + 0.38 * Math.abs(Math.sin(t + i * 1.1)))).toFixed(2)})`;
     }
   });
+  /* 2026-12-17 Claude r85：小伙伴主题（球球）跟着语音动。主页开着小伙伴、看得见时发 {buddyFeed:true} 来，这边才把语音状态
+     （st：idle / connecting / listening / thinking / speaking；ring 响铃；muse 是缪斯在说；silent 叫醒词还在核对、胶囊不出来）、
+     说话音量（在听 / 在说时最多每 66 毫秒一次）和小智这次回答到现在的文字转给主页（{ts:'home', voice:{…}}）；别的主题什么都不转。 */
+  let buddyFeed = false, buddySig = '', buddyLvlAt = 0;
+  const buddyPost = voice => { try { homeFrameRef?.contentWindow?.postMessage({ ts: 'home', voice }, HOME); } catch (e) {} };
+  function buddyVoiceSync(force) {
+    if (!buddyFeed) return;
+    const st = document.body.dataset.state || 'idle';
+    const v = { st, ring: document.body.classList.contains('ringing'), muse: isMuseRoute() || isMuseCall(), silent: st === 'connecting' && isWakeSilent() };
+    const sig = `${v.st}|${v.ring ? 1 : 0}|${v.muse ? 1 : 0}|${v.silent ? 1 : 0}`;
+    if (sig === buddySig && !force) return;
+    buddySig = sig;
+    buddyPost(v);
+  }
+  window.__tsBuddyFeed = on => { buddyFeed = !!on; buddySig = ''; if (buddyFeed) buddyVoiceSync(true); };
+  new MutationObserver(() => buddyVoiceSync(false)).observe(document.body, { attributes: true, attributeFilter: ['data-state', 'class'] });
+  addEventListener('ts-voice-level', e => {
+    if (!buddyFeed) return;
+    const now = performance.now();
+    if (now - buddyLvlAt < 66) return;
+    buddyLvlAt = now;
+    buddyPost({ lvl: Math.round(Math.max(0, Math.min(1, Number(e.detail?.v) || 0)) * 100) / 100 });
+  });
+  addEventListener('ts-voice-msg', e => {
+    const m = e.detail;
+    if (!buddyFeed || !m || m.role !== 'bot' || typeof m.text !== 'string') return;
+    buddyPost({ say: m.text.slice(0, 400) });
+  });
   function stopVoice() {
     if (isMuseCall()) {
       fetch('/api/muse/call/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
@@ -858,10 +1051,17 @@
     fetch(st === 'speaking' || st === 'thinking' ? '/api/abort' : '/api/end', { method: 'POST' }).catch(() => {});
   }
   const openChat = () => openUnifiedSettings('chat');   // 看全部对话：设置里的「对话」
-  $('tsVpExpand').onclick = e => { e.stopPropagation(); openChat(); };
+  $('tsVpExpand').onclick = e => {
+    e.stopPropagation();
+    if (isMuseCall() || isMuseRoute()) {
+      if (typeof window.__tsOpenHomeMuse === 'function') window.__tsOpenHomeMuse();
+    } else {
+      openChat();
+    }
+  };
   $('tsVpStop').onclick = e => { e.stopPropagation(); stopVoice(); };
   voicePill.onclick = () => {
-    if (isMuseCall()) {
+    if (isMuseCall() || isMuseRoute()) {
       if (typeof window.__tsOpenHomeMuse === 'function') window.__tsOpenHomeMuse();
       return;
     }
@@ -878,7 +1078,7 @@
     timer: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13.5" r="7.5"/><path d="M12 10v3.5l2.5 1.5M9.5 3h5"/></svg>',
   };
   let noticeKey = '', noticeTick = 0;
-  const nEsc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const nEsc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const nPad = n => String(n).padStart(2, '0');
   const nHm = t => { const d = new Date(t * 1000); return nPad(d.getHours()) + ':' + nPad(d.getMinutes()); };
   const nLeft = t => { const s = Math.max(0, Math.round(t - Date.now() / 1000)), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h}:${nPad(m)}:${nPad(s % 60)}` : `${nPad(m)}:${nPad(s % 60)}`; };
@@ -1142,6 +1342,7 @@
       root.classList.add('ts-sub');
       syncSubOpaque(true);
       apply();
+      if (typeof window.__tsSyncScreensaver === 'function') window.__tsSyncScreensaver();
       syncSubVis(entry, true, true);
       if (entry.pendingCmd) {
         const cmdToSend = entry.pendingCmd; entry.pendingCmd = '';
@@ -1154,6 +1355,7 @@
     subLabelEl.textContent = u.port === '8091' ? '正在打开 QQ音乐' : (u.port === '8096' ? '正在打开 AI讲题' : (u.port === '8098' ? '正在打开播客' : (u.port === '8099' ? '正在打开云盘' : '正在连接服务器')));
     root.classList.add('ts-sub');
     apply();
+    if (typeof window.__tsSyncScreensaver === 'function') window.__tsSyncScreensaver();
     if (!entry.loading) {
       entry.loading = true;
       entry.startedAt = Date.now();
@@ -1530,6 +1732,7 @@
     else if (p === 'schedule') window.__tsOpenHomeTools('sched', nav.query || '');
     else if (p === 'fx') window.__tsOpenHomeTools('fx');
     else if (p === 'worldclock') window.__tsOpenHomeTools('worldclock');
+    else if (p === 'tide') window.__tsOpenHomeTools('tide');
     else if (p === 'settings') {
       if (subOpen) closeSub(false);
       openUnifiedSettings(nav.section || true);
@@ -1542,6 +1745,7 @@
     else if (p === 'timer') window.__tsOpenHomeFocus();
     else if (p === 'sleep') window.__tsOpenHomeSleep();
     else if (p === 'muse') window.__tsOpenHomeMuse();
+    else if (p === 'photos') { if (pluginOn('photos')) window.__tsOpenHomePhotos(); }
   };
   window.__tsOpenHomePanel = payload => {
     window.__tsGoHome();
@@ -1562,6 +1766,7 @@
   window.__tsOpenHomeMessages = () => window.__tsOpenHomePanel({ openMessages: true });
   window.__tsOpenHomeCheckins = () => window.__tsOpenHomePanel({ openCheckins: true });
   window.__tsOpenHomeMuse = () => window.__tsOpenHomePanel({ openMuse: true });
+  window.__tsOpenHomePhotos = () => { if (pluginOn('photos')) window.__tsOpenHomePanel({ openPhotos: true }); };
 
   let bootRetryTimer = 0, bootDeadline = 0, bootCycles = 0;
   frame.addEventListener('load', () => {
@@ -1575,6 +1780,7 @@
   function loadHome() {
     homeOk = false;
     lastHomeVis = null;
+    if (typeof window.__tsSaverHold === 'function') window.__tsSaverHold({});
     bootCycles++;
     bootDeadline = Date.now() + 14000;
     if (bootCycles === 1) {   // a plain cover for the first seconds; after that the base page's clock shows while we retry
@@ -1673,6 +1879,8 @@
       openUnifiedSettings(true);
     } else if (d.ts === 'home' && d.saverMeta && typeof window.__tsSaverMeta === 'function') {
       window.__tsSaverMeta(d.saverMeta);
+    } else if (typeof d.buddyFeed === 'boolean' && typeof window.__tsBuddyFeed === 'function') {
+      window.__tsBuddyFeed(d.buddyFeed);   // 2026-12-17 Claude r85: 小伙伴主题要不要语音（见 buddyVoiceSync）
     } else if (d.ts === 'home' && d.saverHold && typeof window.__tsSaverHold === 'function') {
       window.__tsSaverHold(d.saverHold);
     } else if (d.cmd === 'sun') {
@@ -1700,6 +1908,7 @@
   const sheetObs = new MutationObserver(() => {
     apply();
     if (typeof syncXzTick === 'function') syncXzTick();
+    if (typeof window.__tsSyncScreensaver === 'function') window.__tsSyncScreensaver();
   });
   const bindSheetObs = () => {
     for (const el of [getSettings(), getWifi(), $('sheet')]) {
@@ -1989,6 +2198,7 @@
     const act = String(args.action || '').trim().toLowerCase();
     if ((tn === 'self.music.control' || tn === 'self_music_control') && ['close_ui', 'close', 'home', 'back', 'exit', '回主页', '主界面', 'open_ui', 'open_radio', '打开电台', 'open_fav', '打开我喜欢', 'open_account'].includes(act)) return true;
     if ((tn === 'self.home.countdown' || tn === 'self_home_countdown') && act === 'close') return true;
+    if ((tn === 'self.home.photos' || tn === 'self_home_photos') && act !== 'status') return true;
     if (tn === 'self.tutor.dictation' || tn === 'self_tutor_dictation') {
       const cmd = String(args.command || args.action || '').trim().toLowerCase();
       if (cmd !== 'status' && (subOpen && activeSub && activeSub.port === '8096')) return true;
@@ -2393,7 +2603,7 @@
     vcHideT = setTimeout(() => { vcHideT = 0; vcShow(false); }, ms);
   }
   function vcTouch() { if (vcHideT) vcLeaveIn(12000); }   // 手指在卡片上：重新计时
-  const TOOL_DOING = { web_search: '正在联网搜索', get_weather: '正在查天气', get_news_from_newsnow: '正在看新闻', play_music: '正在找歌', get_lunar: '正在看日历', 'self.server.status': '正在看服务器', 'self.tutor.explain': '正在打开黑板', 'self.tutor.dictation': '正在控制听写', 'self.study.summary': '正在汇总学情', 'self.screen.navigate': '正在切换页面', 'self.screen.display': '正在调节屏幕' };
+  const TOOL_DOING = { web_search: '正在联网搜索', get_weather: '正在查天气', get_news_from_newsnow: '正在看新闻', play_music: '正在找歌', get_lunar: '正在看日历', 'self.server.status': '正在看服务器', 'self.tutor.explain': '正在打开黑板', 'self.tutor.dictation': '正在控制听写', 'self.study.summary': '正在汇总学情', 'self.screen.navigate': '正在切换页面', 'self.screen.display': '正在调节屏幕', 'self.home.photos': '正在控制电子相框' };
   vcTool = () => (vcTurnTool && !vcTurnTool.error ? (TOOL_DOING[vcTurnTool.name] || (vcTurnTool.name.startsWith('get_news') ? '正在看新闻' : vcTurnTool.name.startsWith('self.music.') ? '正在准备音乐' : '')) : '');
   // 正开着设置里的「对话」：对话就在眼前，只留胶囊
   const chatOpen = () => !!document.querySelector('#settings.on #settingsPanel > .sec.on[data-sec="chat"]');
@@ -2409,7 +2619,7 @@
     }
   });
   function syncVoiceCard() {
-    if (isMuseCall()) { const wasShown = vcShown; vcShow(false); syncVoicePill(); if (!wasShown) syncNotice(); return; }
+    if (isMuseCall() || (isBusy() && isMuseRoute())) { const wasShown = vcShown; vcShow(false); syncVoicePill(); if (!wasShown) syncNotice(); return; }
     const busy = isBusy(), st = document.body.dataset.state || 'idle';
     const want = !saverShown && !document.body.classList.contains('ringing') && !!xzBox && !chatOpen() && (busy || !sheetOpen());
     if (!want) { const wasShown = vcShown; vcShow(false); syncVoicePill(); if (!wasShown) syncNotice(); return; }
@@ -2500,6 +2710,9 @@
     if (t && isNavOnlyTool(t)) {
       if (!vcTurnTool || !detectRichSpec('', '', vcTurnTool)) {
         vcTurnTool = t;
+      }
+      if ((t.name === 'self.home.photos' || t.name === 'self_home_photos') && typeof vcDismissCard === 'function') {
+        vcDismissCard();
       }
       syncVoicePill();
       return;
@@ -2700,16 +2913,20 @@
     + `<div class="ts-sv-flip">${svCardHtml('tsSvCardH')}${svCardHtml('tsSvCardM')}</div>`
     + `<div class="ts-sv-foot"><div class="ts-sv-fl"><div class="ts-sv-f1" id="tsSvF1"></div><div class="ts-sv-f2" id="tsSvF2"></div></div>`
     + `<div class="ts-sv-fr"><div class="ts-sv-f3" id="tsSvF3"></div><div class="ts-sv-f4" id="tsSvF4"></div></div></div>`
-    + `</div><div class="ts-sv-pill" id="tsSvPill"></div>`;
+    + `</div>`
+    + `<div class="ts-sv-photo kb" id="tsSvPhoto"><div class="ts-svp-layer" id="tsSvpA"></div><div class="ts-svp-layer" id="tsSvpB"></div><div class="ts-svp-scrim"></div>`
+    + `<div class="ts-svp-hud" id="tsSvpHud"><div class="ts-svp-cl" id="tsSvpCl"><div class="ts-svp-t" id="tsSvpTime">--:--</div><div class="ts-svp-m"><span id="tsSvpDate"></span><span id="tsSvpWx"></span></div></div>`
+    + `<div class="ts-svp-cr"><div class="ts-svp-nt" id="tsSvpNt"></div><div class="ts-svp-cap" id="tsSvpCap"></div><div class="ts-svp-sub" id="tsSvpSub" hidden></div></div></div></div>`
+    + `<div class="ts-sv-pill" id="tsSvPill"></div>`;
   document.body.appendChild(svEl);
 
   const svStage = $('tsSvStage'), svCH = $('tsSvCH'), svCM = $('tsSvCM'), svCardH = $('tsSvCardH'), svCardM = $('tsSvCardM');
   const svF1 = $('tsSvF1'), svF2 = $('tsSvF2'), svF3 = $('tsSvF3'), svF4 = $('tsSvF4'), svPill = $('tsSvPill');
   const SV_WEEK = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
   const svPad = n => String(n).padStart(2, '0');
-  let svPhase = 'awake', svPrevPhase = 'awake', svNight = false, svIsPreview = false, svStyleOverride = '', svTickT = 0, svPillT = 0, svSwallowUntil = 0, svLocalWakeUntil = 0;
+  let svPhase = 'awake', svPrevPhase = 'awake', svNight = false, svIsPreview = false, svStyleOverride = '', svTickT = 0, svPillT = 0, svSwallowUntil = 0, svLocalWakeUntil = 0, svSwipeSeq = 0, svSwipePendingUntil = 0;
   window.__tsIsBlankPhase = () => svPhase === 'blank';
-  let svMeta = { lunar: '', day: '', wxText: '', wxTemp: '', wxKind: '', wxAt: 0, timerAt: 0 }, svHold = { focus: false, night: false, muse: false };
+  let svMeta = { lunar: '', day: '', wxText: '', wxTemp: '', wxKind: '', wxAt: 0, timerAt: 0 }, svHold = { focus: false, night: false, muse: false, photo: false, gallery: false };
   let svLastShiftKey = '', svCounting = false, svAskedAt = 0, svPtr = null, svGuardT = 0, svShield = false;
   let svHoldWanted = false, svHoldConfirmed = false, svHoldPending = false, svHoldRetry = 0;
 
@@ -2717,11 +2934,409 @@
     const raw = window.__tsUi?.status?.screensaver;
     return raw && typeof raw === 'object' ? raw : { enabled: true, minutes: 2, style: 'flip', night_skip: true };
   };
-  const SV_STYLES = ['classic', 'flip', 'black'];
-  const SV_LABELS = { classic: '大时钟', flip: '翻页时钟', black: '纯黑' };
+  const SV_STYLES = ['classic', 'flip', 'photo', 'black'];
+  const svAvailStyles = () => (pluginOn('photos') ? SV_STYLES : ['classic', 'flip', 'black']);
+  const SV_LABELS = { classic: '大时钟', flip: '翻页时钟', photo: '电子相框', black: '纯黑' };
+  const svPhotoBox = $('tsSvPhoto'), svpA = $('tsSvpA'), svpB = $('tsSvpB'), svpHud = $('tsSvpHud');
+  const svpCl = $('tsSvpCl'), svpTime = $('tsSvpTime'), svpDate = $('tsSvpDate'), svpWx = $('tsSvpWx');
+  const svpNt = $('tsSvpNt'), svpCap = $('tsSvpCap'), svpSub = $('tsSvpSub');
+  let svpPhotos = [], svpAlbums = [], svpSlides = [], svpIdx = 0, svpSlot = 0, svpTimer = 0, svpClearT = 0, svpExitClearT = 0, svpMetaT = 0, svpGen = 0, svpFetchGen = 0, svpStep = 0, svpActive = false, svpRetryAfter = 0;
+  let svpLoading = false, svpFetching = false, svpLoadStartedAt = 0, svpLastAdvanceAt = 0, svpLoadedAt = 0, svpRev = 0, svpNeedRelayout = false;
+  let svpCfg = { interval: 15, order: 'shuffle', fit_mode: 'collage', show_clock: true, show_weather: true, show_caption: true, ken_burns: true };
+  const svpInflightImgs = new Set();
+  const svpAbortInflight = () => {
+    for (const abort of Array.from(svpInflightImgs)) {
+      try { abort(); } catch (_) {}
+    }
+    svpInflightImgs.clear();
+  };
+  const svpUrl = p => {
+    const id = (p && typeof p === 'object') ? p.id : p;
+    const base = `${HOME}/api/home/photos/file/${encodeURIComponent(id)}`;
+    return (p && typeof p === 'object' && !p.remote && p.size_bytes) ? `${base}?v=${encodeURIComponent(p.size_bytes)}` : base;
+  };
+  const svpPreload = (url, timeoutMs = 18000, track = true) => new Promise(res => {
+    const im = new Image();
+    let done = false;
+    const fin = ok => {
+      if (done) return;
+      done = true;
+      clearTimeout(tid);
+      im.onload = null;
+      im.onerror = null;
+      if (track) svpInflightImgs.delete(abortFn);
+      if (!ok) {
+        try { im.src = ''; } catch (_) {}
+        res({ ok: false, w: 0, h: 0 });
+      } else {
+        res({ ok: true, w: im.naturalWidth || 0, h: im.naturalHeight || 0 });
+      }
+    };
+    const abortFn = () => fin(false);
+    if (track) svpInflightImgs.add(abortFn);
+    const tid = setTimeout(() => fin(false), timeoutMs);
+    im.onload = () => fin(true);
+    im.onerror = () => fin(false);
+    im.src = url;
+  });
+  const svpClearLayer = el => {
+    if (!el) return;
+    try { el.querySelectorAll('img').forEach(im => { im.onload = null; im.onerror = null; im.removeAttribute('src'); }); } catch (_) {}
+    el.innerHTML = '';
+    el.className = 'ts-svp-layer';
+  };
+  const svpBgCss = bgc => `background:radial-gradient(ellipse at 50% 45%,${nEsc(bgc)} 0%,#0b0d14 78%,#06080d 100%)`;
+  function svpOri(p) {
+    if (!p) return 'unknown';
+    const o = String(p.orientation || '').toLowerCase();
+    if (o === 'landscape' || o === 'portrait' || o === 'square') return o;
+    const w = Number(p.w) || 0, h = Number(p.h) || 0;
+    if (w > 0 && h > 0) return w > h * 1.06 ? 'landscape' : (h > w * 1.06 ? 'portrait' : 'square');
+    return 'unknown';
+  }
+  function svpPairList(list) {
+    const port = root.classList.contains('ts-portrait');
+    const primaryOri = port ? 'landscape' : 'portrait';
+    const oris = list.map(svpOri);
+    const used = new Uint8Array(list.length);
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      if (used[i]) continue;
+      const o = oris[i];
+      if (o !== primaryOri && o !== 'square') {
+        used[i] = 1;
+        out.push({ mode: 'auto', items: [list[i]] });
+        continue;
+      }
+      let partner = -1, fallback = -1;
+      for (let j = i + 1; j < list.length; j++) {
+        if (used[j]) continue;
+        const oj = oris[j];
+        if (oj === o) { partner = j; break; }
+        if (fallback < 0 && (oj === primaryOri || oj === 'square')) fallback = j;
+      }
+      const pick = partner >= 0 ? partner : fallback;
+      if (pick >= 0) {
+        used[i] = 1; used[pick] = 1;
+        out.push({ mode: 'pair', vertical: port, items: [list[i], list[pick]] });
+      } else {
+        used[i] = 1;
+        out.push({ mode: 'auto', items: [list[i]] });
+      }
+    }
+    return out;
+  }
+  function svpCollectRemoteIds(startIdx, maxCount = 24) {
+    const ids = [], seen = new Set(), n = svpSlides.length;
+    if (!n) return ids;
+    for (let off = 0; off < n && ids.length < maxCount; off++) {
+      const sl = svpSlides[(startIdx + off) % n];
+      for (const p of (sl.items || [])) {
+        if (p.remote && !seen.has(p.id)) { seen.add(p.id); ids.push(p.id); if (ids.length >= maxCount) break; }
+      }
+    }
+    return ids;
+  }
+  function svpRebuildFutureSlides() {
+    if (svpCfg.fit_mode !== 'collage' || svpIdx + 1 >= svpSlides.length) return;
+    const remPhotos = [];
+    for (let i = svpIdx + 1; i < svpSlides.length; i++) {
+      for (const p of (svpSlides[i].items || [])) remPhotos.push(p);
+    }
+    svpSlides = svpSlides.slice(0, svpIdx + 1).concat(svpPairList(remPhotos));
+  }
+  async function svpPrefetch(startIdx, waitFirst = false, followUpsLeft = 2) {
+    const ids = svpCollectRemoteIds(startIdx, 24);
+    if (!ids.length) return;
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 10000);
+    try {
+      const r = await fetch(`${HOME}/api/home/photos/prefetch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, wait_first: !!waitFirst }),
+        signal: ctl.signal,
+      });
+      if (!r || !r.ok || typeof r.json !== 'function') return;
+      const d = await r.json();
+      if (d && d.meta && typeof d.meta === 'object') {
+        let oriChanged = false;
+        for (const p of svpPhotos) {
+          const m = d.meta[p.id];
+          if (!m) continue;
+          if (m.w) p.w = m.w;
+          if (m.h) p.h = m.h;
+          if (m.orientation && p.orientation !== m.orientation) { p.orientation = m.orientation; oriChanged = true; }
+          if (m.bg_color && m.bg_color !== '#12151f') p.bg_color = m.bg_color;
+          if (m.taken_at && !p.taken_at) p.taken_at = m.taken_at;
+        }
+        if (oriChanged) svpRebuildFutureSlides();
+      }
+      const remFollow = typeof followUpsLeft === 'number' ? followUpsLeft : (followUpsLeft ? 2 : 0);
+      if (remFollow > 0 && svpActive && saverShown && svPhase === 'saver' && d && Number(d.unknown_count) > 0 && !svpMetaT) {
+        svpMetaT = setTimeout(() => {
+          svpMetaT = 0;
+          if (svpActive && saverShown && svPhase === 'saver' && !svEl.classList.contains('blank-dim')) svpPrefetch(svpIdx + 1, false, remFollow - 1);
+        }, 2600);
+      }
+    } catch (_) {
+    } finally {
+      clearTimeout(to);
+    }
+  }
+  function svpShuffle(arr) {
+    const out = arr.slice();
+    for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [out[i], out[j]] = [out[j], out[i]]; }
+    return out;
+  }
+  function svpBuildSlides() {
+    const src = svpCfg.order === 'shuffle' ? svpShuffle(svpPhotos) : svpPhotos.slice();
+    if (svpCfg.fit_mode !== 'collage') return src.map(p => ({ mode: svpCfg.fit_mode, items: [p] }));
+    return svpPairList(src);
+  }
+  function svpStop(clearDom = false) {
+    clearTimeout(svpTimer); svpTimer = 0;
+    clearTimeout(svpClearT); svpClearT = 0;
+    clearTimeout(svpExitClearT); svpExitClearT = 0;
+    clearTimeout(svpMetaT); svpMetaT = 0;
+    svpLoading = false;
+    svpFetching = false;
+    svpGen++;
+    svpFetchGen++;
+    svpActive = false;
+    svpRetryAfter = 0;
+    svpAbortInflight();
+    if (clearDom) {
+      svpSlides = [];
+      svpLastAdvanceAt = 0;
+      svpNeedRelayout = false;
+      svpClearLayer(svpA);
+      svpClearLayer(svpB);
+    } else {
+      for (const lay of [svpA, svpB]) {
+        if (lay && lay.classList.contains('leaving')) svpClearLayer(lay);
+      }
+    }
+  }
+  function svpUpdateHud(d) {
+    if (!svpTime) return;
+    svpTime.textContent = `${svPad(d.getHours())}:${svPad(d.getMinutes())}`;
+    svpDate.textContent = `${d.getMonth() + 1}月${d.getDate()}日 ${SV_WEEK[d.getDay()]}`;
+    const now = d.getTime() / 1000;
+    const t = svMeta.wxTemp, wxOk = svpCfg.show_weather && pluginOn('weather') && (svMeta.wxText || t) && !(svMeta.wxAt && now - svMeta.wxAt > 10800);
+    svpWx.textContent = wxOk ? `${svWxName(svMeta.wxText || '')}${t ? ' ' + t + '°' : ''}`.trim() : '';
+    if (svpCl) svpCl.style.display = svpCfg.show_clock ? '' : 'none';
+    if (svpNt && svF4) svpNt.innerHTML = svF4.innerHTML;
+  }
+  async function svpShow(index, skipTry = 0) {
+    clearTimeout(svpTimer); svpTimer = 0;
+    if (!svpSlides.length || svPhase !== 'saver' || svEl.classList.contains('blank-dim')) {
+      svpLoading = false;
+      if (!svpSlides.length) svEl.classList.remove('has-photos');
+      return;
+    }
+    if (index >= svpSlides.length && svpPhotos.length > 1 && (svpCfg.fit_mode === 'collage' || svpCfg.order === 'shuffle')) {
+      svpSlides = svpBuildSlides();
+      index = 0;
+    }
+    if (svPhotoBox) svPhotoBox.classList.toggle('kb', !!svpCfg.ken_burns);
+    svpIdx = ((index % svpSlides.length) + svpSlides.length) % svpSlides.length;
+    const sl = svpSlides[svpIdx], gen = ++svpGen;
+    svpAbortInflight();
+    svpLoading = true;
+    svpLoadStartedAt = Date.now();
+    try {
+      const urls = sl.items.map(p => svpUrl(p));
+      const resList = await Promise.all(urls.map(u => svpPreload(u, 18000, true)));
+      if (gen !== svpGen || !saverShown || svStyleNow() !== 'photo' || svPhase !== 'saver' || svEl.classList.contains('blank-dim')) return;
+      let learnedOri = false;
+      resList.forEach((lr, i) => {
+        const p = sl.items[i];
+        if (lr && lr.ok && lr.w > 0 && lr.h > 0 && p && (!p.w || p.orientation === 'unknown')) {
+          p.w = lr.w; p.h = lr.h;
+          p.orientation = lr.w > lr.h * 1.06 ? 'landscape' : (lr.h > lr.w * 1.06 ? 'portrait' : 'square');
+          learnedOri = true;
+        }
+      });
+      if (learnedOri) svpRebuildFutureSlides();
+      const okPairs = sl.items.map((p, i) => ({ p, u: urls[i], res: resList[i], ok: !!(resList[i] && resList[i].ok) })).filter(x => x.ok);
+      if (!okPairs.length) {
+        if (svpSlides.length > 1 && skipTry < Math.min(4, svpSlides.length - 1)) return svpShow(svpIdx + 1, skipTry + 1);
+        svpActive = false;
+        svpRetryAfter = Date.now() + 30000;
+        svEl.classList.remove('has-photos');
+        if (saverShown && svStyleNow() === 'photo' && svPhase === 'saver' && !svEl.classList.contains('blank-dim') && !document.hidden) {
+          svpTimer = setTimeout(() => { svpTimer = 0; svpStart(true); }, 30000);
+        }
+        return;
+      }
+      svEl.classList.add('has-photos');
+      const ns = svpSlot ? 0 : 1, inEl = ns ? svpB : svpA, outEl = ns ? svpA : svpB;
+      const bgc = okPairs[0].p.bg_color || '#10131c';
+      const port = root.classList.contains('ts-portrait');
+      const sw = port ? (window.innerHeight || 800) : (window.innerWidth || 1280);
+      const sh = port ? (window.innerWidth || 1280) : (window.innerHeight || 800);
+      let kind = (sl.mode === 'pair' && okPairs.length === 2) ? 'pair' : (sl.mode === 'cover' ? 'cover' : (sl.mode === 'blur' ? 'blur' : 'auto'));
+      if (kind === 'auto') {
+        const pw = okPairs[0].res.w || okPairs[0].p.w || 0, ph = okPairs[0].res.h || okPairs[0].p.h || 0;
+        const crop = (pw > 0 && ph > 0) ? 1 - Math.min((pw / ph) / (sw / sh), (sw / sh) / (pw / ph)) : 1;
+        kind = crop <= 0.07 ? 'cover' : 'blur';
+      }
+      svpClearLayer(inEl);
+      if (kind === 'pair') {
+        inEl.innerHTML = `<div class="ts-svp-bg" style="${svpBgCss(bgc)}"></div>`
+          + `<div class="ts-svp-pair${sl.vertical ? ' vertical' : ''}"><div class="ts-svp-slot"><img src="${nEsc(okPairs[0].u)}" alt=""></div><div class="ts-svp-slot"><img src="${nEsc(okPairs[1].u)}" alt=""></div></div>`;
+      } else if (kind === 'cover') {
+        inEl.innerHTML = `<div class="ts-svp-single cover" style="background:${nEsc(bgc)}"><img src="${nEsc(okPairs[0].u)}" alt=""></div>`;
+      } else {
+        inEl.innerHTML = `<div class="ts-svp-bg" style="${svpBgCss(bgc)}"></div>`
+          + `<div class="ts-svp-single"><img src="${nEsc(okPairs[0].u)}" alt=""></div>`;
+      }
+      const kbDur = Math.max(5, Math.min(300, Number(svpCfg.interval) || 15)) + 3;
+      inEl.className = 'ts-svp-layer';
+      inEl.style.setProperty('--svp-kb-d', `${kbDur}s`);
+      void inEl.offsetWidth;
+      inEl.classList.add('active');
+      outEl.className = 'ts-svp-layer leaving';
+      clearTimeout(svpClearT);
+      svpClearT = setTimeout(() => { svpClearT = 0; if (outEl && !outEl.classList.contains('active')) svpClearLayer(outEl); }, 950);
+      svpSlot = ns;
+      svpLastAdvanceAt = Date.now();
+      if (svpCap && svpSub) {
+        if (svpCfg.show_caption) {
+          const shownItems = okPairs.map(x => x.p);
+          const caps = Array.from(new Set(shownItems.map(p => (p.caption || '').trim()).filter(Boolean)));
+          const dates = shownItems.map(p => (p.taken_at || '').trim()).filter(Boolean);
+          const alb = svpAlbums.find(a => a.id === shownItems[0].album);
+          const parts = [];
+          if (dates.length) parts.push(dates[0].replace(/^(\d{4})-(\d{2}).*/, '$1年$2月'));
+          if (alb && alb.name) parts.push(alb.name);
+          if (shownItems.length === 2) parts.push('双拼');
+          svpCap.textContent = caps.join(' · ');
+          const subTxt = parts.join(' · ');
+          svpSub.hidden = !subTxt;
+          svpSub.textContent = subTxt;
+        } else {
+          svpCap.textContent = '';
+          svpSub.hidden = true;
+        }
+      }
+      svpStep++;
+      if (svpSlides.length > 1) {
+        if (svpStep === 1 || svpStep % 2 === 0) svpPrefetch(svpIdx + 1, false, 2);
+        svpSlides[(svpIdx + 1) % svpSlides.length].items.forEach(p => { if (!p.remote) svpPreload(svpUrl(p), 12000, false); });
+      }
+      if (svpSlides.length > 1 && svPhase === 'saver' && !svEl.classList.contains('blank-dim') && !document.hidden) {
+        svpTimer = setTimeout(() => { svpTimer = 0; svpShow(svpIdx + 1); }, Math.max(5, Math.min(300, Number(svpCfg.interval) || 15)) * 1000);
+      }
+    } finally {
+      if (gen === svpGen) svpLoading = false;
+    }
+  }
+  async function svpStart(forceReload = false) {
+    if (!pluginOn('photos')) {
+      svpStop(true);
+      svEl.classList.remove('has-photos');
+      return;
+    }
+    if (!forceReload && svpActive && svpSlides.length) {
+      svpUpdateHud(new Date());
+      if (svpNeedRelayout) {
+        svpNeedRelayout = false;
+        svpSlides = svpBuildSlides();
+        svpShow(0);
+        return;
+      }
+      if (!svpTimer && !svpLoading && !svpFetching && svpSlides.length > 1 && svPhase === 'saver' && !svEl.classList.contains('blank-dim')) {
+        svpTimer = setTimeout(() => { svpTimer = 0; svpShow(svpIdx + 1); }, Math.max(5, Math.min(300, Number(svpCfg.interval) || 15)) * 1000);
+      }
+      return;
+    }
+    if (forceReload) svpRetryAfter = 0;
+    svpActive = true;
+    svpFetching = true;
+    svpLoading = false;
+    svpAbortInflight();
+    const fetchGen = ++svpFetchGen;
+    const gen = ++svpGen;
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const r = await fetch(`${HOME}/api/home/photos`, { cache: 'no-store', signal: ctl.signal });
+      if (!r || !r.ok || typeof r.json !== 'function') {
+        if (fetchGen === svpFetchGen) { svpActive = false; svpRetryAfter = Date.now() + 15000; }
+        return;
+      }
+      const d = await r.json();
+      if (fetchGen !== svpFetchGen || gen !== svpGen) return;
+      if (!d || !d.ok) { svpActive = false; svpRetryAfter = Date.now() + 15000; return; }
+      svpRev = Number(d.rev) || svpRev;
+      svpLoadedAt = Date.now();
+      svpNeedRelayout = false;
+      svpPhotos = Array.isArray(d.photos) ? d.photos : [];
+      svpAlbums = Array.isArray(d.albums) ? d.albums : [];
+      if (d.settings && typeof d.settings === 'object') svpCfg = Object.assign(svpCfg, d.settings);
+      svpSlides = svpBuildSlides();
+      svpStep = 0;
+      if (!saverShown || svStyleNow() !== 'photo' || svPhase !== 'saver' || svEl.classList.contains('blank-dim')) { svpActive = false; return; }
+      if (svpPhotos.some(p => p.remote)) svpPrefetch(0, false, 2);
+      svpUpdateHud(new Date());
+      if (svpSlides.length) {
+        svpRetryAfter = 0;
+        svpFetching = false;
+        svpShow(0);
+      } else {
+        svpActive = false;
+        svpRetryAfter = Date.now() + 30000;
+        svEl.classList.remove('has-photos');
+      }
+    } catch (_) {
+      if (fetchGen === svpFetchGen) { svpActive = false; svpRetryAfter = Date.now() + 15000; }
+    } finally {
+      clearTimeout(to);
+      if (fetchGen === svpFetchGen) svpFetching = false;
+    }
+  }
+  async function svpCheckRevRefresh() {
+    if (!svpActive || svpFetching || !saverShown || svStyleNow() !== 'photo' || svPhase !== 'saver' || svEl.classList.contains('blank-dim')) return;
+    svpLoadedAt = Date.now();
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 8000);
+    try {
+      const r = await fetch(`${HOME}/api/home/photos`, { cache: 'no-store', signal: ctl.signal });
+      if (!r || !r.ok || typeof r.json !== 'function') return;
+      const d = await r.json();
+      if (!d || !d.ok || !svpActive || svPhase !== 'saver' || svEl.classList.contains('blank-dim')) return;
+      const newRev = Number(d.rev) || 0;
+      if (newRev && newRev !== svpRev) {
+        svpRev = newRev;
+        const curPid = svpSlides[svpIdx]?.items?.[0]?.id || '';
+        svpPhotos = Array.isArray(d.photos) ? d.photos : [];
+        svpAlbums = Array.isArray(d.albums) ? d.albums : [];
+        if (d.settings && typeof d.settings === 'object') svpCfg = Object.assign(svpCfg, d.settings);
+        svpSlides = svpBuildSlides();
+        if (!svpSlides.length) {
+          svpStop(true);
+          svEl.classList.remove('has-photos');
+          svpRetryAfter = Date.now() + 30000;
+          return;
+        }
+        const kept = curPid ? svpSlides.findIndex(sl => sl.items && sl.items.some(x => x.id === curPid)) : -1;
+        svpIdx = kept >= 0 ? kept : 0;
+        if (svpPhotos.some(p => p.remote)) svpPrefetch(svpIdx, false, 2);
+        if (svpSlides.length > 1 && !svpTimer && !svpLoading && svPhase === 'saver' && !svEl.classList.contains('blank-dim') && !document.hidden) {
+          svpTimer = setTimeout(() => { svpTimer = 0; svpShow(svpIdx + 1); }, Math.max(5, Math.min(300, Number(svpCfg.interval) || 15)) * 1000);
+        }
+      }
+    } catch (_) {
+    } finally {
+      clearTimeout(to);
+    }
+  }
   const svStyleNow = () => {
     const st = svStyleOverride || svCfg().style;
-    return SV_STYLES.includes(st) ? st : 'flip';
+    const avail = svAvailStyles();
+    return avail.includes(st) ? st : 'flip';
   };
   // 2026-12-10 Claude：点一下退出屏保时，WebKit 在手指抬起后才补发「点击」，那时屏保已经收起，这一下就点到了日历、磁贴上。
   // 所以退出后留一层透明挡板（.guard）：接住这根手指剩下的动作，抬起后再挡 0.35 秒，然后才把触摸交还给页面。
@@ -2742,7 +3357,14 @@
   function svFlipCard(card, val, geo, anim) {
     if (!card) return;
     const prev = card.dataset.val || '', same = card.dataset.geo === geo;
-    if (prev === val && same) return;
+    if (prev === val && same) {
+      if (!anim && (card._ft || card.classList.contains('flipping'))) {
+        clearTimeout(card._ft); card._ft = 0;
+        card.classList.remove('flipping');
+        for (const el of card.querySelectorAll('.ts-sv-d')) svPut(el, val, geo);
+      }
+      return;
+    }
     clearTimeout(card._ft); card._ft = 0;
     card.dataset.val = val; card.dataset.geo = geo;
     const els = [...card.querySelectorAll('.ts-sv-d')], [top, bot, ft, fb] = els;
@@ -2785,23 +3407,54 @@
     if (sty === 'black') {
       svCounting = false;
       svSettleCards();
+      svpStop(true);
+      svEl.classList.remove('has-photos');
       return;
     }
+    if (sty !== 'photo') {
+      svpStop(true);
+      svEl.classList.remove('has-photos');
+    }
     const d = new Date(), hh = svPad(d.getHours()), mm = svPad(d.getMinutes());
-    const geo = (sty === 'flip' ? 'f' : 'c') + (root.classList.contains('ts-portrait') ? 'p' : 'l');
+    const geo = (sty === 'classic' ? 'c' : 'f') + (root.classList.contains('ts-portrait') ? 'p' : 'l');
     if (sty === 'classic') { svPut(svCH, hh, geo); svPut(svCM, mm, geo); }
     else {
-      const anim = !snap && svPhase === 'saver' && !svEl.classList.contains('blank-dim') && !document.hidden;
+      const anim = !snap && sty === 'flip' && svPhase === 'saver' && !svEl.classList.contains('blank-dim') && !document.hidden;
       svFlipCard(svCardH, hh, geo, anim);
       svFlipCard(svCardM, mm, geo, anim);
     }
     svRenderFoot(d);
+    if (sty === 'photo') {
+      svpUpdateHud(d);
+      if (saverShown && svPhase === 'saver' && !svEl.classList.contains('blank-dim')) {
+        if (snap || (!svpActive && !svpFetching && Date.now() >= svpRetryAfter)) {
+          svpStart(snap);
+        } else if (svpActive && !svpFetching && !document.hidden) {
+          const nowMs = Date.now();
+          if (svpSlides.length > 1) {
+            const ivMs = Math.max(5, Math.min(300, Number(svpCfg.interval) || 15)) * 1000;
+            if (svpLoading && svpLoadStartedAt && (nowMs - svpLoadStartedAt) > 25000) {
+              svpLoading = false;
+              svpAbortInflight();
+              svpShow(svpIdx + 1);
+            } else if (!svpTimer && !svpLoading) {
+              if (svpLastAdvanceAt && (nowMs - svpLastAdvanceAt) >= ivMs) svpShow(svpIdx + 1);
+              else svpTimer = setTimeout(() => { svpTimer = 0; svpShow(svpIdx + 1); }, ivMs);
+            }
+          }
+          if (svpLoadedAt && (nowMs - svpLoadedAt) >= 300000) svpCheckRevRefresh();
+        }
+      }
+    }
     const minSlot = Math.floor(d.getTime() / 180000);     // 每 3 分钟整体挪几个像素
     const shiftKey = `${svPhase === 'saver' ? '1' : '0'}:${minSlot}`;
     if (svStage && shiftKey !== svLastShiftKey) {
       svLastShiftKey = shiftKey;
-      svStage.style.setProperty('--sv-dx', (svPhase === 'saver' ? ((minSlot * 5) % 13) - 6 : 0) + 'px');
-      svStage.style.setProperty('--sv-dy', (svPhase === 'saver' ? ((minSlot * 3) % 9) - 4 : 0) + 'px');
+      const dx = (svPhase === 'saver' ? ((minSlot * 5) % 13) - 6 : 0) + 'px';
+      const dy = (svPhase === 'saver' ? ((minSlot * 3) % 9) - 4 : 0) + 'px';
+      svStage.style.setProperty('--sv-dx', dx);
+      svStage.style.setProperty('--sv-dy', dy);
+      if (svpHud) { svpHud.style.setProperty('--sv-dx', dx); svpHud.style.setProperty('--sv-dy', dy); }
     }
     // 屏保盖着时主页的定时器是停的：每分钟叫它一声，到点了它自己更新天气、农历（过零点换日）
     if (svPhase === 'saver' && homeOk && (!svAskedAt || performance.now() - svAskedAt > 50000)) {
@@ -2813,7 +3466,11 @@
     clearTimeout(svTickT); svTickT = 0;
     if (!saverShown || svStyleNow() === 'black') return;
     const now = Date.now(), toMin = 60000 - now % 60000 + 45;
-    svTickT = setTimeout(() => { svTickT = 0; if (saverShown) { svRenderClock(false); svScheduleTick(); } }, svCounting && svPhase === 'saver' ? Math.min(toMin, 1000 - now % 1000 + 15) : toMin);
+    svTickT = setTimeout(() => {
+      svTickT = 0;
+      if (!saverShown) return;
+      try { svRenderClock(false); } catch (e) {} finally { if (saverShown) svScheduleTick(); }
+    }, svCounting && svPhase === 'saver' ? Math.min(toMin, 1000 - now % 1000 + 15) : toMin);
   }
   function svShowPill(msg) {
     if (!svPill) return;
@@ -2853,9 +3510,14 @@
   function syncScreensaver() {
     const cfg = svCfg();
     const voiceOrRing = isBusy() || document.body.classList.contains('ringing');
-    const busyOrBlocked = voiceOrRing || root.classList.contains('tskb-open') || !!svHold.night;
-    const saverBlocked = svIsPreview ? voiceOrRing : (busyOrBlocked || !!svHold.focus || !!svHold.muse || !!(subOpen && activeSub && activeSub.saverHold));
-    svHoldWanted = !!svHold.focus || !!svHold.muse || !!(subOpen && activeSub && activeSub.saverHold);
+    const homeVisNow = homeOk && !subOpen && !(typeof sheetOpen === 'function' && sheetOpen());
+    const homeNight = homeVisNow && !!svHold.night;
+    const homeHold = homeVisNow && (!!svHold.focus || !!svHold.muse || !!svHold.photo);
+    // 2026-12-17 Claude r84: 画报主题停在桌面上时只是不盖屏保画面（软暂停）；不进 svHoldWanted，屏幕照常调暗、熄屏
+    const homeSoftHold = homeVisNow && !!svHold.gallery;
+    const busyOrBlocked = voiceOrRing || root.classList.contains('tskb-open') || homeNight;
+    const saverBlocked = svIsPreview ? voiceOrRing : (busyOrBlocked || homeHold || homeSoftHold || !!(subOpen && activeSub && activeSub.saverHold));
+    svHoldWanted = homeHold || !!(subOpen && activeSub && activeSub.saverHold);
     svSyncHold();
     let want = false, blankDim = false;
     if (svPhase === 'blank') {
@@ -2865,13 +3527,16 @@
     }
     const wasShown = saverShown;
     saverShown = want;
-    svShield = !want && svPhase === 'blank' && !voiceOrRing && !svHold.night;   // 助眠夜间页除外：那里黑屏上点一下就是要出按钮
+    svShield = !want && svPhase === 'blank' && !voiceOrRing && !homeNight;   // 助眠夜间页除外：那里黑屏上点一下就是要出按钮
     root.classList.toggle('ts-saver-on', want);
     if (want) {
       svGuardOff();
+      clearTimeout(svpExitClearT); svpExitClearT = 0;
       svEl.classList.toggle('blank-dim', blankDim);
       svEl.classList.toggle('night-dim', blankDim && svNight);
       svEl.classList.toggle('night', svNight);
+      if (blankDim) svSettleCards();
+      if (blankDim) svpStop(false);
       if (blankDim && typeof vcDismissCard === 'function') vcDismissCard();
       svRenderClock(!wasShown || blankDim);
       svEl.classList.add('on');
@@ -2879,8 +3544,22 @@
     } else {
       svIsPreview = false;
       svStyleOverride = '';
+      const fadePhotos = wasShown && svEl.classList.contains('has-photos');
       svEl.classList.remove('on', 'blank-dim', 'night-dim');
       svSettleCards();
+      if (fadePhotos) {
+        svpStop(false);
+        svpExitClearT = setTimeout(() => {
+          svpExitClearT = 0;
+          if (!saverShown) {
+            svEl.classList.remove('has-photos');
+            svpStop(true);
+          }
+        }, 240);
+      } else {
+        svEl.classList.remove('has-photos');
+        svpStop(true);
+      }
       clearTimeout(svTickT); svTickT = 0;
       clearTimeout(svPillT); svPillT = 0;
       if (svPill) svPill.classList.remove('show');
@@ -2903,6 +3582,7 @@
   function wakeScreensaverUi() {
     if (svPhase === 'awake' && !saverShown && !svStyleOverride && !svIsPreview) return;
     svLocalWakeUntil = Date.now() + 1200;
+    svSwipePendingUntil = 0;
     if (window.__tsUi && window.__tsUi.status) {
       window.__tsUi.status.screen_phase = 'awake';
       window.__tsUi.status.screen_night = false;
@@ -2916,8 +3596,26 @@
   }
   window.__tsSyncScreensaver = syncScreensaver;
   window.__tsWakeSaver = wakeScreensaverUi;
-  window.__tsSaverTurn = () => { if (saverShown) svRenderClock(true); };      // 横竖屏转过来了，换另一套数字
-  window.__tsSaverFoot = () => { if (saverShown && svStyleNow() !== 'black') { svRenderFoot(new Date()); svScheduleTick(); } };
+  window.__tsSaverTurn = () => {
+    if (!saverShown) return;
+    if (svStyleNow() === 'photo' && svpPhotos.length && !svpFetching) {
+      if (svPhase === 'saver' && !svEl.classList.contains('blank-dim')) {
+        const curPid = svpSlides[svpIdx]?.items?.[0]?.id || '';
+        svpNeedRelayout = false;
+        svpActive = true;
+        svpSlides = svpBuildSlides();
+        const kept = curPid ? svpSlides.findIndex(sl => sl.items && sl.items.some(x => x.id === curPid)) : -1;
+        svpShow(kept >= 0 ? kept : 0);
+        svRenderClock(false);
+      } else {
+        svpNeedRelayout = true;
+        svRenderClock(false);
+      }
+    } else {
+      svRenderClock(true);
+    }
+  };      // 横竖屏转过来了，换另一套数字
+  window.__tsSaverFoot = () => { if (saverShown && svStyleNow() !== 'black') { const nowD = new Date(); svRenderFoot(nowD); if (svStyleNow() === 'photo') svpUpdateHud(nowD); svScheduleTick(); } };
   window.__tsSaverMeta = m => {
     if (!m || typeof m !== 'object') return;
     svMeta = { lunar: String(m.lunar || ''), day: String(m.day || ''), wxText: String(m.wxText || ''), wxTemp: String(m.wxTemp || ''), wxKind: String(m.wxKind || ''), wxAt: Number(m.wxAt) || 0, timerAt: Number(m.timerAt) || 0 };
@@ -2925,15 +3623,29 @@
   };
   window.__tsSaverHold = h => {
     if (!h || typeof h !== 'object') return;
-    svHold = { focus: !!h.focus, night: !!h.night, muse: !!h.muse };
+    svHold = { focus: !!h.focus, night: !!h.night, muse: !!h.muse, photo: !!h.photo, gallery: !!h.gallery };
+    if (typeof window.__tsSetMusePageOpen === 'function') window.__tsSetMusePageOpen(!!h.museOpen);
     syncScreensaver();
   };
+  addEventListener('ts-plugins-changed', () => {
+    if (!pluginOn('photos')) {
+      svpStop(true);
+      svEl.classList.remove('has-photos');
+      svHold.photo = false;
+      if (svStyleOverride === 'photo') svStyleOverride = '';
+      syncScreensaver();
+    } else if (saverShown) {
+      svRenderClock(false);
+    }
+  });
   addEventListener('ts-screen-phase', e => {
     const d = e.detail || {};
     const ph = d.phase;
     if (ph === 'awake' || ph === 'saver' || ph === 'blank') {
       const serverHold = window.__tsUi?.status?.screen_hold;
       if (d.reason === 'snapshot' && !svHoldPending && typeof serverHold === 'boolean') svHoldConfirmed = serverHold;
+      if ((d.reason === 'style' || d.reason === 'clock_tick') && svPhase === 'awake' && Date.now() < svLocalWakeUntil) return;
+      if (d.reason === 'style' && svSwipePendingUntil && Date.now() < svSwipePendingUntil && svStyleOverride && d.style !== svStyleOverride) return;
       const byTouch = ph === 'awake' && (saverShown || svShield) && (d.reason === 'Input detected' || d.reason === 'Touch detected');
       if (byTouch) svSwallowUntil = Math.max(svSwallowUntil, Date.now() + 450);
       if (ph === 'saver' || ph === 'blank') svLocalWakeUntil = 0;
@@ -2942,6 +3654,14 @@
       svIsPreview = (ph === 'saver' || ph === 'blank') && (!!(d.preview || d.reason === 'preview') || (d.reason === 'style' && svIsPreview));
       svStyleOverride = (d.preview || d.reason === 'preview' || d.reason === 'style') && SV_STYLES.includes(d.style) ? d.style : '';
       syncScreensaver();
+      if (d.reason === 'clock_tick') {
+        if (saverShown) {
+          svRenderClock(true);
+          svScheduleTick();
+        } else if (homeOk) {
+          try { frame.contentWindow?.postMessage({ ts: 'home', clockTick: true }, HOME); } catch (err) {}
+        }
+      }
       // 熄屏守护比页面先看到这一下触摸：手指还按着就一直挡到抬起，还没传到页面就等它一会儿
       if (byTouch && !saverShown) svGuardOn(svPtr ? 4000 : 700);
     }
@@ -2960,7 +3680,7 @@
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && saverShown) {
-      svRenderClock(true);
+      svRenderClock(svStyleNow() !== 'photo' || !svpActive);
       svScheduleTick();
     }
   });
@@ -3007,9 +3727,12 @@
       const dy = p.y - cur.y;
       if (svPhase !== 'blank' && Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.25) {
         const step = dx > 0 ? 1 : -1;
-        const curIdx = SV_STYLES.indexOf(svStyleNow());
-        const nextStyle = SV_STYLES[(curIdx + step + SV_STYLES.length) % SV_STYLES.length];
+        const avail = svAvailStyles();
+        const curIdx = Math.max(0, avail.indexOf(svStyleNow()));
+        const nextStyle = avail[(curIdx + step + avail.length) % avail.length];
         svStyleOverride = nextStyle;
+        const mySwipe = ++svSwipeSeq;
+        svSwipePendingUntil = Date.now() + 1800;
         svRenderClock(true);
         svScheduleTick();
         svShowPill(SV_LABELS[nextStyle]);
@@ -3017,12 +3740,17 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ style: nextStyle }),
-        }).catch(() => {});
+        }).then(() => {}, () => {}).then(() => {
+          if (mySwipe === svSwipeSeq && svSwipePendingUntil) svSwipePendingUntil = Date.now() + 250;
+        });
         return;
       }
       wakeScreensaverUi();
     }
-    if (!saverShown) svGuardOn(350);
+    if (!saverShown) {
+      if (svShield) { svGuardOff(); svEl.classList.add('guard'); }
+      else svGuardOn(350);
+    }
   };
   svEl.addEventListener('pointerup', e => svEndPtr(e, false));
   svEl.addEventListener('pointercancel', e => svEndPtr(e, true));

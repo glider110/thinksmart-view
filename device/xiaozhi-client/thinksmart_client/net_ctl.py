@@ -35,6 +35,7 @@ _WIFI_STATUS_MEMO = {'at': 0.0, 'val': None}
 _WIFI_SCAN_MEMO = {'at': 0.0, 'val': None}
 _WIFI_PROFILES_MEMO = {'at': 0.0, 'val': None}
 _AIRPLAY_MEMO = {'at': 0.0, 'available': False, 'active': False, 'unit_enabled': False}
+_AIRPLAY_MEMO_LOCK = threading.Lock()
 _WIFI_OP_LOCK = threading.Lock()
 _WIFI_OP_GEN = 0
 _RECONNECT_PROC = None
@@ -521,18 +522,58 @@ def _user_bus_env() -> tuple[str, dict]:
     return rt, env
 
 
+def airplay_display_name() -> str:
+    def _clean(raw: object) -> str:
+        s = str(raw or '').strip()
+        s = ''.join(ch for ch in s if ord(ch) >= 32 and ch != '\x7f').strip()
+        if not s or s.startswith('-'):
+            return ''
+        return s[:48]
+
+    cfg_p = os.path.expanduser('~/.config/thinksmart-client/config.json')
+    try:
+        if os.path.isfile(cfg_p) and not os.path.islink(cfg_p):
+            with open(cfg_p, 'r', encoding='utf-8') as fh:
+                cfg = json.load(fh)
+            if isinstance(cfg, dict):
+                nm = _clean(cfg.get('airplay_name'))
+                if nm:
+                    return nm
+    except Exception:
+        pass
+    env_nm = _clean(os.environ.get('THINKSMART_AIRPLAY_NAME', ''))
+    if env_nm:
+        return env_nm
+    hw_p = '/etc/thinksmart-hardware.json'
+    try:
+        if os.path.isfile(hw_p) and not os.path.islink(hw_p):
+            with open(hw_p, 'r', encoding='utf-8') as fh:
+                hw = json.load(fh)
+            if isinstance(hw, dict) and str(hw.get('model') or '').strip().lower() == 'sd-x501f':
+                return 'ThinkSmart M10'
+    except Exception:
+        pass
+    return 'ThinkSmart'
+
+
 def airplay_status_sync(force: bool = False) -> dict:
     rt, env = _user_bus_env()
     can_cache = subprocess.run is _ORIG_SUBPROCESS_RUN
     now_m = time.monotonic()
-    if not force and can_cache and _AIRPLAY_MEMO['at'] > 0.0 and (now_m - _AIRPLAY_MEMO['at']) < 5.0:
-        available = _AIRPLAY_MEMO['available']
-        active = _AIRPLAY_MEMO['active']
-        unit_enabled = _AIRPLAY_MEMO['unit_enabled']
-    else:
+    hit = False
+    if not force and can_cache:
+        with _AIRPLAY_MEMO_LOCK:
+            if _AIRPLAY_MEMO['at'] > 0.0 and (now_m - _AIRPLAY_MEMO['at']) < 5.0:
+                available = _AIRPLAY_MEMO['available']
+                active = _AIRPLAY_MEMO['active']
+                unit_enabled = _AIRPLAY_MEMO['unit_enabled']
+                hit = True
+    query_ok = True
+    if not hit:
         available = os.path.isfile('/usr/local/bin/uxplay') or os.path.isfile('/usr/bin/uxplay')
         active = False
         unit_enabled = False
+        query_ok = False
         try:
             r_show = subprocess.run(
                 ['systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'UnitFileState', AIRPLAY_UNIT],
@@ -542,6 +583,7 @@ def airplay_status_sync(force: bool = False) -> dict:
             if r_show.returncode == 0 and 'ActiveState' in props and 'UnitFileState' in props:
                 active = props['ActiveState'] == 'active'
                 unit_enabled = active or (props['UnitFileState'] not in ('disabled', 'masked', 'not-found', ''))
+                query_ok = True
             else:
                 r_act = subprocess.run(
                     ['systemctl', '--user', 'is-active', AIRPLAY_UNIT],
@@ -554,28 +596,31 @@ def airplay_status_sync(force: bool = False) -> dict:
                 )
                 en_txt = (r_en.stdout or '').strip()
                 unit_enabled = active or (bool(en_txt) and en_txt not in ('disabled', 'masked', 'not-found'))
+                query_ok = True
         except (OSError, subprocess.SubprocessError):
-            pass
-        if can_cache:
-            _AIRPLAY_MEMO['at'] = time.monotonic()
-            _AIRPLAY_MEMO['available'] = available
-            _AIRPLAY_MEMO['active'] = active
-            _AIRPLAY_MEMO['unit_enabled'] = unit_enabled
+            query_ok = False
+        if can_cache and query_ok:
+            with _AIRPLAY_MEMO_LOCK:
+                _AIRPLAY_MEMO['at'] = time.monotonic()
+                _AIRPLAY_MEMO['available'] = available
+                _AIRPLAY_MEMO['active'] = active
+                _AIRPLAY_MEMO['unit_enabled'] = unit_enabled
     mirroring = os.path.exists(os.path.join(rt, 'uxplay-mirroring-active'))
     streaming = os.path.exists(os.path.join(rt, 'uxplay-audio-active'))
     return {
-        'ok': True,
+        'ok': bool(query_ok or not available),
         'available': available,
         'enabled': active,
         'unit_enabled': unit_enabled,
         'mirroring': active and mirroring,
         'streaming': active and streaming,
-        'name': 'ThinkSmart',
+        'name': airplay_display_name(),
     }
 
 
 def set_airplay_sync(enabled: bool) -> dict:
-    _AIRPLAY_MEMO['at'] = 0.0
+    with _AIRPLAY_MEMO_LOCK:
+        _AIRPLAY_MEMO['at'] = 0.0
     rt, env = _user_bus_env()
     want = bool(enabled)
     try:
@@ -597,10 +642,22 @@ def set_airplay_sync(enabled: bool) -> dict:
                     except OSError:
                         pass
     except (OSError, subprocess.SubprocessError) as e:
-        st = airplay_status_sync()
+        with _AIRPLAY_MEMO_LOCK:
+            _AIRPLAY_MEMO['at'] = 0.0
+        st = airplay_status_sync(force=True)
         st.update(ok=False, error=str(e)[:120])
         return st
-    st = airplay_status_sync()
+    with _AIRPLAY_MEMO_LOCK:
+        _AIRPLAY_MEMO['at'] = 0.0
+    st = airplay_status_sync(force=True)
+    if r.returncode == 0 and st.get('available') and bool(st.get('enabled')) != want:
+        for _ in range(5):
+            time.sleep(0.2)
+            st = airplay_status_sync(force=True)
+            if bool(st.get('enabled')) == want:
+                break
+        if bool(st.get('enabled')) != want:
+            st.update(ok=False, error='AirPlay 服务未能按预期切换状态')
     if r.returncode != 0:
         err = (r.stderr or r.stdout or 'AirPlay 服务操作失败').strip()
         st.update(ok=False, error=err.splitlines()[-1][:120] if err else 'AirPlay 服务操作失败')

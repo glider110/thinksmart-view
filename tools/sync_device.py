@@ -67,9 +67,17 @@ def default_ssh_key() -> str:
     return ""
 
 
-def collect_module_files(selected_modules=None) -> list[dict]:
+def collect_module_files(selected_modules=None, hardware_model: str = "cd-18781y") -> list[dict]:
     """Return list of {'module', 'local_path', 'remote_path', 'owner', 'mode'} entries."""
     items = []
+    by_remote: dict[str, int] = {}
+    _lib_files_644 = frozenset({
+        "thinksmart_http.py", "thinksmart_plugins.py", "thinksmart_themes.py", "thinksmart_photos.py",
+        "thinksmart_ota.py", "thinksmart_deps.py", "thinksmart_tz.py", "thinksmart_muse_policy.py", "thinksmart_muse_ops.py",
+        "thinksmart_subsonic.py", "thinksmart_fnmusic.py", "thinksmart_smb_music.py",
+        "thinksmart_smb_vendor.zip", "thinksmart_wakeword.py", "thinksmart_wakeword_pinyin.txt",
+        "thinksmart_study_local.py",
+    })
 
     def _is_junk(p: Path) -> bool:
         """Finder files, and the copies Syncthing keeps when two computers changed the same file."""
@@ -81,14 +89,20 @@ def collect_module_files(selected_modules=None) -> list[dict]:
         if _is_junk(lp):
             return
         if lp.is_file():
-            items.append({
+            entry = {
                 "module": mod,
                 "local_path": lp,
                 "remote_path": rp,
                 "owner": owner,
                 "mode": mode,
                 "sha256": hashlib.sha256(lp.read_bytes()).hexdigest(),
-            })
+            }
+            prev_idx = by_remote.get(rp)
+            if prev_idx is not None:
+                items[prev_idx] = entry
+            else:
+                by_remote[rp] = len(items)
+                items.append(entry)
 
     def add_tree(mod: str, ldir: Path, rdir: str, owner: str = "root", skip_rel=(), skip_prefixes=()):
         if selected_modules and mod not in selected_modules:
@@ -182,7 +196,7 @@ def collect_module_files(selected_modules=None) -> list[dict]:
 
     # 11. system
     for p in sorted((DEV_DIR / "system/bin").glob("*")):
-        mode = 0o644 if p.name in ("thinksmart_http.py", "thinksmart_plugins.py", "thinksmart_ota.py", "thinksmart_tz.py", "thinksmart_muse_policy.py", "thinksmart_subsonic.py", "thinksmart_fnmusic.py", "thinksmart_smb_music.py", "thinksmart_smb_vendor.zip", "thinksmart_wakeword.py", "thinksmart_wakeword_pinyin.txt") else 0o755
+        mode = 0o644 if p.name in _lib_files_644 else 0o755
         add_file("system", p, f"/usr/local/bin/{p.name}", "root", mode)
     for p in sorted((DEV_DIR / "system/sbin").glob("*")):
         add_file("system", p, f"/usr/local/sbin/{p.name}", "root", 0o755)
@@ -216,7 +230,72 @@ def collect_module_files(selected_modules=None) -> list[dict]:
     for p in sorted((DEV_DIR / "tests").glob("test_*.py")):
         add_file("tests", p, f"/opt/thinksmart-addons/{p.name}", "root", 0o755)
 
+    # 14. hardware model overlay (e.g. device/hardware/sd-x501f/)
+    hw_norm = str(hardware_model or "cd-18781y").strip().lower()
+    if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", hw_norm):
+        hw_dir = DEV_DIR / "hardware" / hw_norm
+        if hw_dir.is_dir():
+            for p in sorted(hw_dir.rglob("*")):
+                if not p.is_file() or _is_junk(p) or p.suffix in (".pyc", ".pyo"):
+                    continue
+                rel = p.relative_to(hw_dir).as_posix()
+                if rel.endswith((".example", ".example.conf", ".example.yaml", ".example.json")) or rel == "README.md":
+                    continue
+                if rel.startswith("etc/"):
+                    mode = 0o440 if rel.startswith("etc/sudoers.d/") else (0o755 if rel.startswith("etc/NetworkManager/dispatcher.d/") else 0o644)
+                    add_file("configs", p, f"/{rel}", "root", mode)
+                elif rel.startswith("systemd-system/"):
+                    add_file("configs", p, f"/etc/systemd/system/{rel[len('systemd-system/'):]}", "root", 0o644)
+                elif rel.startswith("systemd-user/"):
+                    add_file("configs", p, f"/home/ubuntu/.config/systemd/user/{rel[len('systemd-user/'):]}", "ubuntu", 0o644)
+                elif rel.startswith("user-wireplumber/"):
+                    add_file("configs", p, f"/home/ubuntu/.config/wireplumber/main.lua.d/{rel[len('user-wireplumber/'):]}", "ubuntu", 0o644)
+                elif rel.startswith("user-wireplumber-bt/"):
+                    add_file("configs", p, f"/home/ubuntu/.config/wireplumber/bluetooth.lua.d/{rel[len('user-wireplumber-bt/'):]}", "ubuntu", 0o644)
+                elif rel.startswith("user-pipewire/"):
+                    add_file("configs", p, f"/home/ubuntu/.config/pipewire/{rel[len('user-pipewire/'):]}", "ubuntu", 0o644)
+                elif rel.startswith("system/bin/"):
+                    sub = rel[len("system/bin/"):]
+                    mode = 0o644 if sub in _lib_files_644 else 0o755
+                    add_file("system", p, f"/usr/local/bin/{sub}", "root", mode)
+                elif rel.startswith("system/sbin/"):
+                    sub = rel[len("system/sbin/"):]
+                    add_file("system", p, f"/usr/local/sbin/{sub}", "root", 0o755)
+                elif rel.startswith("firmware/"):
+                    sub = rel[len("firmware/"):]
+                    add_file("configs", p, f"/usr/lib/firmware/{sub}", "root", 0o644)
+
     return items
+
+
+def detect_remote_hardware_model(host: str, key: str, port: int = 0) -> str:
+    probe = (
+        "import json, os, re\n"
+        "def norm(v):\n"
+        "    s = str(v or '').strip().lower()\n"
+        "    return s if re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,47}', s) else ''\n"
+        "m = ''\n"
+        "try:\n"
+        "    if os.path.isfile('/etc/thinksmart-hardware.json') and not os.path.islink('/etc/thinksmart-hardware.json'):\n"
+        "        d = json.load(open('/etc/thinksmart-hardware.json', encoding='utf-8'))\n"
+        "        if isinstance(d, dict): m = norm(d.get('model'))\n"
+        "except Exception: pass\n"
+        "if not m:\n"
+        "    for p in ('/usr/local/sbin/tas5805m-apply-profile', '/etc/udev/rules.d/99-sdx501f-goodix-touch.rules', '/usr/lib/firmware/tas5805m_dsp_lenovo_sdx501f.bin', '/lib/firmware/tas5805m_dsp_lenovo_sdx501f.bin'):\n"
+        "        if os.path.isfile(p): m = 'sd-x501f'; break\n"
+        "if not m:\n"
+        "    try:\n"
+        "        txt = open('/proc/modules', encoding='utf-8', errors='ignore').read()\n"
+        "        if 'snd_soc_tas5805m_sdx501f ' in txt or 'panel_lenovo_blueberry_jd9365 ' in txt: m = 'sd-x501f'\n"
+        "    except Exception: pass\n"
+        "print(m or 'cd-18781y')\n"
+    )
+    r = ssh_python(host, key, probe, timeout=20, port=port, sudo=False)
+    if r.returncode == 0:
+        out = r.stdout.strip().splitlines()
+        if out and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", out[-1].strip()):
+            return out[-1].strip()
+    return "cd-18781y"
 
 
 def _needs_sudo(host: str) -> bool:
@@ -1143,7 +1222,7 @@ def cmd_apply(host: str, key: str, diffs: list[dict], stale: list[dict], do_veri
         manifest = []
 
     remote_apply = f"""
-import base64, hashlib, io, json, os, pwd, shutil, subprocess, sys, tarfile, tempfile, time, urllib.request
+import base64, contextlib, hashlib, io, json, os, pwd, shutil, subprocess, sys, tarfile, tempfile, time, urllib.request
 
 MANIFEST = {repr(manifest)}
 STALE = {repr(stale)}
@@ -1278,12 +1357,18 @@ _SHARED_LIB_MODS = {{
     '/usr/local/bin/thinksmart_subsonic.py': {{'qqmusic'}},
     '/usr/local/bin/thinksmart_fnmusic.py': {{'qqmusic'}},
     '/usr/local/bin/thinksmart_smb_music.py': {{'qqmusic'}},
-    '/usr/local/bin/thinksmart_smb_vendor.zip': {{'qqmusic'}},
+    '/usr/local/bin/thinksmart_smb_vendor.zip': {{'qqmusic', 'home', 'admin'}},
     '/usr/local/bin/thinksmart_ota.py': {{'client', 'admin'}},
+    '/usr/local/bin/thinksmart_deps.py': set(),
+    '/usr/local/bin/thinksmart_photos.py': {{'home', 'admin'}},
+    '/usr/local/bin/thinksmart_themes.py': {{'home', 'admin'}},
     '/usr/local/bin/thinksmart_tz.py': {{'home', 'client', 'hub', 'study', 'monitor', 'admin', 'qqmusic', 'intercom'}},
     '/usr/local/bin/thinksmart_plugins.py': {{'home', 'client', 'intercom', 'admin', 'tutor', 'hub'}},
     '/usr/local/bin/thinksmart_muse_policy.py': {{'client', 'admin'}},
+    '/usr/local/bin/thinksmart_muse_ops.py': {{'client', 'admin'}},
     '/usr/local/bin/thinksmart_display.py': {{'client', 'home', 'study', 'monitor'}},
+    '/usr/local/bin/thinksmart_study_local.py': {{'study'}},
+    '/usr/local/bin/thinksmart_study_worker.py': {{'study'}},
     '/usr/local/bin/thinksmart_wakeword.py': {{'client', 'admin'}},
     '/usr/local/bin/thinksmart_wakeword_pinyin.txt': {{'client', 'admin'}},
     '/usr/local/bin/thinksmart_http.py': {{'home', 'client', 'intercom', 'admin', 'qqmusic', 'monitor', 'study', 'tutor'}},
@@ -1311,8 +1396,9 @@ for m in MANIFEST:
     ):
         if rp_u == f'/etc/systemd/system/{{u_name}}' or rp_u.startswith(f'/etc/systemd/system/{{u_name}}.d/'):
             extra_unit_mods.add(u_mod)
+pre_want_mods = set(touched_mods) | extra_unit_mods
 if (
-    any(m in touched_mods for m in ('client', 'hub', 'kiosk'))
+    any(m in pre_want_mods for m in ('client', 'hub', 'kiosk'))
     or need_kiosk_reload
     or need_client_unit_restart
     or need_hub_unit_restart
@@ -1501,7 +1587,7 @@ if MANIFEST or STALE:
         import grp as _grp
         try:
             muse_gid = _grp.getgrnam('musegadget').gr_gid
-            muse_mode = 0o2775
+            muse_mode = 0o3775
         except KeyError:
             muse_gid = GID_U
             muse_mode = 0o0775
@@ -1565,10 +1651,11 @@ if MANIFEST or STALE:
         'study': ('sys', 'thinksmart-study.service'),
         'tutor': ('sys_if_active', 'thinksmart-tutor.service'),
         'admin': ('sys_if_active', 'thinksmart-admin.service'),
+        'intercom': ('sys', 'thinksmart-intercom.service'),
         'hub': ('user', 'xiaozhi-hub.service'),
         'client': ('sys', 'thinksmart-client.service'),
     }}
-    MOD_ORDER = ('home', 'qqmusic', 'monitor', 'study', 'tutor', 'admin', 'hub', 'client')
+    MOD_ORDER = ('home', 'qqmusic', 'monitor', 'study', 'tutor', 'admin', 'intercom', 'hub', 'client')
     MOD_PORTS = {{
         'home': 8095, 'qqmusic': 8091, 'monitor': 8092, 'study': 8093,
         'tutor': 8096, 'admin': 8097, 'hub': 16688, 'client': 8090, 'intercom': 18091,
@@ -1592,6 +1679,8 @@ if MANIFEST or STALE:
         want_set.add('hub')
     if need_client_unit_restart:
         want_set.add('client')
+    if need_intercom_restart:
+        want_set.add('intercom')
     restart_mods = [m for m in MOD_ORDER if m in want_set] + sorted(want_set - set(MOD_ORDER))
     intercom_active = os.path.exists(f'/run/user/{{UID_U}}/intercom-call-active')
     if intercom_active:
@@ -1610,7 +1699,7 @@ if MANIFEST or STALE:
             restarted = True
         elif kind == 'sys':
             uf_state = run(['systemctl', 'is-enabled', unit], check=False).stdout.strip()
-            if unit in ('thinksmart-qqmusic.service', 'thinksmart-monitor.service', 'thinksmart-study.service') and uf_state in ('disabled', 'masked'):
+            if unit in ('thinksmart-qqmusic.service', 'thinksmart-monitor.service', 'thinksmart-study.service', 'thinksmart-intercom.service') and uf_state in ('disabled', 'masked'):
                 continue
             run(['systemctl', 'restart', unit])
             restarted = True
@@ -1620,9 +1709,6 @@ if MANIFEST or STALE:
                 restarted = True
         if restarted and mod in MOD_PORTS:
             _wait_port(MOD_PORTS[mod])
-    if need_intercom_restart and not intercom_active:
-        run(['systemctl', 'restart', 'thinksmart-intercom.service'])
-        _wait_port(MOD_PORTS['intercom'])
 
     if need_kiosk_reload and not intercom_active and not os.path.exists(f'/run/user/{{UID_U}}/uxplay-mirroring-active'):
         if run(['systemctl', 'is-active', 'thinksmart-kiosk.service'], check=False).stdout.strip() == 'active':
@@ -1704,7 +1790,7 @@ else:
     print('NO_CHANGES_TO_APPLY')
 
 if DO_VERIFY:
-    if 'hub' in touched_mods or 'client' in touched_mods:
+    if 'hub' in pre_want_mods or 'client' in pre_want_mods or need_hub_unit_restart or need_client_unit_restart:
         for _ in range(30):
             try:
                 with urllib.request.urlopen('http://127.0.0.1:8090/api/health', timeout=2) as r:
@@ -1737,6 +1823,7 @@ def main():
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="SSH port (default: THINKSMART_SSH_PORT or 22)")
     ap.add_argument("--key", default=default_ssh_key(), help="SSH private key path")
     ap.add_argument("--modules", default="", help="Comma-separated modules (default: all)")
+    ap.add_argument("--hardware", default="auto", help="Hardware overlay profile: auto, cd-18781y (8\"), sd-x501f (10.1\")")
     ap.add_argument("--diff", action="store_true", help="Show file differences between repo and device")
     ap.add_argument("--apply", action="store_true", help="Backup and sync changed files to device")
     ap.add_argument("--verify", action="store_true", help="Run diagnose-wake.sh and hygiene checks")
@@ -1745,9 +1832,30 @@ def main():
     args = ap.parse_args()
 
     mods = {m.strip() for m in args.modules.split(",") if m.strip()} or None
-    items = collect_module_files(mods)
+    hw_arg = str(args.hardware or "auto").strip().lower()
+    def _is_python_script(p: Path) -> bool:
+        if p.suffix == ".py":
+            return True
+        if not p.suffix and p.parent.name in ("bin", "sbin"):
+            try:
+                sb = p.open("rb").readline(128)
+            except OSError:
+                return False
+            return sb.startswith(b"#!") and b"python" in sb
+        return False
+
     if args.check:
-        py_paths = [it["local_path"] for it in items if it["local_path"].suffix == ".py"]
+        base_items = collect_module_files(mods, hardware_model=("cd-18781y" if hw_arg == "auto" else hw_arg))
+        py_paths = [it["local_path"] for it in base_items if _is_python_script(it["local_path"])]
+        hw_root = DEV_DIR / "hardware"
+        if hw_root.is_dir():
+            seen_py = {p.resolve() for p in py_paths}
+            for hp in sorted(hw_root.rglob("*")):
+                if not hp.is_file() or hp.resolve() in seen_py:
+                    continue
+                if _is_python_script(hp):
+                    py_paths.append(hp)
+                    seen_py.add(hp.resolve())
         lint_errs = lint_python_files(py_paths)
         policy_errs = lint_repo_policies(REPO_ROOT)
         all_check_errs = lint_errs + policy_errs
@@ -1759,6 +1867,9 @@ def main():
         print("POLICY_OK: repo policy checks passed.")
         if not args.diff and not args.apply and not args.verify:
             return
+
+    hw_model = detect_remote_hardware_model(args.host, args.key, port=args.port) if hw_arg == "auto" else hw_arg
+    items = collect_module_files(mods, hardware_model=hw_model)
 
     diffs, stale = cmd_diff(args.host, args.key, items, prune_mods=(mods if mods is not None else {"client", "hub", "monitor"}), port=args.port)
 
@@ -1773,7 +1884,7 @@ def main():
 
     if args.apply and not args.no_lint:
         if diffs:
-            py_diffs = [d["local_path"] for d in diffs if d["local_path"].suffix == ".py"]
+            py_diffs = [d["local_path"] for d in diffs if _is_python_script(d["local_path"])]
             lint_errs = lint_python_files(py_diffs)
         else:
             lint_errs = []

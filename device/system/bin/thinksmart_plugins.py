@@ -75,13 +75,13 @@ PLUGIN_GROUPS = (
     {
         'id': 'family',
         'name': '家庭生活与沟通',
-        'desc': '按家里实际需要单独开启闹钟、吃药、倒数日与可视对讲',
+        'desc': '按家里实际需要单独开启闹钟、吃药、倒数日、电子相框与可视对讲',
         'bulk_toggle': True,
     },
 )
 
 GROUP_ALIASES: dict[str, tuple[str, ...]] = {
-    'toolbox': ('calc', 'dict', 'schedule', 'fx', 'worldclock'),
+    'toolbox': ('calc', 'dict', 'schedule', 'fx', 'worldclock', 'tide'),
     'focus_sleep': ('focus', 'sleep'),
 }
 
@@ -134,22 +134,6 @@ PLUGIN_SPECS = (
         'home_tile': '',
         'admin_view': 'study',
         'port': 8093,
-    },
-    {
-        'id': 'airplay',
-        'kind': 'service',
-        'group': 'services',
-        'name': 'AirPlay 无线投屏',
-        'desc': '苹果隔空播放无损音频与屏幕镜像（自动重力旋转）',
-        'scope': 'user',
-        'units': ('thinksmart-airplay.service',),
-        'est_mb': 40,
-        'default': True,
-        'mcp_tools': (),
-        'nav_pages': (),
-        'home_tile': '',
-        'admin_view': '',
-        'port': 0,
     },
     {
         'id': 'mihomo',
@@ -265,6 +249,22 @@ PLUGIN_SPECS = (
         'admin_view': '',
         'port': 0,
     },
+    {
+        'id': 'tide',
+        'kind': 'feature',
+        'group': 'toolbox',
+        'name': '潮汐预报',
+        'desc': '全国沿海 24 小时潮汐曲线、涨落速率、月相与海钓/赶海参考（默认关闭，沿海用户可按需开启）',
+        'scope': 'feature',
+        'units': (),
+        'est_mb': 0,
+        'default': False,
+        'mcp_tools': (),
+        'nav_pages': ('tide',),
+        'home_tile': '',
+        'admin_view': '',
+        'port': 0,
+    },
     # Group 3: focus_sleep (2 features)
     {
         'id': 'focus',
@@ -370,6 +370,22 @@ PLUGIN_SPECS = (
         'admin_view': 'call',
         'port': 18091,
     },
+    {
+        'id': 'photos',
+        'kind': 'feature',
+        'group': 'family',
+        'name': '电子相框与家庭画廊',
+        'desc': '大屏全屏相册轮播、智能双拼、NAS 照片同步与电子相框屏保',
+        'scope': 'feature',
+        'units': (),
+        'est_mb': 0,
+        'default': True,
+        'mcp_tools': ('self.home.photos',),
+        'nav_pages': ('photos',),
+        'home_tile': 'photos',
+        'admin_view': 'photos',
+        'port': 0,
+    },
 )
 
 PLUGIN_BY_ID = {spec['id']: spec for spec in PLUGIN_SPECS}
@@ -416,10 +432,10 @@ def load_plugin_flags(path: str | Path | None = None) -> dict[str, bool]:
         src = raw.get('plugins') if isinstance(raw, dict) and isinstance(raw.get('plugins'), dict) else raw
         if isinstance(src, dict):
             # Migrate v1 aggregate keys before reading explicit leaf flags
-            if isinstance(src.get('toolbox'), bool) and not any(k in src for k in ('calc', 'dict', 'schedule', 'fx', 'worldclock')):
+            if isinstance(src.get('toolbox'), bool) and not any(k in src for k in GROUP_ALIASES['toolbox']):
                 tb_val = bool(src['toolbox'])
                 for child in GROUP_ALIASES['toolbox']:
-                    flags[child] = tb_val
+                    flags[child] = DEFAULT_FLAGS[child] if tb_val else False
             if isinstance(src.get('focus_sleep'), bool) and not any(k in src for k in ('focus', 'sleep')):
                 fs_val = bool(src['focus_sleep'])
                 for child in GROUP_ALIASES['focus_sleep']:
@@ -439,9 +455,10 @@ def effective_flags(flags: dict[str, bool] | None = None, path: str | Path | Non
     base = dict(DEFAULT_FLAGS)
     src = load_plugin_flags(path) if flags is None else flags
     if isinstance(src, dict):
-        if isinstance(src.get('toolbox'), bool) and not any(k in src for k in ('calc', 'dict', 'schedule', 'fx', 'worldclock')):
+        if isinstance(src.get('toolbox'), bool) and not any(k in src for k in GROUP_ALIASES['toolbox']):
+            tb_val = bool(src['toolbox'])
             for child in GROUP_ALIASES['toolbox']:
-                base[child] = bool(src['toolbox'])
+                base[child] = DEFAULT_FLAGS[child] if tb_val else False
         if isinstance(src.get('focus_sleep'), bool) and not any(k in src for k in ('focus', 'sleep')):
             for child in GROUP_ALIASES['focus_sleep']:
                 base[child] = bool(src['focus_sleep'])
@@ -504,11 +521,14 @@ _NAV_PAGE_ALIASES = {
     'wc': 'worldclock', 'world_clock': 'worldclock', 'world-clock': 'worldclock', 'timezone': 'worldclock',
     '世界时钟': 'worldclock', '世界时间': 'worldclock', '全球时间': 'worldclock', '全球时钟': 'worldclock',
     '时区': 'worldclock', '时区换算': 'worldclock', '查时差': 'worldclock', '时差': 'worldclock',
+    'tides': 'tide', '潮汐': 'tide', '潮汐预报': 'tide', '潮水': 'tide', '赶海': 'tide', '涨潮': 'tide', '退潮': 'tide', '海钓': 'tide',
     'focus': 'timer', '计时': 'timer', '计时器': 'timer', '专注': 'timer', '番茄钟': 'timer',
     '睡眠': 'sleep', '助眠': 'sleep',
     'alarm': 'alarms', '闹钟': 'alarms',
     'checkin': 'checkins', '吃药提醒': 'checkins', '用药提醒': 'checkins', '吃药打卡': 'checkins',
     'countdowns': 'countdown', '倒数日': 'countdown',
+    'photo': 'photos', 'gallery': 'photos', 'photoframe': 'photos',
+    '相框': 'photos', '电子相框': 'photos', '相册': 'photos', '家庭相册': 'photos',
 }
 
 
@@ -525,8 +545,10 @@ def plugin_for_nav_page(page: str) -> str | None:
         ('词典', 'dictionary'), ('单词', 'dictionary'), ('音标', 'dictionary'),
         ('课表', 'schedule'), ('课程表', 'schedule'), ('汇率', 'fx'),
         ('世界时钟', 'worldclock'), ('世界时间', 'worldclock'), ('全球时间', 'worldclock'), ('全球时钟', 'worldclock'), ('时区', 'worldclock'), ('时差', 'worldclock'),
+        ('潮汐', 'tide'), ('潮水', 'tide'), ('赶海', 'tide'), ('涨潮', 'tide'), ('退潮', 'tide'), ('海钓', 'tide'),
         ('计时', 'timer'), ('专注', 'timer'), ('睡眠', 'sleep'), ('助眠', 'sleep'),
         ('闹钟', 'alarms'), ('吃药', 'checkins'), ('打卡', 'checkins'), ('倒数日', 'countdown'),
+        ('相框', 'photos'), ('相册', 'photos'), ('照片', 'photos'),
         ('工具箱', 'tools'),
     ):
         if kw in raw:
@@ -561,6 +583,7 @@ def build_local_status(flags: dict[str, bool] | None = None, path: str | Path | 
             'est_mb': spec['est_mb'],
             'enabled': en,
             'effective': eff_en,
+            'installed': True if spec['kind'] != 'service' else None,
             'active': None,
             'unit_enabled': None,
             'pss_mb': None,

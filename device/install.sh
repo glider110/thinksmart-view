@@ -72,9 +72,10 @@ if [ "$MODE" = "check" ]; then
     PY_BIN="python"
   fi
   if [ -n "$PY_BIN" ]; then
-    PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -B - "$SCRIPT_DIR" <<'PY'
+    PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -B - "$SCRIPT_DIR" "${#REQUIRED_DIRS[@]}" <<'PY'
 import ast, pathlib, tarfile, sys
 root = pathlib.Path(sys.argv[1])
+req_dir_count = int(sys.argv[2])
 py_files = [
     p for p in sorted(root.rglob("*.py"))
     if ".venv" not in p.parts and "__pycache__" not in p.parts
@@ -94,6 +95,7 @@ py_files = [
     root / "system/sbin/thinksmart-muse-run",
     root / "system/sbin/thinksmart-muse-voice",
     root / "system/bin/thinksmart-muse-hook",
+    root / "system/bin/thinksmart-mic",
 ]
 checked = 0
 for p in py_files:
@@ -110,7 +112,7 @@ if rt.is_dir():
                 assert len(tf.getmembers()) > 0, ap
             rt_count += 1
 dir_count = len([d for d in (root / "vendor").iterdir() if d.is_dir()]) if (root / "vendor").is_dir() else 0
-print(f"CHECK_OK: directories=19 py_ast_ok={checked} vendor_pkgs={dir_count} runtime_archives={rt_count}")
+print(f"CHECK_OK: directories={req_dir_count} py_ast_ok={checked} vendor_pkgs={dir_count} runtime_archives={rt_count}")
 PY
   fi
   for sh in "$SCRIPT_DIR"/install.sh "$SCRIPT_DIR"/kiosk/diagnose-wake.sh "$SCRIPT_DIR"/intercom/thinksmart-intercom-tunnel*.sh "$SCRIPT_DIR"/system/bin/*.sh "$SCRIPT_DIR"/system/sbin/*.sh; do
@@ -152,7 +154,7 @@ install -d -m 0755 \
 RUNTIME_DIR="$SCRIPT_DIR/runtime"
 if [ -d "$RUNTIME_DIR" ]; then
   MISSING_APT=()
-  for pkg in python3-dbus python3-gi python3-cryptography uxplay gstreamer1.0-gl gstreamer1.0-plugins-bad python3-qrcode qrencode; do
+  for pkg in python3-venv nftables python3-dbus python3-gi python3-cryptography uxplay gstreamer1.0-gl gstreamer1.0-plugins-bad python3-qrcode qrencode libheif1 libheif-plugin-libde265; do
     if ! dpkg -s "$pkg" >/dev/null 2>&1; then
       MISSING_APT+=("$pkg")
     fi
@@ -162,12 +164,15 @@ if [ -d "$RUNTIME_DIR" ]; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
       DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${MISSING_APT[@]}" || \
       echo "[WARN] apt 依赖安装未完成，请检查网络连接后补装: ${MISSING_APT[*]}" >&2
+    apt-get clean -qq 2>/dev/null || true
+    find /var/lib/apt/lists -mindepth 1 -maxdepth 1 ! -name lock ! -name partial -delete 2>/dev/null || true
+    find /var/lib/apt/lists/partial -mindepth 1 -delete 2>/dev/null || true
   fi
 
   if [ -d "$RUNTIME_DIR/mihomo" ]; then
     if [ ! -x /usr/bin/mihomo ]; then
       for deb in "$RUNTIME_DIR"/mihomo/mihomo-linux-arm64-*.deb; do
-        [ -f "$deb" ] && dpkg -i "$deb" && break
+        [ -f "$deb" ] && dpkg --force-confdef --force-confold -i "$deb" && break
       done
       if [ ! -x /usr/bin/mihomo ] && [ -f "$RUNTIME_DIR/mihomo/mihomo" ]; then
         install -m 0755 "$RUNTIME_DIR/mihomo/mihomo" /usr/bin/mihomo
@@ -200,6 +205,11 @@ if [ -d "$RUNTIME_DIR" ]; then
     tar --no-same-owner -xzf "$RUNTIME_DIR/kws-zh.tar.gz" -C /opt/thinksmart/client/1.0.0-self/models/kws-zh
   fi
 
+  if [ -f "$RUNTIME_DIR/asr-verify.tar.gz" ] && [ ! -f /opt/thinksmart/client/1.0.0-self/models/asr-verify/model.int8.onnx ]; then
+    install -d -m 0755 /opt/thinksmart/client/1.0.0-self/models/asr-verify
+    tar --no-same-owner -xzf "$RUNTIME_DIR/asr-verify.tar.gz" -C /opt/thinksmart/client/1.0.0-self/models/asr-verify
+  fi
+
   if [ -f "$RUNTIME_DIR/xiaozhi-hub-venv.tar.gz" ] && [ ! -x /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/.venv/bin/python ]; then
     install -d -o ubuntu -g ubuntu -m 0755 /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/.venv
     tar --no-same-owner -xzf "$RUNTIME_DIR/xiaozhi-hub-venv.tar.gz" -C /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/.venv
@@ -223,9 +233,9 @@ if [ -d "$RUNTIME_DIR" ]; then
 else
   # 在线源码克隆安装模式（无离线 runtime/ 目录时自动补齐 apt 依赖包）
   ONLINE_APT=(
-    python3-venv python3-pip python3-aiohttp python3-numpy python3-gi python3-dbus
+    python3-venv python3-aiohttp python3-numpy python3-gi python3-dbus
     python3-smbus2 python3-yaml python3-ruamel.yaml python3-pil python3-qrcode
-    python3-cryptography
+    python3-cryptography nftables libheif1 libheif-plugin-libde265
     v4l-utils qrencode i2c-tools wireplumber libspa-0.2-bluetooth gir1.2-webkit2-4.1
     weston ffmpeg pulseaudio-utils libfdk-aac2 avahi-daemon uxplay
     gstreamer1.0-gl gstreamer1.0-plugins-bad gstreamer1.0-plugins-good
@@ -242,6 +252,9 @@ else
     DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
       DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${MISSING_ONLINE[@]}" || \
       echo "[WARN] 部分 apt 依赖包安装未完成，请检查网络连接后重试: ${MISSING_ONLINE[*]}" >&2
+    apt-get clean -qq 2>/dev/null || true
+    find /var/lib/apt/lists -mindepth 1 -maxdepth 1 ! -name lock ! -name partial -delete 2>/dev/null || true
+    find /var/lib/apt/lists/partial -mindepth 1 -delete 2>/dev/null || true
   fi
 fi
 
@@ -311,6 +324,15 @@ if [ ! -f /opt/thinksmart/client/1.0.0-self/models/kws-zh/encoder.onnx ]; then
     if [ -f "$old_kws/encoder.onnx" ]; then
       install -d -m 0755 /opt/thinksmart/client/1.0.0-self/models
       cp -a "$old_kws" /opt/thinksmart/client/1.0.0-self/models/
+      break
+    fi
+  done
+fi
+if [ ! -f /opt/thinksmart/client/1.0.0-self/models/asr-verify/model.int8.onnx ]; then
+  for old_asr in /opt/thinksmart/client/*/models/asr-verify; do
+    if [ -f "$old_asr/model.int8.onnx" ] && [ -f "$old_asr/tokens.txt" ]; then
+      install -d -m 0755 /opt/thinksmart/client/1.0.0-self/models
+      cp -a "$old_asr" /opt/thinksmart/client/1.0.0-self/models/
       break
     fi
   done
@@ -406,7 +428,7 @@ for f in "$SCRIPT_DIR"/system/bin/*; do
   [ -f "$f" ] || continue
   bn="$(basename "$f")"
   case "$bn" in
-    thinksmart_http.py|thinksmart_plugins.py|thinksmart_ota.py|thinksmart_tz.py|thinksmart_muse_policy.py|thinksmart_subsonic.py|thinksmart_fnmusic.py|thinksmart_smb_music.py|thinksmart_smb_vendor.zip|thinksmart_wakeword.py|thinksmart_wakeword_pinyin.txt)
+    thinksmart_http.py|thinksmart_plugins.py|thinksmart_themes.py|thinksmart_photos.py|thinksmart_ota.py|thinksmart_deps.py|thinksmart_tz.py|thinksmart_muse_policy.py|thinksmart_muse_ops.py|thinksmart_subsonic.py|thinksmart_fnmusic.py|thinksmart_smb_music.py|thinksmart_smb_vendor.zip|thinksmart_wakeword.py|thinksmart_wakeword_pinyin.txt|thinksmart_study_local.py)
       install -m 0644 "$f" "/usr/local/bin/$bn"
       ;;
     *)
@@ -511,6 +533,89 @@ while IFS= read -r -d '' f; do
   rel="${f#"$SCRIPT_DIR/configs/user-pipewire/"}"
   install -D -o ubuntu -g ubuntu -m 0644 "$f" "/home/ubuntu/.config/pipewire/$rel"
 done < <(find "$SCRIPT_DIR/configs/user-pipewire" -type f -print0)
+
+# 4b. 按机型叠加 hardware/<model>/ 专属覆盖层（兼容 8 寸 CD-18781Y 与 10.1 寸 SD-X501F）
+HW_MODEL=""
+if [ -f /etc/thinksmart-hardware.json ] && [ ! -L /etc/thinksmart-hardware.json ]; then
+  HW_MODEL="$(python3 -B -c 'import json,re; d=json.load(open("/etc/thinksmart-hardware.json",encoding="utf-8")); m=str(d.get("model") or "").strip().lower() if isinstance(d,dict) else ""; print(m if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}",m) else "")' 2>/dev/null || true)"
+fi
+if [ -z "$HW_MODEL" ]; then
+  if [ -f /usr/local/sbin/tas5805m-apply-profile ] || [ -f /etc/udev/rules.d/99-sdx501f-goodix-touch.rules ] || [ -f /usr/lib/firmware/tas5805m_dsp_lenovo_sdx501f.bin ] || [ -f /lib/firmware/tas5805m_dsp_lenovo_sdx501f.bin ] || grep -Eq '^(snd_soc_tas5805m_sdx501f|panel_lenovo_blueberry_jd9365) ' /proc/modules 2>/dev/null; then
+    HW_MODEL="sd-x501f"
+  else
+    HW_MODEL="cd-18781y"
+  fi
+fi
+HW_DIR="$SCRIPT_DIR/hardware/$HW_MODEL"
+if [ -d "$HW_DIR" ]; then
+  echo "[INFO] 应用机型硬件覆盖层: $HW_MODEL ($HW_DIR)"
+  if [ -d "$HW_DIR/etc" ]; then
+    while IFS= read -r -d '' f; do
+      rel="${f#"$HW_DIR/etc/"}"
+      [[ "$rel" == *.example* ]] && continue
+      mode=0644
+      [[ "$rel" == sudoers.d/* ]] && mode=0440
+      [[ "$rel" == NetworkManager/dispatcher.d/* ]] && mode=0755
+      install -D -m "$mode" "$f" "/etc/$rel"
+    done < <(find "$HW_DIR/etc" -type f -print0)
+  fi
+  if [ -d "$HW_DIR/systemd-system" ]; then
+    while IFS= read -r -d '' f; do
+      rel="${f#"$HW_DIR/systemd-system/"}"
+      [[ "$rel" == *.example* ]] && continue
+      install -D -m 0644 "$f" "/etc/systemd/system/$rel"
+    done < <(find "$HW_DIR/systemd-system" -type f -print0)
+  fi
+  if [ -d "$HW_DIR/systemd-user" ]; then
+    while IFS= read -r -d '' f; do
+      rel="${f#"$HW_DIR/systemd-user/"}"
+      [[ "$rel" == *.example* ]] && continue
+      install -D -o ubuntu -g ubuntu -m 0644 "$f" "/home/ubuntu/.config/systemd/user/$rel"
+    done < <(find "$HW_DIR/systemd-user" -type f -print0)
+  fi
+  if [ -d "$HW_DIR/user-wireplumber" ]; then
+    for f in "$HW_DIR"/user-wireplumber/*; do
+      [ -f "$f" ] && install -o ubuntu -g ubuntu -m 0644 "$f" "/home/ubuntu/.config/wireplumber/main.lua.d/$(basename "$f")"
+    done
+  fi
+  if [ -d "$HW_DIR/user-wireplumber-bt" ]; then
+    for f in "$HW_DIR"/user-wireplumber-bt/*; do
+      [ -f "$f" ] && install -o ubuntu -g ubuntu -m 0644 "$f" "/home/ubuntu/.config/wireplumber/bluetooth.lua.d/$(basename "$f")"
+    done
+  fi
+  if [ -d "$HW_DIR/user-pipewire" ]; then
+    while IFS= read -r -d '' f; do
+      rel="${f#"$HW_DIR/user-pipewire/"}"
+      install -D -o ubuntu -g ubuntu -m 0644 "$f" "/home/ubuntu/.config/pipewire/$rel"
+    done < <(find "$HW_DIR/user-pipewire" -type f -print0)
+  fi
+  if [ -d "$HW_DIR/system/bin" ]; then
+    for f in "$HW_DIR"/system/bin/*; do
+      [ -f "$f" ] || continue
+      bn="$(basename "$f")"
+      case "$bn" in
+        thinksmart_http.py|thinksmart_plugins.py|thinksmart_themes.py|thinksmart_photos.py|thinksmart_ota.py|thinksmart_deps.py|thinksmart_tz.py|thinksmart_muse_policy.py|thinksmart_muse_ops.py|thinksmart_subsonic.py|thinksmart_fnmusic.py|thinksmart_smb_music.py|thinksmart_smb_vendor.zip|thinksmart_wakeword.py|thinksmart_wakeword_pinyin.txt|thinksmart_study_local.py)
+          install -m 0644 "$f" "/usr/local/bin/$bn"
+          ;;
+        *)
+          install -m 0755 "$f" "/usr/local/bin/$bn"
+          ;;
+      esac
+    done
+  fi
+  if [ -d "$HW_DIR/system/sbin" ]; then
+    for f in "$HW_DIR"/system/sbin/*; do
+      [ -f "$f" ] && install -m 0755 "$f" "/usr/local/sbin/$(basename "$f")"
+    done
+  fi
+  if [ -d "$HW_DIR/firmware" ]; then
+    FW_DST="/usr/lib/firmware"
+    [ ! -d "$FW_DST" ] && [ -d /lib/firmware ] && [ ! -L /lib ] && FW_DST="/lib/firmware"
+    for f in "$HW_DIR"/firmware/*; do
+      [ -f "$f" ] && install -D -m 0644 "$f" "$FW_DST/$(basename "$f")"
+    done
+  fi
+fi
 chown -R ubuntu:ubuntu /home/ubuntu/.config/systemd /home/ubuntu/.config/wireplumber /home/ubuntu/.config/pipewire
 
 # 5. 状态目录与初始配置/口令（仅首次初始化）
@@ -576,7 +681,7 @@ if [ -d /var/lib/thinksmart-admin ] && [ ! -f /var/lib/thinksmart-admin/.auth_in
 fi
 
 if getent group musegadget >/dev/null 2>&1; then
-  install -d -m 2775 -o ubuntu -g musegadget /var/lib/thinksmart-muse
+  install -d -m 3775 -o ubuntu -g musegadget /var/lib/thinksmart-muse
 else
   install -d -m 0775 -o ubuntu -g ubuntu /var/lib/thinksmart-muse
 fi
@@ -628,6 +733,11 @@ systemctl enable \
 systemctl disable thinksmart-admin.service thinksmart-tutor.service 2>/dev/null || true
 systemctl start thinksmart-muse-storage.service thinksmart-admin.socket thinksmart-tutor.socket thinksmart-admin-secret.service thinksmart-storage-maint.socket thinksmart-plugin-ctl.socket thinksmart-ota-ctl.socket thinksmart-muse-ctl.socket thinksmart-storage-maint.timer thinksmart-oom-protect.service thinksmart-oom-protect.timer 2>/dev/null || true
 
+# 离线唤醒复核模型（Paraformer-zh-small, ~74 MB）在线安装兜底（磁盘不足或无外网时自动跳过，可在后台环境体检一键补齐）
+if [ ! -f /opt/thinksmart/client/1.0.0-self/models/asr-verify/model.int8.onnx ] && [ -f /usr/local/bin/thinksmart_deps.py ]; then
+  python3 -B -c "import sys; sys.path.insert(0, '/usr/local/bin'); import thinksmart_deps as d; ok, inst, msg = d.ensure_wake_asr_verify_model(restart_client=False); print('[WAKE-ASR]', msg)" 2>/dev/null || true
+fi
+
 # 若为热更新且无活跃对讲通话，自动平滑热重启安全业务守护（严禁重启 mic / pipewire / wireplumber / intercom-tunnel）
 if [ ! -e /run/user/1000/intercom-call-active ]; then
   systemctl try-restart \
@@ -635,6 +745,9 @@ if [ ! -e /run/user/1000/intercom-call-active ]; then
     thinksmart-study.service thinksmart-tutor.service thinksmart-admin.service \
     thinksmart-intercom.service screen-wake.service thinksmart-gpu-watchdog.service \
     thinksmart-usb-watchdog.service 2>/dev/null || true
+  if ! systemctl is-active --quiet thinksmart-muse-pair.service; then
+    systemctl try-restart musegadget.service 2>/dev/null || true
+  fi
   if systemctl is-active --quiet thinksmart-client.service; then
     systemctl try-restart thinksmart-client.service 2>/dev/null || true
     if [ ! -e /run/user/1000/uxplay-mirroring-active ]; then
@@ -650,6 +763,29 @@ if [ ! -e /run/user/1000/intercom-call-active ]; then
     runuser -u ubuntu -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
       systemctl --user try-restart xiaozhi-hub.service idle-blanker.service vcnl4200-proximity-daemon.service 2>/dev/null || true
     rm -f /run/user/1000/.blanker-restarting 2>/dev/null || true
+    if [ -f /home/ubuntu/.config/systemd/user/thinksmart-airplay.service ]; then
+      AP_LIVE_PREF="${AP_PREF:-}"
+      if [ "$AP_LIVE_PREF" = "false" ]; then
+        runuser -u ubuntu -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+          systemctl --user disable --now thinksmart-airplay.service 2>/dev/null || true
+        rm -f /run/user/1000/uxplay-mirroring-active /run/user/1000/uxplay-audio-active 2>/dev/null || true
+      elif [ "$AP_LIVE_PREF" = "true" ]; then
+        runuser -u ubuntu -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+          systemctl --user unmask thinksmart-airplay.service 2>/dev/null || true
+        if [ ! -e /run/user/1000/uxplay-mirroring-active ] && [ ! -e /run/user/1000/uxplay-audio-active ]; then
+          runuser -u ubuntu -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+            systemctl --user enable --now thinksmart-airplay.service 2>/dev/null || true
+          runuser -u ubuntu -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+            systemctl --user try-restart thinksmart-airplay.service 2>/dev/null || true
+        else
+          runuser -u ubuntu -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+            systemctl --user enable thinksmart-airplay.service 2>/dev/null || true
+        fi
+      elif [ ! -e /run/user/1000/uxplay-mirroring-active ] && [ ! -e /run/user/1000/uxplay-audio-active ]; then
+        runuser -u ubuntu -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+          systemctl --user try-restart thinksmart-airplay.service 2>/dev/null || true
+      fi
+    fi
   fi
 else
   echo "[INFO] 检测到正在进行可视对讲通话，已跳过业务服务自动热重启。"
@@ -660,4 +796,5 @@ if [ -f /etc/thinksmart-plugins.json ] && [ -x /usr/local/sbin/thinksmart-plugin
 fi
 
 echo "[DONE] ThinkSmart View 安装完成。如首次部署底层音频/摄像头配置，请重启一次设备 (sudo reboot)。"
+echo "[INFO] 如需启用 Meta Muse 联动：请在管理后台「设置 → 功能插件」启用后，在「Muse 云电脑」点击「一键安装 Muse SDK」（或执行 sudo /usr/local/sbin/thinksmart-muse-ctl install-sdk）。"
 /usr/local/bin/diagnose-wake.sh || true

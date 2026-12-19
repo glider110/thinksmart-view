@@ -33,24 +33,37 @@ from thinksmart_http import accepts_gzip, etag_matches
 
 log = logging.getLogger(__name__)
 WEB = ROOT / 'web'
-# changes on every restart (every deploy restarts the client): the page reloads itself when it
-# reconnects to a different run, so the kiosk never keeps running an old app.js
-BUILD = str(int(time.time()))
+# Fingerprint of __version__ + web/v2 static asset metadata (no process start timestamp).
+# Backend restarts with unchanged frontend files keep the same build ID so SSE reconnects
+# refresh state in-place instead of triggering a kiosk location.reload() white-screen loop.
 _BUILD_MEMO = {'at': 0.0, 'val': ''}
+_BUILD_ASSETS = ('index.html', 'app.css', 'app.js', 'settings.js')
+_BUILD_EXTRA_ASSETS = (
+    '/usr/local/share/thinksmart-monitor/home_overlay.js',
+    '/usr/local/share/thinksmart-qqmusic/kiosk_overlay.js',
+    '/usr/local/share/thinksmart-kiosk/qrcode.js',
+)
 
 
 def _current_build() -> str:
     now_m = time.monotonic()
     if _BUILD_MEMO['val'] and now_m - _BUILD_MEMO['at'] < 10.0:
         return _BUILD_MEMO['val']
-    acc = [BUILD]
-    for fn in ('index.html', 'app.css', 'app.js', 'settings.js'):
+    acc = [str(__version__)]
+    for fn in _BUILD_ASSETS:
         try:
-            st = os.lstat(WEB / 'v2' / fn)
-            acc.append(f'{st.st_ino}:{st.st_mtime_ns}:{st.st_size}')
+            st = os.stat(WEB / 'v2' / fn)
+            acc.append(f'{fn}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}')
         except OSError:
-            pass
-    val = BUILD if len(acc) == 1 else f"{BUILD}-{hashlib.blake2b('|'.join(acc).encode(), digest_size=4).hexdigest()}"
+            acc.append(f'{fn}:missing')
+    for extra in _BUILD_EXTRA_ASSETS:
+        try:
+            st = os.stat(extra)
+            acc.append(f'{extra}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}')
+        except OSError:
+            acc.append(f'{extra}:missing')
+    digest = hashlib.blake2b('|'.join(acc).encode('utf-8'), digest_size=6).hexdigest()
+    val = f'{__version__}-{digest}'
     _BUILD_MEMO['at'] = now_m
     _BUILD_MEMO['val'] = val
     return val
@@ -63,11 +76,12 @@ def _make_client_display(client: Client):
     class _ClientDisplayControl(_ts_display.DisplayControl):
         async def manual(self, level):
             await client.set_brightness(level)
-            try:
-                self.save({'auto': False})
-            except OSError:
-                pass
-            self.clear_preview()
+            if getattr(client, 'display', None) is not self:
+                try:
+                    await asyncio.to_thread(self.save, {'auto': False})
+                except OSError:
+                    pass
+                self.clear_preview()
 
     return _ClientDisplayControl(core_url=f"http://127.0.0.1:{client.cfg.get('port', 8090)}")
 
@@ -158,7 +172,7 @@ _muse_policy = muse_api._muse_policy()
 
 
 def make_muse_hook_app(client) -> web.Application:
-    hook = web.Application(client_max_size=16 * 1024)
+    hook = web.Application(client_max_size=64 * 1024)
     muse_hook_handlers.register_hook_routes(
         hook,
         client,
@@ -750,6 +764,15 @@ def make_app(client: Client, display_ctl=None):
             return web.json_response({'ok': False, 'error': str(e)}, status=400)
         return web.json_response({'ok': True, 'screen_off': value})
 
+    async def screensaver_get(request):
+        sv = dict(getattr(client, 'screensaver', None) or {})
+        eff_fn = getattr(client, '_effective_saver_style', None)
+        eff_style = eff_fn(sv.get('style', 'flip')) if callable(eff_fn) else sv.get('style', 'flip')
+        return web.json_response(
+            {'ok': True, 'screensaver': sv, 'effective_style': eff_style},
+            headers={'Cache-Control': 'no-store'},
+        )
+
     async def screensaver_set(request):
         if not _local_origin_ok(request):
             return web.json_response({'ok': False, 'error': '仅限本机界面操作'}, status=403)
@@ -1037,11 +1060,9 @@ def make_app(client: Client, display_ctl=None):
             res = await _plugins.call_plugin_ctl_async(payload, timeout=35.0)
             if res.get('ok'):
                 if hasattr(client, 'sync_plugins_now'):
-                    client.sync_plugins_now(res.get('flags'), sync_airplay=True)
+                    client.sync_plugins_now(res.get('flags'))
                 else:
                     client.events.publish('plugins', {'flags': res.get('flags', {})})
-                if (payload.get('action') == 'preset' or 'airplay' in (payload.get('plugins') or {})) and not isinstance(getattr(client, 'airplay_state', None), dict):
-                    asyncio.create_task(client.refresh_airplay(force=True))
         raw = json.dumps(res, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         return web.Response(status=200 if res.get('ok') else 502, body=raw, content_type='application/json', charset='utf-8', headers={'Cache-Control': 'no-store'})
 
@@ -1208,6 +1229,8 @@ def make_app(client: Client, display_ctl=None):
         if not isinstance(text, str) or not text.strip():
             return web.json_response({'ok': False, 'error': '缺少播报文本'}, status=400)
         if tag == 'muse-done':
+            if not _plugins.is_plugin_enabled('muse'):
+                return web.json_response({'ok': True, 'queued': False, 'disabled': True})
             pol = _muse_policy if _muse_policy is not None else muse_api._muse_policy()
             if pol is not None and callable(getattr(pol, 'evaluate_dnd', None)):
                 dnd = pol.evaluate_dnd(client)
@@ -1242,6 +1265,7 @@ def make_app(client: Client, display_ctl=None):
     app.router.add_get('/api/rich/context', rich_context)
     app.router.add_post('/api/rich/music', rich_music_control)
     app.router.add_post('/api/screen-off', screen_off)
+    app.router.add_get('/api/screensaver', screensaver_get)
     app.router.add_post('/api/screensaver', screensaver_set)
     app.router.add_post('/api/screensaver/preview', screensaver_preview)
     app.router.add_post('/api/screensaver/wake', screensaver_wake)
@@ -1396,6 +1420,20 @@ def make_app(client: Client, display_ctl=None):
         status, data = await muse_api.reconnect(client)
         return web.json_response(data, status=status, headers={'Cache-Control': 'no-store'})
 
+    async def muse_card_action(request):
+        if _plugins is not None and not _plugins.is_plugin_enabled('muse'):
+            return web.json_response({'ok': False, 'disabled': True, 'error': 'Muse 插件未开启'}, status=409, headers={'Cache-Control': 'no-store'})
+        body, err = await _json_dict(request)
+        if err is not None:
+            return err
+        status, data = await muse_hook_handlers.execute_card_action(
+            client,
+            str(body.get('card_id') or ''),
+            str(body.get('action_id') or ''),
+            get_policy=lambda: _muse_policy if _muse_policy is not None else muse_api._muse_policy(),
+        )
+        return web.json_response(data, status=status, headers={'Cache-Control': 'no-store'})
+
     app.router.add_get('/api/muse/status', muse_status)
     app.router.add_post('/api/muse/send', muse_send)
     app.router.add_post('/api/muse/replay', muse_replay)
@@ -1408,6 +1446,7 @@ def make_app(client: Client, display_ctl=None):
     app.router.add_post('/api/muse/quick-relay', muse_quick_relay)
     app.router.add_post('/api/muse/scene', muse_scene)
     app.router.add_post('/api/muse/reconnect', muse_reconnect)
+    app.router.add_post('/api/muse/card/action', muse_card_action)
     app.router.add_get('/api/muse/call/status', muse_call_status)
     app.router.add_get('/api/ota', ota_get)
     app.router.add_post('/api/ota', ota_post)
