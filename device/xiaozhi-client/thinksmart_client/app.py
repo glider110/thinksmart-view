@@ -37,6 +37,7 @@ import json
 import logging
 import math
 import os
+import re
 import socket
 import stat
 import threading
@@ -47,17 +48,33 @@ from pathlib import Path
 import aiohttp
 import numpy as np
 
-from . import alarms, assistant, bridge, bt, config, mcp, muse_proactive, muse_voice, wake_verify
+from . import alarms, assistant, bridge, bt, config, mcp, muse_api, muse_proactive, muse_voice, wake_asr, wake_verify
 from .audio import OUT_RATE, Audio, load_wav
 from .device import Keys, PHASE_SOCKET, SCREENSAVER_STYLES, Screen, normalize_screen_off, normalize_screensaver
 from .hub import Hub
-from .kws import Kws
+from .kws import Kws, model_supports_en_phones
 from .opus import Decoder, Encoder
 
 log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _resolve_kws_dir() -> str:
+    """Prefer Mandarin-specialized kws-zh as primary spotter (best Chinese/far-field recall), falling back to kws-zh-en."""
+    zh = ROOT / 'models' / 'kws-zh'
+    if all((zh / fn).is_file() for fn in ('encoder.onnx', 'decoder.onnx', 'joiner.onnx', 'tokens.txt')):
+        return str(zh)
+    zh_en = ROOT / 'models' / 'kws-zh-en'
+    if all((zh_en / fn).is_file() for fn in ('encoder.onnx', 'decoder.onnx', 'joiner.onnx', 'tokens.txt')):
+        return str(zh_en)
+    return str(zh)
 CALL_FLAG = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/1000')) / 'intercom-call-active'
+AUDIO_STALL_STATE_PATH = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/1000')) / 'thinksmart-audio-stall.json'
+AUDIO_STALL_WINDOW_S = 300.0
+AUDIO_STALL_MAX_RESTARTS = 2
+AUDIO_HEALTHY_CLEAR_S = 60.0
+AUDIO_RECOVER_BACKOFF_S = (30.0, 60.0, 120.0, 300.0)
 _DEFAULT_CALL_FLAG = CALL_FLAG
 _DEFAULT_CALL_FLAG_STR = str(_DEFAULT_CALL_FLAG)
 _UX_MIRROR_STR = str(_DEFAULT_CALL_FLAG.with_name('uxplay-mirroring-active'))
@@ -266,6 +283,8 @@ class Client:
         self._send_q = None
         self.encoder = Encoder(16000, 1)
         self._active_route = 'default'
+        self._muse_live_stt = ''
+        self._muse_live_stt_at = 0.0
         self._silent_verifying = False
         self._screen_held = False
         self._internal_say_playing = False
@@ -279,15 +298,16 @@ class Client:
         self._muse_proactive_task = None
         muse_ok = self._muse_plugin_enabled()
         self._muse_plugin_on = muse_ok
-        kws_dir = str(ROOT / 'models' / 'kws-zh')
+        kws_dir = _resolve_kws_dir()
+        en_phones = model_supports_en_phones(kws_dir)
         eff_words = assistant.effective_wake_words(cfg, muse_allowed=muse_ok)
         keep_rec = self._need_keep_recent(cfg, eff_words, kws_dir)
-        kws_lines = assistant.kws_keyword_lines(cfg, muse_allowed=muse_ok)
-        kws_paths = assistant.kws_effective_paths(cfg, muse_allowed=muse_ok)
+        kws_lines = assistant.kws_keyword_lines(cfg, muse_allowed=muse_ok, en_phones=en_phones)
+        kws_paths = assistant.kws_effective_paths(cfg, muse_allowed=muse_ok, en_phones=en_phones)
         try:
             self.kws = Kws(kws_dir, kws_lines,
                            cfg['kws_score'], cfg['kws_threshold'], kws_paths, cfg['kws_gain_db'],
-                           keep_recent=keep_rec)
+                           keep_recent=keep_rec, local_verify=bool(assistant.local_verify_labels(cfg)))
         except ValueError as e:
             log.warning('invalid configured wake_words %r (%s); sanitizing fallback', cfg.get('wake_words'), e)
             valid_words = []
@@ -308,13 +328,22 @@ class Client:
                 cfg['muse_wake_word'] = assistant.MUSE_DEFAULT_WAKE_WORD
             eff_words = assistant.effective_wake_words(cfg, muse_allowed=muse_ok)
             keep_rec = self._need_keep_recent(cfg, eff_words, kws_dir)
-            kws_lines = assistant.kws_keyword_lines(cfg, muse_allowed=muse_ok)
-            kws_paths = assistant.kws_effective_paths(cfg, muse_allowed=muse_ok)
+            kws_lines = assistant.kws_keyword_lines(cfg, muse_allowed=muse_ok, en_phones=en_phones)
+            kws_paths = assistant.kws_effective_paths(cfg, muse_allowed=muse_ok, en_phones=en_phones)
             self.kws = Kws(kws_dir, kws_lines,
                            cfg['kws_score'], cfg['kws_threshold'], kws_paths, cfg['kws_gain_db'],
-                           keep_recent=keep_rec)
+                           keep_recent=keep_rec, local_verify=bool(assistant.local_verify_labels(cfg)))
+        log.info(
+            'kws model=%s en_phones=%s en_veto=%s lines=%d',
+            Path(kws_dir).name, en_phones, bool(getattr(self.kws, '_en_veto_dir', '')), len(kws_lines),
+        )
         self.verifier = wake_verify.make(cfg['wake_verify'], eff_words, cfg['hub_http'])
-        self._kws_spec = assistant.kws_spec_key(cfg, muse_allowed=muse_ok)
+        # r87: the second look at 你好缪斯 is done by a small offline recogniser on this device (wake_asr)
+        asr_dir = wake_asr.model_dir(ROOT)
+        self.asr_verify = wake_asr.AsrVerifier(asr_dir) if asr_dir is not None else None
+        self._maybe_start_asr(cfg, eff_words)
+        self._kws_spec = assistant.kws_spec_key(cfg, muse_allowed=muse_ok, en_phones=en_phones)
+        self._kws_en_phones = en_phones
         self._rebuild_task = None
         self.backlog = None           # mic blocks since a wake word hit, uploaded once listening starts
         self.audio = Audio(self._on_block)
@@ -372,7 +401,7 @@ class Client:
             self.screensaver = normalize_screensaver(None)
         self.screen.saver_after = self._saver_after_seconds()
         self.screen.saver_night_skip = bool(self.screensaver['enabled'] and self.screensaver['night_skip'])
-        self.screen.saver_style = self.screensaver['style']
+        self.screen.saver_style = Client._effective_saver_style(self.screensaver['style'])
         self.screen.idle = self._screen_off_seconds()   # written by start()'s release()
         self.hub_seen = 0.0           # monotonic: last answer from the hub's HTTP side (health check)
         self.keys = Keys(on_step=self.volume_step, on_mic=self._on_mic)
@@ -399,6 +428,10 @@ class Client:
         self._internal_say_tags: dict[str, int] = {}
         self._internal_say_lock = asyncio.Lock()
         self._suppress_followup_once = False
+        self._audio_degraded = False
+        self._audio_error = ''
+        self._audio_healthy_cleared = False
+        self._audio_stall_state_path = AUDIO_STALL_STATE_PATH
         self.muse_voice = muse_voice.MuseVoiceManager(self)
         bridge.register_client(self)
 
@@ -414,11 +447,14 @@ class Client:
             self._send_q = asyncio.Queue(maxsize=200)
         self._ticker_wake = asyncio.Event()
         self._alarm_wake = asyncio.Event()
-        await asyncio.to_thread(self.audio.start)
+        try:
+            await asyncio.to_thread(self.audio.start)
+        except Exception as exc:
+            self._handle_audio_stall(f'audio start failed: {exc}')
         self.keys.start()
         self._open_phase_socket()
         self.screen.ui_hold = False
-        self.screen.release()   # a hold left by a previous run must not keep the screen on
+        self.screen.release(activity=False)   # a hold left by a previous run must not keep the screen on or wake/reset blanker
         asyncio.create_task(self._sender())
         asyncio.create_task(self._ticker())
         def _trim_cli_heap_sync():
@@ -449,12 +485,24 @@ class Client:
         q_until = float(getattr(self, '_quiet_until', 0.0) or 0.0)
         rem = max(0, int(round(q_until - time.monotonic()))) if q_until > 0 else 0
         name = str(sc.get('name') or 'normal')
+        since = int(sc.get('since') or 0)
         if name == 'quiet' and q_until > 0 and rem == 0:
             name = 'normal'
+            since = 0
+            self._quiet_until = 0.0
+            self._active_scene = {'name': 'normal', 'since': 0, 'prev_volume': None}
+        elif name == 'goodnight' and since > 0:
+            mp = muse_api._muse_policy()
+            exp_fn = getattr(mp, 'goodnight_scene_expired', None) if mp is not None else None
+            expired = bool(exp_fn(since)) if callable(exp_fn) else ((time.time() - since) >= 14 * 3600)
+            if expired:
+                name = 'normal'
+                since = 0
+                self._active_scene = {'name': 'normal', 'since': 0, 'prev_volume': None}
         return {
             'name': name,
             'quiet_remaining_s': rem,
-            'since': int(sc.get('since') or 0),
+            'since': since,
         }
 
     # ---- microphone (worker thread) ----
@@ -544,9 +592,11 @@ class Client:
                 if cfg_changed and self._kws_is_native:
                     muse_ok_cb = self._muse_plugin_enabled() if hasattr(self, '_muse_plugin_enabled') else bool(getattr(self, '_muse_plugin_on', False))
                     eff_w_cb = assistant.effective_wake_words(self.cfg, muse_allowed=muse_ok_cb)
+                    lv_labels_cb = assistant.local_verify_labels(self.cfg)
                     need_rec_cb = bool(self.cfg.get('wake_verify')) or (
-                        hasattr(kws, 'has_local_verifier')
-                        and any(assistant.label_of(w) in ('你好小智', '你好缪斯') for w in eff_w_cb)
+                        bool(lv_labels_cb)
+                        and hasattr(kws, 'has_local_verifier')
+                        and any(assistant.label_of(w) in lv_labels_cb for w in eff_w_cb)
                         and kws.has_local_verifier()
                     )
                     kws.set_keep_recent(need_rec_cb)
@@ -575,7 +625,7 @@ class Client:
             need_rec = bool(
                 self.verifier is not None
                 or (
-                    hit in ('你好小智', '你好缪斯')
+                    hit in assistant.local_verify_labels(self.cfg)
                     and hasattr(kws, 'has_local_verifier')
                     and kws.has_local_verifier()
                 )
@@ -654,6 +704,7 @@ class Client:
             else:
                 if wake_screen:
                     self.screen.hold()
+                    self._invalidate_display_cache()
                     self._screen_held = True
                     if self.screen_phase != 'awake':
                         self.screen_phase = 'awake'
@@ -668,6 +719,7 @@ class Client:
                     tw.set()
         elif wake_screen and state != 'idle' and not getattr(self, '_screen_held', True):
             self.screen.hold()
+            self._invalidate_display_cache()
             self._screen_held = True
             if self.screen_phase != 'awake':
                 self.screen_phase = 'awake'
@@ -693,7 +745,8 @@ class Client:
                 'brightness': self.brightness(), 'screen_off': self.screen_off,
                 'screensaver': self.screensaver, 'screen_phase': self.screen_phase,
                 'screen_night': self.screen_night,
-                'screen_preview': self._screen_preview, 'screen_style': self._preview_style or self.screensaver['style'],
+                'screen_preview': self._screen_preview,
+                'screen_style': getattr(self, '_effective_saver_style', Client._effective_saver_style)(self._preview_style or self.screensaver['style']),
                 'screen_hold': bool(getattr(self.screen, 'ui_hold', False)),
                 'volume': self.volume}
 
@@ -743,10 +796,146 @@ class Client:
         else:
             self.set_state(self.state)
 
+    def _audio_stall_path(self) -> Path:
+        p = getattr(self, '_audio_stall_state_path', AUDIO_STALL_STATE_PATH)
+        return Path(p) if not isinstance(p, Path) else p
+
+    def _read_stall_restarts(self, now_m: float) -> list[float]:
+        p = self._audio_stall_path()
+        try:
+            if not p.is_file() or p.is_symlink():
+                return []
+            raw = json.loads(p.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return []
+        stamps = raw.get('restarts') if isinstance(raw, dict) else None
+        if not isinstance(stamps, list):
+            return []
+        out: list[float] = []
+        for item in stamps:
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                val = float(item)
+                if math.isfinite(val) and 0.0 <= (now_m - val) < AUDIO_STALL_WINDOW_S:
+                    out.append(val)
+        return out
+
+    def _write_stall_restarts(self, stamps: list[float]) -> None:
+        p = self._audio_stall_path()
+        if not stamps:
+            self._clear_stall_state()
+            return
+        tmp = p.with_name(f'.{p.name}.{os.getpid()}.{time.monotonic_ns()}.tmp')
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                json.dump({'restarts': stamps}, fh)
+            os.replace(tmp, p)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            log.debug('audio stall state not written: %s', exc)
+
+    def _clear_stall_state(self) -> None:
+        p = self._audio_stall_path()
+        with contextlib.suppress(OSError):
+            if not p.is_symlink():
+                p.unlink()
+
+    def _handle_audio_stall(self, reason: str, *, now: float | None = None, exit_fn=None) -> bool:
+        """Circuit-break repeated audio stalls (max 2 auto-restarts / 300s) to preserve :8090 UI and screen blanking."""
+        reason_s = str(reason or 'audio stalled').strip()[:200]
+        if getattr(self, '_audio_degraded', False):
+            self._audio_error = reason_s
+            return True
+        now_m = time.monotonic() if now is None else float(now)
+        recent = self._read_stall_restarts(now_m)
+        if len(recent) < AUDIO_STALL_MAX_RESTARTS:
+            recent.append(now_m)
+            self._write_stall_restarts(recent)
+            log.error(
+                'audio is dead (%s): exiting to be restarted (%d/%d in %ds)',
+                reason_s, len(recent), AUDIO_STALL_MAX_RESTARTS, int(AUDIO_STALL_WINDOW_S),
+            )
+            (exit_fn or os._exit)(1)
+            return False
+        self._audio_degraded = True
+        self._audio_error = reason_s
+        self._audio_healthy_cleared = False
+        self._audio_healthy_since = 0.0
+        self._audio_recover_attempt = 0
+        self._audio_recover_next_at = now_m + AUDIO_RECOVER_BACKOFF_S[0]
+        log.error(
+            'audio is dead (%s): circuit breaker tripped (%d restarts in %ds), staying in degraded mode',
+            reason_s, len(recent), int(AUDIO_STALL_WINDOW_S),
+        )
+        return True
+
+    async def _try_recover_audio(self) -> None:
+        if getattr(self, '_audio_recovering', False):
+            return
+        self._audio_recovering = True
+        try:
+            restart_fn = getattr(self.audio, 'restart', None) or self.audio.start
+            await asyncio.to_thread(restart_fn)
+            log.info('audio in-process recovery succeeded: streams reopened')
+            self._audio_degraded = False
+            self._audio_error = ''
+            self._audio_recover_attempt = 0
+            self._audio_healthy_since = time.monotonic()
+            self._audio_healthy_cleared = False
+        except Exception as exc:
+            attempt = getattr(self, '_audio_recover_attempt', 0) + 1
+            self._audio_recover_attempt = attempt
+            idx = min(attempt, len(AUDIO_RECOVER_BACKOFF_S) - 1)
+            delay = AUDIO_RECOVER_BACKOFF_S[idx]
+            self._audio_recover_next_at = time.monotonic() + delay
+            self._audio_error = f'audio recovery failed: {str(exc)[:160]}'
+            log.warning('audio in-process recovery attempt %d failed (%s); next retry in %ds', attempt, exc, int(delay))
+        finally:
+            self._audio_recovering = False
+
+    def _on_audio_healthy(self, *, now: float | None = None) -> None:
+        now_m = time.monotonic() if now is None else float(now)
+        since = getattr(self, '_audio_healthy_since', 0.0)
+        if since <= 0.0:
+            since = self._audio_healthy_since = now_m
+        if getattr(self, '_audio_degraded', False) or getattr(self, '_audio_error', ''):
+            log.info('audio callbacks recovered: leaving degraded mode (%s)', self._audio_error)
+            self._audio_degraded = False
+            self._audio_error = ''
+            self._audio_recover_attempt = 0
+        if not getattr(self, '_audio_healthy_cleared', False):
+            sustained_fn = getattr(self.audio, 'sustained_healthy', None)
+            if callable(sustained_fn):
+                is_sustained = bool(sustained_fn(min_seconds=AUDIO_HEALTHY_CLEAR_S))
+            else:
+                is_sustained = (
+                    (now_m - since) >= AUDIO_HEALTHY_CLEAR_S
+                    and getattr(self.audio, '_in_ticks', 0) >= 5
+                    and getattr(self.audio, '_out_ticks', 0) >= 5
+                )
+            if is_sustained:
+                self._clear_stall_state()
+                self._audio_healthy_cleared = True
+
     def health(self):
         """For the updater's self-test after installing a version (thinksmart-update)."""
-        return {'audio': bool(self.audio._streams) and all(s.active for s in self.audio._streams),
-                'hub': self.hub_seen > 0 and time.monotonic() - self.hub_seen < 30}
+        stalled = self.audio.stalled()
+        try:
+            streams_ok = bool(self.audio._streams) and all(s.active for s in self.audio._streams)
+        except Exception:
+            streams_ok = False
+        degraded = bool(getattr(self, '_audio_degraded', False))
+        audio_ok = streams_ok and not degraded and not stalled
+        err = ''
+        if not audio_ok:
+            err = str(getattr(self, '_audio_error', '') or stalled or ('' if streams_ok else 'audio streams not running'))
+        return {
+            'audio': audio_ok,
+            'audio_error': err or None,
+            'hub': self.hub_seen > 0 and time.monotonic() - self.hub_seen < 30,
+        }
 
     def snapshot(self, brief=False):
         out = {'status': self.status(), 'alarms': self.alarm_view(), 'bluetooth': self.bt.view()}
@@ -808,7 +997,10 @@ class Client:
     def _need_keep_recent(cfg, eff_words, kws_dir: str) -> bool:
         if bool(cfg.get('wake_verify')):
             return True
-        if not any(assistant.label_of(w) in ('你好小智', '你好缪斯') for w in (eff_words or ())):
+        lv_labels = assistant.local_verify_labels(cfg)
+        if not lv_labels:
+            return False
+        if not any(assistant.label_of(w) in lv_labels for w in (eff_words or ())):
             return False
         kp = Path(kws_dir)
         return (kp / 'encoder.onnx').is_file() and (kp / 'tokens.txt').is_file()
@@ -845,6 +1037,35 @@ class Client:
             adj_meta = hit_meta
         return out_audio, adj_meta
 
+    def _maybe_start_asr(self, cfg=None, eff_words=None):
+        """r87: load the local recogniser (in the background) once a locally checked wake word is on."""
+        av = getattr(self, 'asr_verify', None)
+        if av is None:
+            return
+        cfg = cfg if cfg is not None else (getattr(self, 'cfg', None) or {})
+        if eff_words is None:
+            eff_words = assistant.effective_wake_words(cfg, muse_allowed=bool(getattr(self, '_muse_plugin_on', True)))
+        lv = assistant.local_verify_labels(cfg)
+        if lv and any(assistant.label_of(w) in lv for w in (eff_words or ())):
+            av.start()
+
+    def _asr_ready(self, label) -> bool:
+        av = getattr(self, 'asr_verify', None)
+        return bool(av is not None and av.ready() and av.supports(label))
+
+    def _local_wake_check(self, kws_obj, audio, label, meta):
+        """r87: second look on this device. The local recogniser (wake_asr) once it is loaded; before
+        that, or if it fails, the wake word model's own check (kws.Kws.verify_local_hit)."""
+        if self._asr_ready(label):
+            av = self.asr_verify
+            try:
+                ok, why, text = av.check(label, audio, meta)
+                kws_obj.last_local_heard = f'"{wake_asr.short(text)}" {av.last_ms} ms'
+                return ok, why
+            except Exception as exc:
+                log.warning('wake asr check failed, using the wake word model: %s', exc)
+        return kws_obj.verify_local_hit(audio, label, meta, self._local_strict_level())
+
     def _local_strict_level(self) -> int:
         try:
             thr = float((getattr(self, 'cfg', None) or {}).get('kws_threshold', 0.25))
@@ -867,12 +1088,15 @@ class Client:
         wake_kw = {'route': route, 'wake_label': label} if route == 'muse' else {}
         chime_kw = {'route': route, 'label': label} if route == 'muse' else {}
         kws_obj = getattr(self, 'kws', None)
+        lv_labels = assistant.local_verify_labels(getattr(self, 'cfg', None))
         has_local_v = bool(
             audio is not None
-            and label in ('你好小智', '你好缪斯')
+            and label in lv_labels
             and kws_obj is not None
-            and hasattr(kws_obj, 'has_local_verifier')
-            and kws_obj.has_local_verifier()
+            and (
+                (hasattr(kws_obj, 'has_local_verifier') and kws_obj.has_local_verifier())
+                or self._asr_ready(label)
+            )
         )
         try:
             if capture is not None:
@@ -900,12 +1124,12 @@ class Client:
                     self._verifying_wake = getattr(self, '_verifying_wake', 0) + 1
                     try:
                         if has_local_v:
-                            await asyncio.sleep(0.14)
+                            await asyncio.sleep(0.05)
                             if wt_seq != getattr(self, '_wake_test_seq', 0) or cfg_seq != getattr(self, '_wake_cfg_seq', 0):
                                 return
                             verify_audio, verify_meta = self._append_verify_tail(audio, my_backlog, hit_meta)
                             v_ok, local_why = await asyncio.to_thread(
-                                kws_obj.verify_local_hit, verify_audio, label, verify_meta, self._local_strict_level()
+                                self._local_wake_check, kws_obj, verify_audio, label, verify_meta
                             )
                         if v_ok and self.verifier:
                             res_chk = await self._check_wake(label, verify_audio)
@@ -953,15 +1177,18 @@ class Client:
                     verify_meta = hit_meta
                     ok_loc = True
                     if has_local_v:
-                        await asyncio.sleep(0.14)
+                        await asyncio.sleep(0.05)
                         verify_audio, verify_meta = self._append_verify_tail(audio, my_backlog, hit_meta)
                         ok_loc, why_loc = await asyncio.to_thread(
-                            kws_obj.verify_local_hit, verify_audio, label, verify_meta, self._local_strict_level()
+                            self._local_wake_check, kws_obj, verify_audio, label, verify_meta
                         )
                         if not ok_loc:
                             log.info('local wake check %s -> ignored (%s, heard %s)', label, why_loc,
                                      getattr(kws_obj, 'last_local_heard', '') or '-')
                             chk_res = {'ok': False, 'text': None, 'why': why_loc}
+                        else:
+                            log.info('local wake check %s -> accepted (%s, heard %s)', label, why_loc,
+                                     getattr(kws_obj, 'last_local_heard', '') or '-')
                     if ok_loc and self.verifier:
                         chk_res = await self._check_wake(label, verify_audio)
                         ok = bool(chk_res['ok'])
@@ -1017,15 +1244,18 @@ class Client:
                     verify_meta = hit_meta
                     ok_loc = True
                     if has_local_v:
-                        await asyncio.sleep(0.14)
+                        await asyncio.sleep(0.05)
                         verify_audio, verify_meta = self._append_verify_tail(audio, my_backlog, hit_meta)
                         ok_loc, why_loc = await asyncio.to_thread(
-                            kws_obj.verify_local_hit, verify_audio, label, verify_meta, self._local_strict_level()
+                            self._local_wake_check, kws_obj, verify_audio, label, verify_meta
                         )
                         if not ok_loc:
                             log.info('local wake check %s -> ignored (%s, heard %s)', label, why_loc,
                                      getattr(kws_obj, 'last_local_heard', '') or '-')
                             chk_res = {'ok': False, 'text': None, 'why': why_loc}
+                        else:
+                            log.info('local wake check %s -> accepted (%s, heard %s)', label, why_loc,
+                                     getattr(kws_obj, 'last_local_heard', '') or '-')
                     if ok_loc and self.verifier:
                         chk_res = await self._check_wake(label, verify_audio)
                         ok = bool(chk_res['ok'])
@@ -1074,7 +1304,8 @@ class Client:
                                 await self.hub.close()
                             except Exception:
                                 self._silent_close = False
-                    elif not self.ptt_held and self.state == 'connecting' and cfg_seq != getattr(self, '_wake_cfg_seq', 0):
+                    elif (not self.ptt_held and self.state == 'connecting' and cfg_seq != getattr(self, '_wake_cfg_seq', 0)
+                          and not (callable(getattr(self, '_muse_call_active', None)) and self._muse_call_active())):
                         self.set_state('idle')
                         _cleanup_unused_prewarm()
                 elif ok and (self._intercom_active() or (callable(getattr(self, '_muse_call_active', None)) and self._muse_call_active())):
@@ -1185,9 +1416,10 @@ class Client:
         if self._intercom_active() or self._muse_call_active():
             log.info('wake (%s) suppressed: call active', source)
             self.backlog = None
-            self._active_route = 'default'
-            if self.state == 'connecting' and not self.in_turn():
-                self.set_state('idle')
+            if not self._muse_call_active():
+                self._active_route = 'default'
+                if self.state == 'connecting' and not self.in_turn():
+                    self.set_state('idle')
             return
         was_ring = bool(self.ring)
         if was_ring:
@@ -1215,6 +1447,8 @@ class Client:
             self.chime(source, route=eff_route, label=wake_label)
         self.screen.poke()
         reused = bool(self.hub.connected)
+        if not reused and self.state == 'connecting':
+            self.set_state('connecting')
         if not await self.ensure_connected():
             if gen == getattr(self, '_reply_gen', gen):
                 self._active_route = 'default'
@@ -1222,7 +1456,7 @@ class Client:
         if gen != self._reply_gen:
             return
         if self.ring or self._intercom_active() or self._muse_call_active() or not self.keys.mic_on:
-            if gen == self._reply_gen:
+            if gen == self._reply_gen and not self._muse_call_active():
                 self._active_route = 'default'
                 if self.state == 'connecting':
                     self.set_state('idle')
@@ -1294,6 +1528,8 @@ class Client:
             else:
                 ww0 = assistant.label_of((self.cfg.get('wake_words') or ['你好小智'])[0]) or '你好小智'
             self.events.publish('toast', {'kind': 'info', 'text': f'没听清，可以再说一次「{ww0}」'})
+        self._muse_live_stt = ''
+        self._muse_live_stt_at = 0.0
         self.set_state('idle')
 
     async def finish_follow_up(self):
@@ -1357,6 +1593,8 @@ class Client:
             self.publish_message(self.question)
         self.question = None
         self._active_route = 'default'
+        self._muse_live_stt = ''
+        self._muse_live_stt_at = 0.0
         self.set_state('idle')
 
     async def end(self, reason='button'):
@@ -1384,6 +1622,8 @@ class Client:
         self.deadline = None
         await self.hub.close()
         self._active_route = 'default'
+        self._muse_live_stt = ''
+        self._muse_live_stt_at = 0.0
         self.set_state('idle')
 
     async def say(self, text):
@@ -1392,6 +1632,9 @@ class Client:
             text = '' if text is None else str(text)
         text = text.strip()
         if not text:
+            return
+        if (hasattr(self, '_intercom_active') and self._intercom_active()) or (hasattr(self, '_muse_call_active') and self._muse_call_active()):
+            log.info('say suppressed: call active')
             return
         self._active_route = 'default'
         self._user_gen = getattr(self, '_user_gen', 0) + 1
@@ -1426,7 +1669,7 @@ class Client:
         if gen != self._reply_gen:
             return
         if getattr(self, 'ring', None) or (hasattr(self, '_intercom_active') and self._intercom_active()) or (hasattr(self, '_muse_call_active') and self._muse_call_active()):
-            if self.state == 'connecting':
+            if self.state == 'connecting' and not (hasattr(self, '_muse_call_active') and self._muse_call_active()):
                 self.set_state('idle')
             return   # ended, superseded, or dropped while we waited: stay out of the newer turn's way
         sent = await self.hub.send({'type': 'listen', 'state': 'detect', 'text': text, 'route': 'default'}) if self.hub.connected else False
@@ -1531,9 +1774,10 @@ class Client:
             if getattr(self, '_ptt_active_press_id', None) == pid or pid is None:
                 self.ptt_held = False
                 self._ptt_active_press_id = None
-            self._active_route = 'default'
-            if self.state == 'connecting':
-                self.set_state('idle')
+            if not (hasattr(self, '_muse_call_active') and self._muse_call_active()):
+                self._active_route = 'default'
+                if self.state == 'connecting':
+                    self.set_state('idle')
             return
         if not self.ptt_held or self._ptt_is_cancelled(seq_i, pid):
             if getattr(self, '_ptt_active_press_id', None) == pid or pid is None:
@@ -1683,6 +1927,15 @@ class Client:
                 if stt_route == 'muse':
                     self._cur_turn_route = 'muse'
                     self.question = None
+                    clean_muse_stt = re.sub(
+                        r'^\s*(?:你好[，,\s]*(?:缪斯|谬斯|缪丝|妙斯|妙思|缪思|谋斯|谋思|muse(?![A-Za-z0-9_]))|muse(?![A-Za-z0-9_]))[，,。！!？?\s:：]*',
+                        '',
+                        text,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                    if clean_muse_stt and not re.fullmatch(r'在[。！？!?.，,\s]*', clean_muse_stt):
+                        self._muse_live_stt = clean_muse_stt[:400]
+                        self._muse_live_stt_at = time.monotonic()
                     self.set_state('thinking')
                 else:
                     self._cur_turn_route = 'default'
@@ -1766,6 +2019,9 @@ class Client:
                     if self.state != 'speaking':
                         self._reply_gen += 1
                     self.set_state('speaking')
+                if getattr(self, '_cur_turn_route', 'default') == 'muse' or msg.get('route') == 'muse':
+                    self._muse_live_stt = ''
+                    self._muse_live_stt_at = 0.0
                 if text and not self.mute_audio and getattr(self, '_cur_turn_route', 'default') != 'muse' and msg.get('route') != 'muse':
                     if self.bot_msg is None:
                         self.bot_msg = self.add_message('bot', text)
@@ -1777,6 +2033,8 @@ class Client:
                         self.publish_message(self.bot_msg)
             elif state == 'stop':
                 self._cur_turn_route = 'default'
+                self._muse_live_stt = ''
+                self._muse_live_stt_at = 0.0
                 # the hub cut the reply off (a newer question); an older hub without vad_end doesn't say so,
                 # whereas xiaozhi-hub always sets 'interrupted': True on aborts and omits it on normal completion
                 interrupted = (
@@ -1972,6 +2230,8 @@ class Client:
         self.mute_audio = False
         self.bot_msg = None
         self.entry = None
+        self._muse_live_stt = ''
+        self._muse_live_stt_at = 0.0
         want_blank = bool(getattr(self, '_blank_after_reply', False)) and not verifying and not muse_call
         if not verifying and not muse_call:
             self._active_route = 'default'
@@ -2146,11 +2406,12 @@ class Client:
             cfg = {**self.cfg, **patch}
             muse_ok = self._muse_plugin_enabled()
             eff_words = assistant.effective_wake_words(cfg, muse_allowed=muse_ok)
-            kws_dir = str(ROOT / 'models' / 'kws-zh')
+            kws_dir = _resolve_kws_dir()
+            en_phones = model_supports_en_phones(kws_dir)
             keep_rec = self._need_keep_recent(cfg, eff_words, kws_dir)
-            kws_lines = assistant.kws_keyword_lines(cfg, muse_allowed=muse_ok)
-            kws_paths = assistant.kws_effective_paths(cfg, muse_allowed=muse_ok)
-            new_spec = assistant.kws_spec_key(cfg, muse_allowed=muse_ok)
+            kws_lines = assistant.kws_keyword_lines(cfg, muse_allowed=muse_ok, en_phones=en_phones)
+            kws_paths = assistant.kws_effective_paths(cfg, muse_allowed=muse_ok, en_phones=en_phones)
+            new_spec = assistant.kws_spec_key(cfg, muse_allowed=muse_ok, en_phones=en_phones)
             cur_spec = getattr(self, '_kws_spec', None)
             need_kws = (
                 new_spec[:4] != cur_spec[:4]
@@ -2166,7 +2427,8 @@ class Client:
             if need_kws:
                 kws = await asyncio.get_running_loop().run_in_executor(None, lambda: Kws(
                     kws_dir, kws_lines, cfg['kws_score'], cfg['kws_threshold'],
-                    kws_paths, cfg['kws_gain_db'], keep_recent=keep_rec))
+                    kws_paths, cfg['kws_gain_db'], keep_recent=keep_rec,
+                    local_verify=bool(assistant.local_verify_labels(cfg))))
             verifier = None
             old_v = None
             if need_verifier:
@@ -2179,8 +2441,16 @@ class Client:
                 self.verifier = verifier
             if kws is not None:
                 self.kws = kws
+                self._kws_en_phones = en_phones
+                log.info(
+                    'kws model=%s en_phones=%s en_veto=%s lines=%d',
+                    Path(kws_dir).name, en_phones, bool(getattr(self.kws, '_en_veto_dir', '')), len(kws_lines),
+                )
+            elif 'wake_local_verify' in patch and getattr(self, 'kws', None) is not None and hasattr(self.kws, 'set_local_verify'):
+                self.kws.set_local_verify(bool(assistant.local_verify_labels(cfg)))
             self._kws_spec = new_spec
-            if kws is not None or need_verifier or 'wake_verify' in patch or 'kws_gain_db' in patch:
+            self._maybe_start_asr(cfg, eff_words)
+            if kws is not None or need_verifier or 'wake_verify' in patch or 'wake_local_verify' in patch or 'kws_gain_db' in patch:
                 # The microphone thread applies mutable spotter options together with its next reset.
                 self._wake_cfg_seq = getattr(self, '_wake_cfg_seq', 0) + 1
             old_chk = getattr(old_v, 'checker', None)
@@ -2249,7 +2519,9 @@ class Client:
                 await asyncio.to_thread(self.display.save, {'auto': False})
                 self.display.clear_preview()
                 if callable(getattr(self.display, 'snapshot', None)) and hasattr(self, 'events'):
-                    self.events.publish('display', self.display.snapshot())
+                    snap = dict(self.display.snapshot())
+                    snap.update(level=clamped, auto=False)
+                    self.events.publish('display', snap)
             except Exception:
                 pass
         log.info('brightness: %s', self.screen.level)
@@ -2360,7 +2632,8 @@ class Client:
         if isinstance(memo, list) and len(memo) >= 1:
             memo[0] = 0.0
 
-    def navigate_screen(self, page='home', section=None, city=None, query=None):
+    @staticmethod
+    def resolve_nav_target(page='home', section=None):
         raw = str(page or 'home').strip().lower()
         sec = str(section or '').strip().lower()
         page_aliases = {
@@ -2379,6 +2652,7 @@ class Client:
             'fx': 'fx', 'currency': 'fx', 'exchange': 'fx', '汇率': 'fx', '汇率换算': 'fx', '换汇率': 'fx', '货币换算': 'fx', '外币换算': 'fx', '美元换算': 'fx', '日元换算': 'fx',
             'worldclock': 'worldclock', 'wc': 'worldclock', 'world_clock': 'worldclock', 'world-clock': 'worldclock', 'timezone': 'worldclock',
             '世界时钟': 'worldclock', '世界时间': 'worldclock', '全球时间': 'worldclock', '全球时钟': 'worldclock', '时区': 'worldclock', '时区换算': 'worldclock', '查时差': 'worldclock', '时差': 'worldclock',
+            'tide': 'tide', 'tides': 'tide', '潮汐': 'tide', '潮汐预报': 'tide', '潮水': 'tide', '赶海': 'tide', '涨潮': 'tide', '退潮': 'tide', '海钓': 'tide',
             'weather': 'weather', '天气': 'weather', '天气详情': 'weather',
             'alarms': 'alarms', 'alarm': 'alarms', '闹钟': 'alarms',
             'messages': 'messages', 'message': 'messages', 'inbox': 'messages', '留言': 'messages', '留言板': 'messages',
@@ -2387,6 +2661,7 @@ class Client:
             'timer': 'timer', 'focus': 'timer', '计时': 'timer', '计时器': 'timer', '专注': 'timer', '番茄钟': 'timer',
             'sleep': 'sleep', '睡眠': 'sleep', '助眠': 'sleep',
             'muse': 'muse', '缪斯': 'muse', 'muse云电脑': 'muse', '缪斯云电脑': 'muse',
+            'photos': 'photos', 'photo': 'photos', 'gallery': 'photos', '相框': 'photos', '电子相框': 'photos', '相册': 'photos', '家庭相册': 'photos',
             'settings': 'settings', 'setting': 'settings', 'config': 'settings', '设置': 'settings', '系统设置': 'settings',
         }
         sec_shortcuts = {
@@ -2407,17 +2682,18 @@ class Client:
                     ('课表', 'schedule'), ('课程表', 'schedule'), ('明天的课', 'schedule'),
                     ('汇率', 'fx'), ('货币', 'fx'), ('外币', 'fx'), ('美元', 'fx'), ('美金', 'fx'), ('日元', 'fx'), ('欧元', 'fx'), ('港币', 'fx'), ('英镑', 'fx'), ('韩元', 'fx'),
                     ('世界时钟', 'worldclock'), ('世界时间', 'worldclock'), ('全球时间', 'worldclock'), ('全球时钟', 'worldclock'), ('时区', 'worldclock'), ('时差', 'worldclock'),
+                    ('潮汐', 'tide'), ('潮水', 'tide'), ('赶海', 'tide'), ('涨潮', 'tide'), ('退潮', 'tide'), ('海钓', 'tide'),
                     ('计算器', 'calculator'), ('科学计算', 'calculator'), ('工具', 'tools'),
                     ('打卡', 'checkins'), ('吃药', 'checkins'), ('眼药水', 'checkins'), ('维生素', 'checkins'),
                     ('天气', 'weather'), ('闹钟', 'alarms'), ('留言', 'messages'), ('倒数日', 'countdown'),
                     ('计时', 'timer'), ('专注', 'timer'), ('睡眠', 'sleep'), ('muse', 'muse'), ('缪斯', 'muse'),
+                    ('相框', 'photos'), ('相册', 'photos'), ('照片', 'photos'),
                 ):
                     if kw in raw:
                         target = mapped
                         break
             if not target:
                 raise ValueError(f'不支持的页面名称: {page}')
-        valid_secs = {'display', 'sound', 'net', 'voice', 'chat', 'weather', 'music', 'study', 'plugins', 'sys'}
         sec_aliases = {
             '显示': 'display', '亮度': 'display',
             '声音': 'sound', '音量': 'sound', '蓝牙': 'sound', 'airplay': 'sound', '投屏': 'sound',
@@ -2433,6 +2709,11 @@ class Client:
         if target == 'settings' and (sec in ('sleep', '睡眠', '助眠') or (not sec and ('睡眠' in raw or '助眠' in raw))):
             target = 'sleep'
             sec = ''
+        return target, sec, raw
+
+    def navigate_screen(self, page='home', section=None, city=None, query=None):
+        target, sec, raw = self.resolve_nav_target(page=page, section=section)
+        valid_secs = {'display', 'sound', 'net', 'voice', 'chat', 'weather', 'music', 'study', 'plugins', 'sys'}
         if target == 'settings' and not sec:
             for kw, s_id in (
                 ('显示', 'display'), ('亮度', 'display'),
@@ -2464,10 +2745,10 @@ class Client:
         labels = {
             'home': '设备主页（主界面）', 'music': 'QQ音乐界面', 'radio': '广播电台界面',
             'server': '服务器监控界面', 'tutor': 'AI讲题界面', 'tools': '学习工具箱',
-            'calculator': '科学计算器', 'dictionary': '英语快查词典与音标', 'schedule': '双孩课程表', 'fx': '全球实时汇率换算', 'worldclock': '世界时钟',
+            'calculator': '科学计算器', 'dictionary': '英语快查词典与音标', 'schedule': '双孩课程表', 'fx': '全球实时汇率换算', 'worldclock': '世界时钟', 'tide': '潮汐预报',
             'weather': '天气详情页',
             'alarms': '闹钟页面', 'messages': '家庭留言板', 'checkins': '吃药提醒', 'countdown': '倒数日页面',
-            'timer': '计时专注页面', 'sleep': '助眠睡眠页面', 'muse': 'Muse 云电脑', 'settings': '系统设置页面',
+            'timer': '计时专注页面', 'sleep': '助眠睡眠页面', 'muse': 'Muse 云电脑', 'photos': '电子相框', 'settings': '系统设置页面',
         }
         try:
             self.screen.dim(False)
@@ -2518,17 +2799,38 @@ class Client:
         self.set_state(self.state)
         return self.screen_off
 
+    @staticmethod
+    def _effective_saver_style(style: str) -> str:
+        if style == 'photo':
+            try:
+                from . import plugins
+                if not plugins.is_plugin_enabled('photos'):
+                    return 'flip'
+            except Exception:
+                pass
+        return style
+
     async def set_screensaver(self, **changes):
         """Page: enabled, minutes, style, night_skip; raises ValueError."""
+        if changes.get('style') == 'photo':
+            try:
+                from . import plugins
+                if not plugins.is_plugin_enabled('photos'):
+                    raise ValueError('电子相框插件已关闭，请先在插件中心启用后再设为相框屏保')
+            except ValueError:
+                raise
+            except Exception:
+                pass
         self.screensaver = normalize_screensaver(self.screensaver, changes)
         await asyncio.to_thread(lambda: config.save(screensaver=self.screensaver))
+        eff_style = getattr(self, '_effective_saver_style', Client._effective_saver_style)(self.screensaver['style'])
         self.screen.set_screensaver(
             self._saver_after_seconds(),
             bool(self.screensaver['enabled'] and self.screensaver['night_skip']),
             idle_seconds=self._screen_off_seconds(),
-            style=self.screensaver['style'],
+            style=eff_style,
         )
-        if not self.screensaver['enabled'] and self.screen_phase == 'saver':
+        if not self.screensaver['enabled'] and self.screen_phase == 'saver' and not getattr(self, '_screen_preview', False):
             self.screen_phase = 'awake'
             self.screen_night = False
             self._preview_style = None
@@ -2536,10 +2838,10 @@ class Client:
             self.set_state(self.state)
             self.events.publish('screen', {'phase': 'awake', 'reason': 'disabled'})
         elif self.screen_phase == 'saver' and 'style' in changes:
-            self._preview_style = self.screensaver['style']
+            self._preview_style = eff_style
             self.screen.keep_screensaver()
             self.set_state(self.state)
-            ev_payload = {'phase': 'saver', 'night': bool(self.screen_night), 'style': self.screensaver['style'], 'reason': 'style'}
+            ev_payload = {'phase': 'saver', 'night': bool(self.screen_night), 'style': eff_style, 'reason': 'style'}
             if getattr(self, '_screen_preview', False):
                 ev_payload['preview'] = True
             self.events.publish('screen', ev_payload)
@@ -2564,9 +2866,18 @@ class Client:
         if style is not None:
             if not isinstance(style, str) or style not in SCREENSAVER_STYLES:
                 raise ValueError(f'style must be one of {SCREENSAVER_STYLES}, got {style!r}')
+            if style == 'photo':
+                try:
+                    from . import plugins
+                    if not plugins.is_plugin_enabled('photos'):
+                        raise ValueError('电子相框插件已关闭，无法预览相框屏保')
+                except ValueError:
+                    raise
+                except Exception:
+                    pass
             eff_style = style
         else:
-            eff_style = self.screensaver['style']
+            eff_style = getattr(self, '_effective_saver_style', Client._effective_saver_style)(self.screensaver['style'])
         in_night_fn = getattr(self, '_in_saver_night', Client._in_saver_night)
         is_night = bool(getattr(getattr(self, 'screen', None), 'dimmed', False) or in_night_fn())
         if not self.screen.preview_screensaver(eff_style):
@@ -2691,7 +3002,8 @@ class Client:
             self._screen_preview = True
         else:
             self._screen_preview = False
-        eff_style = (getattr(self, '_preview_style', None) or self.screensaver['style']) if is_preview else self.screensaver['style']
+        raw_style = (getattr(self, '_preview_style', None) or self.screensaver['style']) if is_preview else self.screensaver['style']
+        eff_style = getattr(self, '_effective_saver_style', Client._effective_saver_style)(raw_style)
         payload = {
             'phase': phase,
             'night': night,
@@ -3035,7 +3347,7 @@ class Client:
         ):
             return 0.0
         if (
-            self.state != 'idle'
+            (self.state != 'idle' and not getattr(self, '_silent_verifying', False))
             or self.audio.player.buffered() > 0
             or tutor_active
         ):
@@ -3062,39 +3374,59 @@ class Client:
         return ok
 
     async def _init_airplay(self):
-        from . import plugins
-        st = await self.refresh_airplay()
-        pref = plugins.is_plugin_enabled('airplay') if plugins.has_profile() else getattr(self, '_airplay_pref', None)
-        if isinstance(pref, bool) and st.get('available') and bool(st.get('enabled')) != pref:
-            await self.set_airplay(pref)
-
-    async def refresh_airplay(self, force=False):
         from . import net_ctl
-        args = (True,) if force else ()
-        st = await asyncio.get_running_loop().run_in_executor(None, net_ctl.airplay_status_sync, *args)
-        self.airplay_state = st
-        self.events.publish('airplay', st)
-        return st
-
-    async def set_airplay(self, enabled: bool):
-        from . import net_ctl, plugins
         lock = getattr(self, 'airplay_lock', None)
         if lock is None:
             lock = self.airplay_lock = asyncio.Lock()
         async with lock:
-            if plugins.has_profile():
-                result = await plugins.call_plugin_ctl_async({'action': 'set', 'plugins': {'airplay': enabled}})
-                st = await asyncio.get_running_loop().run_in_executor(None, net_ctl.airplay_status_sync, True)
-                if not result.get('ok'):
-                    st.update(ok=False, error=result.get('error') or 'AirPlay 开关更新失败')
-                else:
-                    self.sync_plugins_now(result.get('flags'), sync_airplay=False)
-            else:
-                st = await asyncio.get_running_loop().run_in_executor(None, net_ctl.set_airplay_sync, bool(enabled))
+            st = await asyncio.get_running_loop().run_in_executor(None, net_ctl.airplay_status_sync, True)
+            prev = getattr(self, 'airplay_state', None)
+            self.airplay_state = st
+            if st != prev:
+                self.events.publish('airplay', st)
+            pref = getattr(self, '_airplay_pref', None)
+            if isinstance(pref, bool) and st.get('ok') and st.get('available') and bool(st.get('enabled')) != pref:
+                self._airplay_gen = getattr(self, '_airplay_gen', 0) + 1
+                st2 = await asyncio.get_running_loop().run_in_executor(None, net_ctl.set_airplay_sync, pref)
+                self._airplay_gen = getattr(self, '_airplay_gen', 0) + 1
+                self.airplay_state = st2
+                if st2.get('ok'):
+                    en_now = bool(st2.get('enabled'))
+                    self._airplay_pref = en_now
+                    if isinstance(getattr(self, 'cfg', None), dict):
+                        self.cfg['airplay'] = en_now
+                    await asyncio.to_thread(lambda: config.save(airplay=en_now))
+                self.events.publish('airplay', st2)
+
+    async def refresh_airplay(self, force=False):
+        from . import net_ctl
+        gen = getattr(self, '_airplay_gen', 0)
+        args = (True,) if force else ()
+        st = await asyncio.get_running_loop().run_in_executor(None, net_ctl.airplay_status_sync, *args)
+        if getattr(self, '_airplay_gen', 0) != gen:
+            return getattr(self, 'airplay_state', None) or st
+        prev = getattr(self, 'airplay_state', None)
+        self.airplay_state = st
+        if st != prev:
+            self.events.publish('airplay', st)
+        return st
+
+    async def set_airplay(self, enabled: bool):
+        from . import net_ctl
+        lock = getattr(self, 'airplay_lock', None)
+        if lock is None:
+            lock = self.airplay_lock = asyncio.Lock()
+        async with lock:
+            self._airplay_gen = getattr(self, '_airplay_gen', 0) + 1
+            st = await asyncio.get_running_loop().run_in_executor(None, net_ctl.set_airplay_sync, bool(enabled))
+            self._airplay_gen = getattr(self, '_airplay_gen', 0) + 1
             self.airplay_state = st
             if st.get('ok'):
-                self._airplay_pref = bool(st.get('enabled'))
-                await asyncio.to_thread(lambda: config.save(airplay=bool(st.get('enabled'))))
+                en_now = bool(st.get('enabled'))
+                self._airplay_pref = en_now
+                if isinstance(getattr(self, 'cfg', None), dict):
+                    self.cfg['airplay'] = en_now
+                await asyncio.to_thread(lambda: config.save(airplay=en_now))
             self.events.publish('airplay', st)
             return st
 
@@ -3522,8 +3854,16 @@ class Client:
 
     def _say_internal_blocked(self, *, check_playback: bool = True) -> bool:
         prev = getattr(self, 'preview', None)
+        aud = getattr(self, 'audio', None)
+        audio_bad = bool(getattr(self, '_audio_degraded', False))
+        if not audio_bad and aud is not None:
+            if hasattr(aud, '_streams') and not aud._streams:
+                audio_bad = True
+            elif callable(getattr(aud, 'stalled', None)) and aud.stalled():
+                audio_bad = True
         return (
-            self.state != 'idle'
+            audio_bad
+            or self.state != 'idle'
             or self.in_turn()
             or self.uploading
             or self.awaiting_text
@@ -3587,10 +3927,13 @@ class Client:
                             return False
                         if tag_s and self._internal_say_tags.get(tag_s, 0) > start_gen:
                             self.audio.player.trim(0)
-                            break
+                            return False
                         if self.audio.player.buffered() <= 0.05:
                             break
                         await asyncio.sleep(0.08)
+                    if self.audio.player.buffered() > 0.05:
+                        self.audio.player.trim(0)
+                        return False
                 except asyncio.CancelledError:
                     self.audio.player.trim(0)
                     raise
@@ -3684,6 +4027,10 @@ class Client:
                         if self.audio.player.buffered() <= 0.05:
                             break
                         await asyncio.sleep(0.08)
+                    if self.audio.player.buffered() > 0.05:
+                        if not getattr(self, 'ring', None):
+                            self.audio.player.trim(0)
+                        return False
                 except asyncio.CancelledError:
                     if not getattr(self, 'ring', None):
                         self.audio.player.trim(0)
@@ -3716,7 +4063,8 @@ class Client:
         except Exception:
             pass
 
-    def sync_plugins_now(self, flags: dict | None = None, *, sync_airplay: bool = True):
+    def sync_plugins_now(self, flags: dict | None = None, *, sync_airplay: bool = False):
+        del sync_airplay
         from . import plugins
         p = plugins.plugins_file_path()
         profile_present = False
@@ -3740,7 +4088,12 @@ class Client:
                 except RuntimeError:
                     pass
             self._active_route = 'default'
-            for mtag in ('muse_replay', 'muse_reply', 'muse_done', 'muse-done', 'muse-notify', 'muse-card', 'muse-broadcast'):
+            try:
+                from . import muse_api as _ma_tags
+                _muse_tags = _ma_tags.MUSE_TTS_TAGS
+            except Exception:
+                _muse_tags = ('muse_replay', 'muse_reply', 'muse_done', 'muse-done', 'muse-notify', 'muse-card', 'muse-broadcast', 'muse-converse', 'muse-videocall')
+            for mtag in _muse_tags:
                 self.cancel_internal_say(mtag)
             if getattr(self, '_internal_say_playing', False):
                 self.audio.player.trim(0)
@@ -3754,7 +4107,11 @@ class Client:
                 pass
         spec_mismatch = (
             getattr(self, '_kws_spec', None) is not None
-            and assistant.kws_spec_key(self.cfg, muse_allowed=new_muse) != self._kws_spec
+            and assistant.kws_spec_key(
+                self.cfg,
+                muse_allowed=new_muse,
+                en_phones=bool(getattr(self, '_kws_en_phones', False)),
+            ) != self._kws_spec
         )
         need_rebuild = (prev_muse is not None and new_muse != prev_muse and bool(self.cfg.get('muse_wake_enabled'))) or spec_mismatch
         if need_rebuild:
@@ -3768,10 +4125,21 @@ class Client:
                 self._muse_plugin_on = new_muse
         else:
             self._muse_plugin_on = new_muse
-        if sync_airplay:
-            ap_state = getattr(self, 'airplay_state', None)
-            if isinstance(ap_state, dict) and bool(ap_state.get('enabled')) != bool(eff.get('airplay', True)):
-                asyncio.create_task(self.refresh_airplay(force=True))
+        # Fall back photo screensaver to flip when photos plugin is turned off (or restore when turned back on)
+        if hasattr(self, 'screensaver') and hasattr(self, 'screen'):
+            want_sty = 'flip' if (self.screensaver.get('style') == 'photo' and not eff.get('photos', True)) else self.screensaver.get('style', 'flip')
+            stale_photo_preview = (not eff.get('photos', True)) and getattr(self.screen, 'saver_preview_style', '') == 'photo'
+            if getattr(self.screen, 'saver_style', None) != want_sty or stale_photo_preview:
+                self.screen.set_screensaver(
+                    self._saver_after_seconds(),
+                    bool(self.screensaver.get('enabled') and self.screensaver.get('night_skip')),
+                    idle_seconds=self._screen_off_seconds(),
+                    style=want_sty,
+                )
+            if not eff.get('photos', True) and getattr(self, 'screen_phase', 'awake') == 'saver' and (getattr(self, '_preview_style', None) or self.screensaver.get('style')) == 'photo':
+                self._preview_style = None
+                self.set_state(self.state)
+                self.events.publish('screen', {'phase': 'saver', 'night': bool(getattr(self, 'screen_night', False)), 'style': 'flip', 'reason': 'style'})
         ring = getattr(self, 'ring', None)
         if ring and not ring.get('closing') and not ring['stop'].is_set():
             items = ring.get('items') or ()
@@ -3796,18 +4164,19 @@ class Client:
             sig = (0, 0, 0)
         if sig == self._plugins_watch_sig:
             return
-        self.sync_plugins_now(sync_airplay=True)
+        self.sync_plugins_now()
 
     async def _rebuild_kws_for_plugins(self, _muse_ok: bool | None = None):
         try:
             async with self.assistant_lock:
                 cfg = dict(self.cfg)
                 eff_ok = self._muse_plugin_enabled()
-                spec = assistant.kws_spec_key(cfg, muse_allowed=eff_ok)
+                kws_dir = _resolve_kws_dir()
+                en_phones = model_supports_en_phones(kws_dir)
+                spec = assistant.kws_spec_key(cfg, muse_allowed=eff_ok, en_phones=en_phones)
                 if spec == getattr(self, '_kws_spec', None):
                     self._muse_plugin_on = eff_ok
                     return
-                kws_dir = str(ROOT / 'models' / 'kws-zh')
                 mw_raw = str(cfg.get('muse_wake_word') or assistant.MUSE_DEFAULT_WAKE_WORD).strip()
                 if eff_ok and cfg.get('muse_wake_enabled'):
                     try:
@@ -3816,25 +4185,31 @@ class Client:
                         log.warning('invalid configured muse_wake_word %r; falling back to default', mw_raw)
                         cfg['muse_wake_word'] = assistant.MUSE_DEFAULT_WAKE_WORD
                         self.cfg['muse_wake_word'] = assistant.MUSE_DEFAULT_WAKE_WORD
-                        spec = assistant.kws_spec_key(cfg, muse_allowed=eff_ok)
+                        spec = assistant.kws_spec_key(cfg, muse_allowed=eff_ok, en_phones=en_phones)
                 eff_words = assistant.effective_wake_words(cfg, muse_allowed=eff_ok)
                 keep_rec = self._need_keep_recent(cfg, eff_words, kws_dir)
-                kws_lines = assistant.kws_keyword_lines(cfg, muse_allowed=eff_ok)
-                kws_paths = assistant.kws_effective_paths(cfg, muse_allowed=eff_ok)
+                kws_lines = assistant.kws_keyword_lines(cfg, muse_allowed=eff_ok, en_phones=en_phones)
+                kws_paths = assistant.kws_effective_paths(cfg, muse_allowed=eff_ok, en_phones=en_phones)
                 kws = await asyncio.get_running_loop().run_in_executor(None, lambda: Kws(
                     kws_dir, kws_lines, cfg['kws_score'], cfg['kws_threshold'],
-                    kws_paths, cfg['kws_gain_db'], keep_recent=keep_rec))
+                    kws_paths, cfg['kws_gain_db'], keep_recent=keep_rec,
+                    local_verify=bool(assistant.local_verify_labels(cfg))))
                 old_v = self.verifier
                 verifier = wake_verify.make(cfg['wake_verify'], eff_words, cfg['hub_http'])
                 self.verifier = verifier
                 self.kws = kws
                 self._muse_plugin_on = eff_ok
                 self._kws_spec = spec
+                self._kws_en_phones = en_phones
+                self._maybe_start_asr(cfg, eff_words)
                 self._wake_cfg_seq = getattr(self, '_wake_cfg_seq', 0) + 1
                 old_chk = getattr(old_v, 'checker', None)
                 if callable(getattr(old_chk, 'close', None)) and getattr(self, '_verifying_wake', 0) == 0:
                     old_chk.close()
-                log.info('rebuilt kws for muse plugin=%s', eff_ok)
+                log.info(
+                    'rebuilt kws for muse plugin=%s model=%s en_phones=%s en_veto=%s lines=%d',
+                    eff_ok, Path(kws_dir).name, en_phones, bool(getattr(self.kws, '_en_veto_dir', '')), len(kws_lines),
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -3979,10 +4354,14 @@ class Client:
                 await self._sync_external_plugins(now)
                 stalled = self.audio.stalled()
                 if stalled:
-                    # PipeWire restarted (or died): the streams won't come back by themselves. systemd
-                    # restarts the service, which waits for PipeWire's socket and opens them again.
-                    log.error('audio is dead (%s): exiting to be restarted', stalled)
-                    os._exit(1)
+                    # PipeWire restarted (or ADSP hung): auto-restart up to 2x / 300s, then degrade cleanly
+                    # so :8090 UI and screen blanking stay alive instead of looping.
+                    self._handle_audio_stall(stalled, now=now)
+                elif getattr(self, '_audio_degraded', False):
+                    if now >= getattr(self, '_audio_recover_next_at', 0.0) and not getattr(self, '_audio_recovering', False):
+                        asyncio.create_task(self._try_recover_audio())
+                elif callable(getattr(self.audio, 'callbacks_healthy', None)) and self.audio.callbacks_healthy():
+                    self._on_audio_healthy(now=now)
                 if self.uploading and self.audio.mic_level > SPEECH_RMS:
                     self.speech_end = now
                     if self.recognising:   # talking again: the hub listens on

@@ -17,7 +17,9 @@
 from __future__ import annotations
 import argparse
 import asyncio
+import atexit
 import base64
+import concurrent.futures
 import contextlib
 import copy
 import errno
@@ -51,6 +53,7 @@ except (RuntimeError, ValueError):
 import time
 import unicodedata
 import urllib.parse
+import urllib.request
 import wave
 from pathlib import Path
 
@@ -77,6 +80,14 @@ try:
 except Exception:
     _ts_plugins = None
 try:
+    import thinksmart_themes as _ts_themes
+except Exception:
+    _ts_themes = None
+try:
+    import thinksmart_photos as _ts_photos
+except Exception:
+    _ts_photos = None
+try:
     import thinksmart_ota as _ts_ota
 except Exception:
     _ts_ota = None
@@ -92,6 +103,10 @@ try:
     import thinksmart_muse_policy as _ts_muse_policy
 except Exception:
     _ts_muse_policy = None
+try:
+    import thinksmart_muse_ops as _ts_muse_ops
+except Exception:
+    _ts_muse_ops = None
 
 logging.basicConfig(level=logging.INFO, format='%(levelname)s admin: %(message)s')
 log = logging.getLogger('admin')
@@ -148,6 +163,20 @@ def _display_api_base() -> str:
             if not _ts_plugins.is_plugin_enabled('monitor'):
                 return CLIENT_API
     return MONITOR_API
+
+
+def _photos_plugin_enabled() -> bool:
+    if _ts_plugins is None:
+        return True
+    try:
+        return bool(_ts_plugins.is_plugin_enabled('photos'))
+    except Exception:
+        return True
+
+
+def _require_photos_plugin() -> None:
+    if not _photos_plugin_enabled():
+        raise ApiError('电子相框插件未开启，请先在「插件」中启用后再操作', 409)
 INTERCOM_API = os.environ.get('ADMIN_INTERCOM_API', 'http://127.0.0.1:18091').rstrip('/')
 CLIENT_CFG = _env_path('ADMIN_CLIENT_CFG', '/home/ubuntu/.config/thinksmart-client/config.json')
 CLIENT_ALARMS_PATH = _env_path(
@@ -212,6 +241,7 @@ SHORT_SESSION = 12 * 3600
 MIN_PASSWORD = 4
 NO_STORE = {'Cache-Control': 'no-store'}
 
+THEME_SHOT_RE = re.compile(r'theme-[a-z0-9_]{1,24}-(?:land|port)-(?:dark|light)\.webp')
 PAGE_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' ws: wss:; frame-src 'self'; "
             "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -621,6 +651,25 @@ def _vpn_tunnel_nets() -> tuple[str, ...]:
     return _DEFAULT_VPN_TUNNEL_NETS + extra
 
 
+def _vpn_tunnel_ports() -> frozenset[int]:
+    ports = {18443}
+    for tok in os.environ.get('ADMIN_VPN_TUNNEL_PORTS', '').split(','):
+        tok = tok.strip()
+        if tok.isdigit():
+            p = int(tok)
+            if 1024 <= p <= 65535:
+                ports.add(p)
+    vps_u = os.environ.get('ADMIN_VPS_URL', '').strip()
+    if vps_u:
+        try:
+            pu = urllib.parse.urlsplit(vps_u)
+            if pu.scheme == 'https' and pu.port and 1024 <= pu.port <= 65535:
+                ports.add(pu.port)
+        except ValueError:
+            pass
+    return frozenset(ports)
+
+
 _VPN_TUNNEL_NETS = _vpn_tunnel_nets()
 _LAN_URL_CACHE = {'ts': 0.0, 'val': ''}
 
@@ -776,7 +825,7 @@ def is_vpn_tunnel(request) -> bool:
         port = urllib.parse.urlsplit(f'//{host}').port
     except ValueError:
         return False
-    if port != 18443:
+    if port not in _vpn_tunnel_ports():
         return False
     x_real_vals = [v.strip() for v in _hdr_values(h, 'X-Real-IP') if v.strip()]
     if len(x_real_vals) > 1:
@@ -3243,7 +3292,9 @@ class Admin:
     async def asset(self, request):
         name = request.match_info['name']
         types = {'favicon.svg': 'image/svg+xml', 'icon.png': 'image/png'}
-        if name not in types:
+        # Claude 12-16：主题商店的预览图（设备上真实拍的桌面截图，演示数据），只认这一种文件名
+        ctype = types.get(name) or ('image/webp' if THEME_SHOT_RE.fullmatch(name) else '')
+        if not ctype:
             raise web.HTTPNotFound()
         try:
             data, etag = self._read_ui(name)
@@ -3252,7 +3303,7 @@ class Admin:
         hdrs = {'Cache-Control': 'max-age=86400', 'ETag': etag, 'X-Content-Type-Options': 'nosniff'}
         if etag_matches(request.headers.get('If-None-Match'), etag):
             return web.Response(status=304, headers=hdrs)
-        return web.Response(body=data, content_type=types[name], headers=hdrs)
+        return web.Response(body=data, content_type=ctype, headers=hdrs)
 
     async def redirect_slash(self, _request):
         raise web.HTTPPermanentRedirect('/admin/')
@@ -3465,14 +3516,627 @@ class Admin:
         if _ts_ota is None:
             raise ApiError('OTA 更新模块未安装', 500)
         data = await json_body(request, 8192)
+        act_raw = str(data.get('action') or '').strip().lower()
+        if act_raw not in ('status', 'config', 'check', 'apply', 'rollback'):
+            raise ApiError(f'不支持的 OTA 操作: {act_raw or "empty"}', 400)
         payload, err = _ts_ota.validate_ota_payload(data)
         if err or payload is None:
             raise ApiError(err or '无效更新请求', 400)
         timeout_s = 60.0 if payload.get('action') == 'check' else 40.0
         res = await _ts_ota.call_ota_ctl_async(payload, timeout=timeout_s)
-        status_code = 200 if res.get('ok') else 502
+        err_s = str(res.get('error') or '')
+        if res.get('ok'):
+            status_code = 200
+        elif any(k in err_s for k in ('正在执行', '正在运行', '已有正在进行', '请完成后再试')):
+            status_code = 409
+        else:
+            status_code = 502
         raw = _COMPACT_JSON_ENC(res).encode('utf-8')
         return web.Response(status=status_code, body=raw, content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    async def _ota_aux_call(self, payload: dict[str, object], timeout: float = 20.0) -> tuple[dict, web.Response]:
+        if _ts_ota is None:
+            raise ApiError('系统运维模块未安装', 500)
+        res = await _ts_ota.call_ota_ctl_async(payload, timeout=timeout)
+        err_s = str(res.get('error') or '')
+        if res.get('ok'):
+            status_code = 200
+        elif err_s.startswith('OTA 更新控制响应超时'):
+            status_code = 504
+        elif any(k in err_s for k in ('已有正在进行', '正在执行', '正在运行', '正在处理', '正在安装', '进行中', '请完成后再试', '请完成后再卸载')):
+            status_code = 409
+        else:
+            status_code = 502
+        raw = _COMPACT_JSON_ENC(res).encode('utf-8')
+        return res, web.Response(status=status_code, body=raw, content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    async def get_deps_status(self, _request):
+        _res, resp = await self._ota_aux_call({'action': 'deps-check'}, timeout=20.0)
+        return resp
+
+    async def post_deps_repair(self, request):
+        if _ts_ota is None:
+            raise ApiError('系统运维模块未安装', 500)
+        data = await json_body(request, 4096)
+        raw_req: dict[str, object] = {'action': 'deps-repair'}
+        if isinstance(data.get('proxy_url'), str) and data['proxy_url'].strip():
+            raw_req['proxy_url'] = data['proxy_url'].strip()
+        payload, err = _ts_ota.validate_ota_payload(raw_req)
+        if err or payload is None:
+            raise ApiError(err or '无效依赖修复请求', 400)
+        _res, resp = await self._ota_aux_call(payload, timeout=25.0)
+        return resp
+
+    async def get_clash_setup_status(self, _request):
+        res, resp = await self._ota_aux_call({'action': 'clash-status'}, timeout=15.0)
+        if res.get('ui_ok'):
+            st_inst = res.get('installing') if isinstance(res.get('installing'), dict) else {}
+            if st_inst.get('state') == 'done':
+                c_ui = getattr(self, '_clash_ui_cache', None)
+                if isinstance(c_ui, dict):
+                    c_ui.clear()
+        return resp
+
+    async def post_clash_setup_install(self, request):
+        if _ts_ota is None:
+            raise ApiError('系统运维模块未安装', 500)
+        data = await json_body(request, 4096)
+        raw_req: dict[str, object] = {
+            'action': 'clash-install',
+            'force': bool(data.get('force')),
+        }
+        if isinstance(data.get('proxy_url'), str) and data['proxy_url'].strip():
+            raw_req['proxy_url'] = data['proxy_url'].strip()
+        payload, err = _ts_ota.validate_ota_payload(raw_req)
+        if err or payload is None:
+            raise ApiError(err or '无效 Clash 安装请求', 400)
+        c_ui = getattr(self, '_clash_ui_cache', None)
+        if isinstance(c_ui, dict):
+            c_ui.clear()
+        _res, resp = await self._ota_aux_call(payload, timeout=25.0)
+        return resp
+
+    async def post_clash_setup_uninstall(self, _request):
+        if _ts_ota is None:
+            raise ApiError('系统运维模块未安装', 500)
+        res, resp = await self._ota_aux_call({'action': 'clash-uninstall'}, timeout=90.0)
+        c_ui = getattr(self, '_clash_ui_cache', None)
+        if isinstance(c_ui, dict):
+            c_ui.clear()
+        if res.get('ok'):
+            _STORAGE_CACHE['at'] = 0.0
+            _STORAGE_CACHE['data'] = None
+        return resp
+
+    async def get_study_local_status(self, _request):
+        res, resp = await self._ota_aux_call({'action': 'study-local-status'}, timeout=15.0)
+        st_inst = res.get('installing') if isinstance(res.get('installing'), dict) else {}
+        if res.get('installed') and st_inst.get('state') == 'done':
+            memo_map = getattr(self, '_probe_etag_memo', None)
+            if isinstance(memo_map, dict):
+                memo_map.pop(STUDY_API + '/api/study', None)
+        return resp
+
+    async def post_study_local_install(self, request):
+        if _ts_ota is None:
+            raise ApiError('系统运维模块未安装', 500)
+        data = await json_body(request, 4096)
+        raw_req: dict[str, object] = {
+            'action': 'study-local-install',
+            'force': bool(data.get('force')),
+        }
+        if isinstance(data.get('proxy_url'), str) and data['proxy_url'].strip():
+            raw_req['proxy_url'] = data['proxy_url'].strip()
+        payload, err = _ts_ota.validate_ota_payload(raw_req)
+        if err or payload is None:
+            raise ApiError(err or '无效本机视觉引擎安装请求', 400)
+        _res, resp = await self._ota_aux_call(payload, timeout=25.0)
+        return resp
+
+    async def post_study_local_uninstall(self, _request):
+        if _ts_ota is None:
+            raise ApiError('系统运维模块未安装', 500)
+        res, resp = await self._ota_aux_call({'action': 'study-local-uninstall'}, timeout=35.0)
+        if res.get('ok'):
+            _STORAGE_CACHE['at'] = 0.0
+            _STORAGE_CACHE['data'] = None
+            memo_map = getattr(self, '_probe_etag_memo', None)
+            if isinstance(memo_map, dict):
+                memo_map.pop(STUDY_API + '/api/study', None)
+        return resp
+
+    async def get_clash_sub_status(self, _request):
+        _res, resp = await self._ota_aux_call({'action': 'clash-sub-status'}, timeout=15.0)
+        return resp
+
+    async def post_clash_sub_import(self, request):
+        if _ts_ota is None:
+            raise ApiError('系统运维模块未安装', 500)
+        data = await json_body(request, 3 * 1024 * 1024)
+        mode = str(data.get('mode') or '').strip().lower()
+        raw_req: dict[str, object] = {'action': 'clash-sub-import', 'mode': mode}
+        if mode == 'url':
+            if 'use_saved' in data:
+                raw_req['use_saved'] = data.get('use_saved')
+            if isinstance(data.get('url'), str) and data['url'].strip():
+                raw_req['url'] = data['url'].strip()
+            if isinstance(data.get('proxy_url'), str) and data['proxy_url'].strip():
+                raw_req['proxy_url'] = data['proxy_url'].strip()
+        elif mode == 'yaml':
+            raw_req['yaml_text'] = data.get('yaml_text')
+        payload, err = _ts_ota.validate_ota_payload(raw_req)
+        if err or payload is None:
+            raise ApiError(err or '无效 Clash 订阅导入请求', 400)
+        res = await _ts_ota.call_ota_ctl_async(payload, timeout=80.0)
+        err_s = str(res.get('error') or '')
+        if res.get('ok'):
+            status_code = 200
+        elif err_s.startswith('OTA 更新控制响应超时'):
+            status_code = 504
+        elif err_s.startswith(('OTA 更新控制连接中断', '无法连接 OTA', 'OTA 控制 Socket', 'OTA 更新服务意外中断')):
+            status_code = 502
+        elif any(k in err_s for k in ('正在处理', '正在安装')):
+            status_code = 409
+        else:
+            status_code = 400
+        raw = _COMPACT_JSON_ENC(res).encode('utf-8')
+        return web.Response(status=status_code, body=raw, content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    async def post_clash_sub_rollback(self, _request):
+        if _ts_ota is None:
+            raise ApiError('系统运维模块未安装', 500)
+        res = await _ts_ota.call_ota_ctl_async({'action': 'clash-sub-rollback'}, timeout=50.0)
+        err_s = str(res.get('error') or '')
+        if res.get('ok'):
+            status_code = 200
+        elif err_s.startswith('OTA 更新控制响应超时'):
+            status_code = 504
+        elif err_s.startswith(('OTA 更新控制连接中断', '无法连接 OTA', 'OTA 控制 Socket', 'OTA 更新服务意外中断')):
+            status_code = 502
+        elif any(k in err_s for k in ('正在处理', '正在安装')):
+            status_code = 409
+        else:
+            status_code = 400
+        raw = _COMPACT_JSON_ENC(res).encode('utf-8')
+        return web.Response(status=status_code, body=raw, content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    # ---------- 主题商店 ----------
+    async def get_themes(self, _request):
+        if _ts_themes is None:
+            raise ApiError('主题商店模块未安装', 500)
+        hcfg = read_json(HOME_STATE / 'config.json', {})
+        pflags = _ts_plugins.effective_flags() if _ts_plugins is not None else {}
+        res = _ts_themes.build_admin_themes_response(hcfg, pflags)
+        raw = _COMPACT_JSON_ENC(res).encode('utf-8')
+        return web.Response(status=200, body=raw, content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    async def post_themes(self, request):
+        if _ts_themes is None:
+            raise ApiError('主题商店模块未安装', 500)
+        patch = await json_body(request, 16384)
+        cfg_path = HOME_STATE / 'config.json'
+        def _save_theme():
+            with state_file_lock(cfg_path):
+                hcfg = read_json(cfg_path, {})
+                updated, err, msg = _ts_themes.apply_theme_update(hcfg, patch)
+                if err or updated is None:
+                    return None, err or '主题设置无效', ''
+                write_private_json(cfg_path, updated)
+                return updated, None, msg
+        loop = asyncio.get_running_loop()
+        updated, err, msg = await loop.run_in_executor(None, _save_theme)
+        if err or updated is None:
+            raise ApiError(err or '主题设置无效', 400)
+        pflags = _ts_plugins.effective_flags() if _ts_plugins is not None else {}
+        res = _ts_themes.build_admin_themes_response(updated, pflags)
+        res['message'] = msg
+        raw = _COMPACT_JSON_ENC(res).encode('utf-8')
+        return web.Response(status=200, body=raw, content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    # ---------- 电子相框 ----------
+    async def _fetch_client_screensaver(self) -> dict:
+        try:
+            async with self.sess.get(
+                f'{CLIENT_API}/api/screensaver',
+                headers={'Host': '127.0.0.1:8090'},
+                timeout=aiohttp.ClientTimeout(total=2.5),
+            ) as r:
+                if r.status == 200:
+                    d = await r.json()
+                    sv = d.get('screensaver') if isinstance(d, dict) else None
+                    if isinstance(sv, dict):
+                        sv_out = dict(sv)
+                        eff_st = d.get('effective_style')
+                        if isinstance(eff_st, str) and eff_st.strip():
+                            sv_out['style'] = eff_st.strip()
+                        return sv_out
+        except Exception:
+            pass
+        cc = read_json(CLIENT_CFG, {})
+        sv_cfg = cc.get('screensaver') if isinstance(cc, dict) else None
+        if isinstance(sv_cfg, dict):
+            style = str(sv_cfg.get('style') or 'flip')
+            if style == 'photo' and not _photos_plugin_enabled():
+                style = 'flip'
+            return {
+                'enabled': bool(sv_cfg.get('enabled', True)),
+                'minutes': int(sv_cfg.get('minutes') or 3),
+                'style': style,
+            }
+        return {}
+
+    async def get_photos(self, _request):
+        if _ts_photos is None:
+            raise ApiError('电子相框模块未安装', 500)
+        plg_on = _photos_plugin_enabled()
+        loop = asyncio.get_running_loop()
+        if plg_on and await loop.run_in_executor(None, lambda: _ts_photos.has_local_inbox_files(HOME_STATE)):
+            _schedule_adm_inbox_bg()
+        res = await loop.run_in_executor(None, lambda: _ts_photos.list_library(HOME_STATE, redact_nas=True))
+        res['plugin_enabled'] = plg_on
+        res['screensaver'] = await self._fetch_client_screensaver()
+        raw = _COMPACT_JSON_ENC(res).encode('utf-8')
+        return web.Response(status=200, body=raw, content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    async def upload_photo(self, request):
+        if _ts_photos is None:
+            raise ApiError('电子相框模块未安装', 500)
+        _require_photos_plugin()
+        q = request.query
+        hdr_name = request.headers.get('X-Photo-Name')
+        raw_name = urllib.parse.unquote(hdr_name) if hdr_name else (q.get('name') or 'photo.jpg')
+        album = (q.get('album') or 'default').strip().lower()[:32] or 'default'
+        hdr_cap = request.headers.get('X-Photo-Caption')
+        caption = (urllib.parse.unquote(hdr_cap) if hdr_cap else (q.get('caption') or '')).strip()[:80]
+        max_b = _ts_photos.MAX_RAW_UPLOAD_BYTES
+        cl = request.content_length
+        if cl is not None and cl > max_b:
+            raise ApiError(f'单张图片不能超过 {max_b // (1024 * 1024)} MB', 413)
+        loop = asyncio.get_running_loop()
+        sem = getattr(self, '_photo_upload_sem', None)
+        if sem is None or getattr(self, '_photo_upload_sem_loop', None) is not loop:
+            sem = asyncio.Semaphore(1)
+            self._photo_upload_sem = sem
+            self._photo_upload_sem_loop = loop
+        async with sem:
+            buf = bytearray()
+            try:
+                async for chunk in request.content.iter_chunked(256 * 1024):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > max_b:
+                        raise ApiError(f'单张图片不能超过 {max_b // (1024 * 1024)} MB', 413)
+            except ApiError:
+                buf.clear()
+                raise
+            except (aiohttp.ClientPayloadError, ConnectionError):
+                buf.clear()
+                raise ApiError('图片没有上传完，请重试', 400)
+            try:
+                entry = await loop.run_in_executor(
+                    _ADM_PHOTO_POOL,
+                    lambda: _ts_photos.ingest_photo_bytes(
+                        memoryview(buf),
+                        filename=raw_name,
+                        album=album,
+                        caption=caption,
+                        source='upload',
+                        home_state=HOME_STATE,
+                    ),
+                )
+            except _ts_photos.PhotoError as e:
+                raise ApiError(e.message, 400 if e.status == 401 else e.status)
+            finally:
+                buf.clear()
+            lib = await loop.run_in_executor(None, lambda: _ts_photos.list_library(HOME_STATE, redact_nas=True))
+        pub_entry = _ts_photos._public_photo_dict(entry) if hasattr(_ts_photos, '_public_photo_dict') else entry
+        return jok(photo=pub_entry, storage=lib['storage'], albums=lib['albums'], rev=lib['rev'])
+
+    async def get_photo_file(self, request):
+        if _ts_photos is None or not _photos_plugin_enabled():
+            raise web.HTTPNotFound()
+        pid = request.match_info.get('id', '')
+        thumb = request.query.get('thumb') == '1' or request.query.get('size') == 'thumb'
+        local_fp = _ts_photos.resolve_photo_file(pid, thumb=thumb, home_state=HOME_STATE)
+        inm = request.headers.get('If-None-Match')
+        if local_fp is not None and inm:
+            try:
+                st = local_fp.stat()
+                loc_etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+                if etag_matches(inm, loc_etag):
+                    return web.Response(status=304, headers={'ETag': loc_etag, 'Cache-Control': 'private, max-age=86400, immutable'})
+            except OSError:
+                pass
+        loop = asyncio.get_running_loop()
+        pool = None if local_fp is not None else _ADM_PHOTO_POOL
+        try:
+            loaded = await loop.run_in_executor(pool, lambda: _ts_photos.load_photo_media(pid, thumb=thumb, home_state=HOME_STATE))
+        except _ts_photos.PhotoError as e:
+            # Never emit HTTP 401 for upstream NAS auth errors — Admin frontend treats 401 as session expiry
+            return web.Response(status=502 if e.status == 401 else e.status, text=e.message)
+        except Exception:
+            return web.Response(status=502, text='NAS 照片暂时无法读取')
+        if loaded is None:
+            raise web.HTTPNotFound()
+        raw, etag, _meta, is_remote = loaded
+        cc = 'private, max-age=600' if is_remote else 'private, max-age=86400, immutable'
+        if etag_matches(request.headers.get('If-None-Match'), etag):
+            return web.Response(status=304, headers={'ETag': etag, 'Cache-Control': cc})
+        return web.Response(
+            body=raw,
+            content_type='image/webp',
+            headers={'ETag': etag, 'Cache-Control': cc, 'X-Content-Type-Options': 'nosniff'},
+        )
+
+    async def update_photos_ep(self, request):
+        if _ts_photos is None:
+            raise ApiError('电子相框模块未安装', 500)
+        _require_photos_plugin()
+        body = await json_body(request, 32768)
+        ids = body.get('ids') if isinstance(body.get('ids'), list) else ([body.get('id')] if body.get('id') else [])
+        patch = {k: body[k] for k in ('caption', 'album', 'favorite', 'hidden', 'taken_at', 'clear_taken_at') if k in body}
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(None, lambda: _ts_photos.update_photos(ids, patch, home_state=HOME_STATE))
+        except _ts_photos.PhotoError as e:
+            raise ApiError(e.message, e.status)
+        res['screensaver'] = await self._fetch_client_screensaver()
+        return web.Response(status=200, body=_COMPACT_JSON_ENC(res).encode('utf-8'), content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    async def delete_photos_ep(self, request):
+        if _ts_photos is None:
+            raise ApiError('电子相框模块未安装', 500)
+        _require_photos_plugin()
+        body = await json_body(request, 32768)
+        ids = body.get('ids') if isinstance(body.get('ids'), list) else ([body.get('id')] if body.get('id') else [])
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(None, lambda: _ts_photos.delete_photos(ids, home_state=HOME_STATE))
+        except _ts_photos.PhotoError as e:
+            raise ApiError(e.message, e.status)
+        res['screensaver'] = await self._fetch_client_screensaver()
+        return web.Response(status=200, body=_COMPACT_JSON_ENC(res).encode('utf-8'), content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    async def localize_photos_ep(self, request):
+        if _ts_photos is None:
+            raise ApiError('电子相框模块未安装', 500)
+        _require_photos_plugin()
+        body = await json_body(request, 32768)
+        ids = body.get('ids') if isinstance(body.get('ids'), list) else ([body.get('id')] if body.get('id') else [])
+        loop = asyncio.get_running_loop()
+
+        def _do_localize():
+            global _ADM_LOCALIZE_ACTIVE
+            with _ADM_INBOX_BG_LOCK:
+                _ADM_LOCALIZE_ACTIVE += 1
+            try:
+                return _ts_photos.localize_photos(ids, home_state=HOME_STATE)
+            finally:
+                with _ADM_INBOX_BG_LOCK:
+                    _ADM_LOCALIZE_ACTIVE = max(0, _ADM_LOCALIZE_ACTIVE - 1)
+
+        try:
+            res = await loop.run_in_executor(_ADM_PHOTO_BG_POOL, _do_localize)
+        except _ts_photos.PhotoError as e:
+            raise ApiError(e.message, 502 if e.status == 401 else e.status)
+        res['screensaver'] = await self._fetch_client_screensaver()
+        return web.Response(status=200, body=_COMPACT_JSON_ENC(res).encode('utf-8'), content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    async def albums_photos_ep(self, request):
+        if _ts_photos is None:
+            raise ApiError('电子相框模块未安装', 500)
+        _require_photos_plugin()
+        body = await json_body(request, 8192)
+        act = str(body.get('action') or '').strip().lower()
+        aid = str(body.get('album_id') or body.get('id') or '').strip()
+        name = str(body.get('name') or '').strip()
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(None, lambda: _ts_photos.mutate_album(act, album_id=aid, name=name, home_state=HOME_STATE))
+        except _ts_photos.PhotoError as e:
+            raise ApiError(e.message, e.status)
+        res['screensaver'] = await self._fetch_client_screensaver()
+        return web.Response(status=200, body=_COMPACT_JSON_ENC(res).encode('utf-8'), content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    async def settings_photos_ep(self, request):
+        if _ts_photos is None:
+            raise ApiError('电子相框模块未安装', 500)
+        _require_photos_plugin()
+        body = await json_body(request, 8192)
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(None, lambda: _ts_photos.update_settings(body, home_state=HOME_STATE))
+        except _ts_photos.PhotoError as e:
+            raise ApiError(e.message, e.status)
+        res['screensaver'] = await self._fetch_client_screensaver()
+        return web.Response(status=200, body=_COMPACT_JSON_ENC(res).encode('utf-8'), content_type='application/json', charset='utf-8', headers=NO_STORE)
+
+    async def control_photos_ep(self, request):
+        body = await json_body(request, 4096)
+        act = str(body.get('action') or '').strip().lower()
+        if act == 'set_screensaver':
+            style = str(body.get('style') or 'photo').strip().lower()
+            if style not in ('classic', 'flip', 'photo', 'black'):
+                raise ApiError('屏保样式无效', 400)
+            if style == 'photo':
+                _require_photos_plugin()
+            payload = {'style': style}
+            if 'enabled' in body:
+                payload['enabled'] = bool(body['enabled'])
+            if 'minutes' in body and not isinstance(body['minutes'], bool) and isinstance(body['minutes'], int) and body['minutes'] in (1, 2, 3, 5, 10):
+                payload['minutes'] = body['minutes']
+            try:
+                async with self.sess.post(
+                    f'{CLIENT_API}/api/screensaver',
+                    json=payload,
+                    headers={'Host': '127.0.0.1:8090'},
+                    timeout=aiohttp.ClientTimeout(total=5.0),
+                ) as r:
+                    data = await r.json()
+                    if r.status != 200 or data.get('ok') is False:
+                        raise ApiError(str(data.get('error') or '设置屏保失败'), r.status if r.status >= 400 else 502)
+                    return jok(screensaver=data.get('screensaver') or {}, message='已将电子相框设为屏保样式' if style == 'photo' else '已更新屏保样式')
+            except ApiError:
+                raise
+            except Exception as exc:
+                raise ApiError(f'无法连接设备客户端：{exc}', 502)
+        _require_photos_plugin()
+        if act == 'preview_screensaver':
+            try:
+                with contextlib.suppress(Exception):
+                    async with self.sess.post(
+                        f'{CLIENT_API}/api/screensaver/wake',
+                        headers={'Host': '127.0.0.1:8090'},
+                        timeout=aiohttp.ClientTimeout(total=2.0),
+                    ):
+                        pass
+                    await asyncio.sleep(0.12)
+                async with self.sess.post(
+                    f'{CLIENT_API}/api/screensaver/preview',
+                    json={'style': 'photo'},
+                    headers={'Host': '127.0.0.1:8090'},
+                    timeout=aiohttp.ClientTimeout(total=5.0),
+                ) as r:
+                    data = await r.json()
+                    if r.status != 200 or data.get('ok') is False:
+                        raise ApiError(str(data.get('error') or '预览屏保失败'), r.status if r.status >= 400 else 502)
+                    return jok(message='已在大屏预览电子相框屏保')
+            except ApiError:
+                raise
+            except Exception as exc:
+                raise ApiError(f'无法连接设备客户端：{exc}', 502)
+        if act not in ('open', 'close', 'next', 'prev', 'pause', 'resume', 'album'):
+            raise ApiError('不支持的相框控制动作', 400)
+        if act in ('open', 'album', 'next', 'prev'):
+            with contextlib.suppress(Exception):
+                async with self.sess.post(
+                    f'{CLIENT_API}/api/screensaver/wake',
+                    headers={'Host': '127.0.0.1:8090'},
+                    timeout=aiohttp.ClientTimeout(total=2.0),
+                ):
+                    pass
+        tool_body = {'action': act}
+        if isinstance(body.get('album'), str) and body['album'].strip():
+            tool_body['album'] = body['album'].strip()[:32]
+        try:
+            async with self.sess.post(
+                f'{HOME_API}/api/home/photos/tool',
+                json=tool_body,
+                headers={'Host': '127.0.0.1:8095', 'X-TS-Internal': '1'},
+                timeout=aiohttp.ClientTimeout(total=5.0),
+            ) as r:
+                data = await r.json()
+                if r.status != 200 or data.get('ok') is False:
+                    raise ApiError(str(data.get('text') or data.get('error') or '大屏未响应'), 502)
+                return jok(message=str(data.get('text') or '已发送指令到大屏'))
+        except ApiError:
+            raise
+        except Exception as exc:
+            raise ApiError(f'无法连接主页服务：{exc}', 502)
+
+    async def nas_photos_ep(self, request):
+        if _ts_photos is None:
+            raise ApiError('电子相框模块未安装', 500)
+        _require_photos_plugin()
+        body = await json_body(request, 16384)
+        act = str(body.get('action') or 'save').strip().lower()
+        loop = asyncio.get_running_loop()
+        try:
+            if act == 'test':
+                res = await loop.run_in_executor(None, lambda: _ts_photos.test_nas_connection(body, home_state=HOME_STATE))
+                return web.Response(status=200, body=_COMPACT_JSON_ENC(res).encode('utf-8'), content_type='application/json', charset='utf-8', headers=NO_STORE)
+            res = await loop.run_in_executor(None, lambda: _ts_photos.save_nas_config(body, home_state=HOME_STATE))
+            return web.Response(status=200, body=_COMPACT_JSON_ENC(res).encode('utf-8'), content_type='application/json', charset='utf-8', headers=NO_STORE)
+        except _ts_photos.PhotoError as e:
+            # Never emit HTTP 401 for upstream NAS auth failure — Admin api() logs out on 401
+            raise ApiError(e.message, 400 if e.status == 401 else e.status)
+
+    async def nas_sync_photos_ep(self, _request):
+        if _ts_photos is None:
+            raise ApiError('电子相框模块未安装', 500)
+        _require_photos_plugin()
+        loop = asyncio.get_running_loop()
+        if hasattr(_ts_photos, 'get_nas_poll_state'):
+            lib_chk = await loop.run_in_executor(None, lambda: _ts_photos.get_nas_poll_state(HOME_STATE))
+        else:
+            lib_chk = await loop.run_in_executor(None, lambda: _ts_photos.list_library(HOME_STATE, redact_nas=True))
+        if not str((lib_chk.get('nas') or {}).get('host') or '').strip():
+            raise ApiError('请先配置 NAS 地址再同步', 400)
+        st = lib_chk.get('sync_status') or _ts_photos.get_sync_status(HOME_STATE)
+        if st.get('running'):
+            return jok(sync_status=st, message='NAS 正在同步中')
+        started_ev = threading.Event()
+        early_err: list[tuple[str, int]] = []
+
+        def _run():
+            try:
+                res = _ts_photos.sync_nas_blocking(HOME_STATE, prefetch_after=False, started_event=started_ev)
+                if res.get('ok'):
+                    max_probe = getattr(_ts_photos, 'META_PROBE_MAX_BATCH', 60)
+                    pb = _ts_photos.list_playback(HOME_STATE)
+                    rem_ids = [p['id'] for p in (pb.get('photos') or []) if p.get('remote')][:max_probe]
+                    if len(rem_ids) < max_probe:
+                        lib_all = _ts_photos.list_library(HOME_STATE, redact_nas=True)
+                        seen_r = set(rem_ids)
+                        for p in (lib_all.get('photos') or []):
+                            if p.get('remote') and not p.get('hidden') and p['id'] not in seen_r:
+                                seen_r.add(p['id'])
+                                rem_ids.append(p['id'])
+                                if len(rem_ids) >= max_probe:
+                                    break
+                    if rem_ids:
+                        req = urllib.request.Request(
+                            f'{HOME_API}/api/home/photos/prefetch',
+                            data=json.dumps({'ids': rem_ids, 'wait_first': False}).encode('utf-8'),
+                            headers={'Content-Type': 'application/json', 'Host': '127.0.0.1:8095'},
+                            method='POST',
+                        )
+                        with contextlib.suppress(Exception):
+                            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=3.0).close()
+            except _ts_photos.PhotoError as pe:
+                early_err.append((pe.message, pe.status))
+            except Exception as exc:
+                early_err.append((str(exc) or 'NAS 同步启动失败', 502))
+            finally:
+                started_ev.set()
+
+        threading.Thread(target=_run, name='adm-nas-photo-sync', daemon=True).start()
+        await loop.run_in_executor(None, lambda: started_ev.wait(2.0))
+        st_now = _ts_photos.get_sync_status(HOME_STATE)
+        if early_err and not st_now.get('running'):
+            msg_e, code_e = early_err[0]
+            if code_e == 409:
+                return jok(sync_status=st_now, message='NAS 正在同步中')
+            if code_e == 401:
+                code_e = 400
+            raise ApiError(msg_e, code_e if 400 <= code_e < 600 else 400)
+        if st_now.get('ok') is False and not st_now.get('running'):
+            raise ApiError(str(st_now.get('message') or 'NAS 同步启动失败'), 400)
+        return jok(sync_status=st_now, message='已开始同步 NAS 照片')
+
+    async def nas_status_photos_ep(self, _request):
+        if _ts_photos is None:
+            raise ApiError('电子相框模块未安装', 500)
+        loop = asyncio.get_running_loop()
+        if hasattr(_ts_photos, 'get_nas_poll_state'):
+            snap = await loop.run_in_executor(None, lambda: _ts_photos.get_nas_poll_state(HOME_STATE))
+        else:
+            snap = await loop.run_in_executor(None, lambda: _ts_photos.list_library(HOME_STATE, redact_nas=True))
+        return jok(plugin_enabled=_photos_plugin_enabled(), sync_status=snap['sync_status'], nas=snap['nas'], storage=snap['storage'], rev=snap['rev'])
+
+    async def post_components_check(self, request):
+        if _ts_ota is None:
+            raise ApiError('系统运维模块未安装', 500)
+        data = await json_body(request, 4096)
+        raw_req: dict[str, object] = {'action': 'components-check'}
+        if isinstance(data.get('proxy_url'), str) and data['proxy_url'].strip():
+            raw_req['proxy_url'] = data['proxy_url'].strip()
+        payload, err = _ts_ota.validate_ota_payload(raw_req)
+        if err or payload is None:
+            raise ApiError(err or '无效组件更新检查请求', 400)
+        _res, resp = await self._ota_aux_call(payload, timeout=35.0)
+        return resp
 
     # ---------- 歌曲 ----------
     def _invalidate_songs_cache(self):
@@ -5023,6 +5687,7 @@ class Admin:
                     'city': home_city,
                     'extra_cities': extra_cities,
                     'configured': bool(qw_host and (qw_set or _has_valid_qweather_jwt())),
+                    'free_fallback': True,
                 },
                 'web_search': {
                     'enabled': 'web_search' in eff_funcs,
@@ -5061,6 +5726,14 @@ class Admin:
             sec_set, sec_hint = mask_secret(sec_raw)
             study_out = {
                 'enabled': bool(study_cfg.get('enabled', False)),
+                'engine': str(study_cfg.get('engine') or 'mac') if str(study_cfg.get('engine') or '') in ('mac', 'local', 'hybrid', 'cloud_hybrid') else 'mac',
+                'hybrid_vlm_every': _int_or(study_cfg.get('hybrid_vlm_every'), 4, 0, 20),
+                'local_emotion': bool(study_cfg.get('local_emotion', True)),
+                'cloud_llm_entry': str(study_cfg.get('cloud_llm_entry') or '')[:64],
+                'cloud_llm': {'ready': False, 'active_entry': '', 'active_model': '', 'options': [], 'calls_today': 0},
+                'local_engine': {'ready': False},
+                'baseline': None,
+                'lux': None,
                 'vision_url': str(study_cfg.get('vision_url') or ''),
                 'tts_url': str(study_cfg.get('tts_url') or ''),
                 'voice': str(study_cfg.get('voice') or 'xiaohe'),
@@ -5155,6 +5828,14 @@ class Admin:
                     'name': 'ThinkSmart',
                     'devices': [],
                 },
+                'airplay': bool(ccfg.get('airplay', True)),
+                'airplay_detail': {
+                    'available': True,
+                    'enabled': bool(ccfg.get('airplay', True)),
+                    'mirroring': False,
+                    'streaming': False,
+                    'name': 'ThinkSmart',
+                },
                 'alarms_detail': {
                     'items': [],
                     'missed_count': 0,
@@ -5201,7 +5882,8 @@ class Admin:
                 'llm_ok': llm_ok,
                 'tts_label': tts_map.get(sel_tts, sel_tts),
                 'asr_label': asr_map.get(sel_asr, sel_asr),
-                'weather_ok': apis_out['qweather']['configured'],
+                'weather_ok': bool(apis_out['qweather']['configured'] or apis_out['qweather'].get('free_fallback')),
+                'qweather_configured': apis_out['qweather']['configured'],
                 'weather_city': home_city,
                 'search_count': sum(1 for x in (ws_k_set, mt_set, am_set) if x),
                 'failover_ok': bool(failover_out['doubao']['configured'] or failover_out['deepseek']['configured']),
@@ -5242,8 +5924,9 @@ class Admin:
             {'id': 'stream', 'name': '山涧溪流'},
             {'id': 'fireplace', 'name': '壁炉柴火'},
             {'id': 'singing_bowl', 'name': '禅意颂钵'},
-            {'id': 'pink_noise', 'name': '粉红噪音'},
             {'id': 'white_noise', 'name': '柔和白噪音'},
+            {'id': 'pink_noise', 'name': '粉红噪音'},
+            {'id': 'brown_noise', 'name': '低沉褐噪音'},
         ]
         _def_nas_names = {'subsonic': 'NAS音乐', 'fnmusic': '飞牛音乐', 'smb': 'SMB共享'}
 
@@ -5491,6 +6174,22 @@ class Admin:
                                             }
                                         elif isinstance(cj.get('bluetooth'), bool):
                                             snap['device']['bluetooth'] = cj['bluetooth']
+                                        if isinstance(cj.get('airplay'), dict):
+                                            ap_o = cj['airplay']
+                                            ap_en_live = bool(ap_o.get('enabled', True))
+                                            snap['device']['airplay'] = ap_en_live
+                                            snap['device']['airplay_detail'] = {
+                                                'available': bool(ap_o.get('available', True)),
+                                                'enabled': ap_en_live,
+                                                'mirroring': bool(ap_o.get('mirroring')),
+                                                'streaming': bool(ap_o.get('streaming')),
+                                                'name': str(ap_o.get('name') or 'ThinkSmart')[:40],
+                                            }
+                                            if ap_o.get('mirroring'):
+                                                snap['device']['airplay_mirroring'] = True
+                                        elif isinstance(cj.get('airplay'), bool):
+                                            snap['device']['airplay'] = cj['airplay']
+                                            snap['device']['airplay_detail']['enabled'] = cj['airplay']
                                         cu = cj.get('update')
                                         if isinstance(cu, dict) and cu.get('self_managed'):
                                             snap['device']['update']['self_managed'] = True
@@ -5559,72 +6258,117 @@ class Admin:
 
         async def _probe_study():
             got_focus_inline = False
+            probed_ok = False
             with contextlib.suppress(Exception):
-                sj = await _get_etag_json(STUDY_API + '/api/study', 32768, 0.9)
+                sj = await _get_etag_json(STUDY_API + '/api/study', 32768, 1.5)
                 if isinstance(sj, dict):
-                    if True:
-                        if isinstance(sj, dict):
-                            if 'enabled' in sj:
-                                snap['study']['enabled'] = bool(sj['enabled'])
-                            ao = sj.get('auto_off_at')
-                            snap['study']['auto_off_at'] = int(ao) if isinstance(ao, (int, float)) and ao > 0 else None
-                            if isinstance(sj.get('focus'), dict):
-                                fj_in = sj['focus']
-                                snap['study']['focus'] = {
-                                    'active': bool(fj_in.get('active') or fj_in.get('running') or fj_in.get('phase') in ('focus', 'break')),
-                                    'phase': str(fj_in.get('phase') or ''),
-                                    'remaining': max(0, int(fj_in.get('remaining') or fj_in.get('seconds_left') or 0)) if isinstance(fj_in.get('remaining') or fj_in.get('seconds_left'), (int, float)) else 0,
-                                    'minutes': _int_or(fj_in.get('minutes'), 25, 1, 180),
-                                    'break_minutes': _int_or(fj_in.get('break_minutes'), 5, 0, 60),
-                                }
-                                got_focus_inline = True
-                            if isinstance(sj.get('last'), dict):
-                                lo = sj['last']
-                                _iss_zh = {
-                                    'slouch': '趴桌驼背', 'close': '离书太近', 'tilt': '歪头侧身',
-                                    'phone': '看手机', 'playing': '走神玩耍', 'eyes': '揉眼犯困', 'focus': '东张西望',
-                                }
-                                def _fmt_iss_tok(v):
-                                    s = str(v or '').strip()
-                                    if not s or s.lower() in ('none', 'good', 'ok'):
-                                        return ''
-                                    return _iss_zh.get(s.lower(), s)
-                                raw_iss = _fmt_iss_tok(lo.get('issue'))
-                                if not raw_iss:
-                                    rem_v = lo.get('reminded')
-                                    if isinstance(rem_v, str) and rem_v.strip():
-                                        raw_iss = _fmt_iss_tok(rem_v)
-                                    elif isinstance(rem_v, list) and rem_v:
-                                        raw_iss = '、'.join(filter(None, (_fmt_iss_tok(x) for x in rem_v)))
-                                    elif isinstance(lo.get('issues'), list) and lo['issues']:
-                                        raw_iss = '、'.join(filter(None, (_fmt_iss_tok(x) for x in lo['issues'])))
-                                raw_at = lo.get('ts') if isinstance(lo.get('ts'), (int, float)) else lo.get('at')
-                                snap['study']['last'] = {
-                                    'ts': int(raw_at) if isinstance(raw_at, (int, float)) else 0,
-                                    'present': bool(lo['present']) if 'present' in lo and lo.get('present') is not None else None,
-                                    'posture': str(lo.get('posture') or '')[:24],
-                                    'issue': str(raw_iss or '')[:60],
-                                    'spoken': bool(lo.get('spoken') or lo.get('reminded')),
-                                    'error': str(lo.get('error') or lo.get('skip') or '')[:80],
-                                    'note': str(lo.get('note') or '')[:80],
-                                }
-                            if isinstance(sj.get('today'), dict):
-                                td = sj['today']
-                                rem_v = td.get('reminders')
-                                if isinstance(rem_v, dict):
-                                    rem_cnt = sum(_int_or(v, 0, 0, 9999) for v in rem_v.values())
-                                elif isinstance(rem_v, list):
-                                    rem_cnt = len(rem_v)
-                                else:
-                                    rem_cnt = _int_or(td.get('reminders_count'), 0, 0, 9999)
-                                foc = td.get('focus') if isinstance(td.get('focus'), dict) else {}
-                                snap['study']['today'] = {
-                                    'checks': _int_or(td.get('checks'), 0, 0, 99999),
-                                    'present': _int_or(td.get('present'), 0, 0, 99999),
-                                    'reminders_count': rem_cnt,
-                                    'focus_sessions': _int_or(foc.get('sessions', td.get('focus_sessions')), 0, 0, 999),
-                                    'focus_minutes': _int_or(foc.get('minutes', td.get('focus_minutes')), 0, 0, 9999),
-                                }
+                    probed_ok = True
+                    if 'enabled' in sj:
+                        snap['study']['enabled'] = bool(sj['enabled'])
+                    if isinstance(sj.get('engine'), str) and sj['engine'] in ('mac', 'local', 'hybrid', 'cloud_hybrid'):
+                        snap['study']['engine'] = sj['engine']
+                    if type(sj.get('hybrid_vlm_every')) is int:
+                        snap['study']['hybrid_vlm_every'] = max(0, min(20, sj['hybrid_vlm_every']))
+                    if isinstance(sj.get('local_emotion'), bool):
+                        snap['study']['local_emotion'] = sj['local_emotion']
+                    if isinstance(sj.get('cloud_llm_entry'), str):
+                        snap['study']['cloud_llm_entry'] = sj['cloud_llm_entry'][:64]
+                    if isinstance(sj.get('cloud_llm'), dict):
+                        snap['study']['cloud_llm'] = sj['cloud_llm']
+                    if isinstance(sj.get('local_engine'), dict):
+                        snap['study']['local_engine'] = sj['local_engine']
+                    if 'baseline' in sj:
+                        snap['study']['baseline'] = sj['baseline'] if isinstance(sj.get('baseline'), dict) else None
+                    if type(sj.get('lux')) in (int, float):
+                        snap['study']['lux'] = round(float(sj['lux']), 2)
+                    ao = sj.get('auto_off_at')
+                    snap['study']['auto_off_at'] = int(ao) if isinstance(ao, (int, float)) and ao > 0 else None
+                    if isinstance(sj.get('focus'), dict):
+                        fj_in = sj['focus']
+                        snap['study']['focus'] = {
+                            'active': bool(fj_in.get('active') or fj_in.get('running') or fj_in.get('phase') in ('focus', 'break')),
+                            'phase': str(fj_in.get('phase') or ''),
+                            'remaining': max(0, int(fj_in.get('remaining') or fj_in.get('seconds_left') or 0)) if isinstance(fj_in.get('remaining') or fj_in.get('seconds_left'), (int, float)) else 0,
+                            'minutes': _int_or(fj_in.get('minutes'), 25, 1, 180),
+                            'break_minutes': _int_or(fj_in.get('break_minutes'), 5, 0, 60),
+                        }
+                        got_focus_inline = True
+                    if isinstance(sj.get('last'), dict):
+                        lo = sj['last']
+                        _iss_zh = {
+                            'slouch': '弯腰驼背', 'lying': '趴在桌上', 'close': '离书太近', 'eyes': '离书太近',
+                            'tilt': '歪头侧身', 'tilted': '歪头侧身', 'posture': '坐姿不正',
+                            'sleep': '犯困打盹', 'sleeping': '犯困打盹',
+                            'phone': '看手机', 'playing': '走神玩耍', 'focus': '东张西望',
+                        }
+                        def _fmt_iss_tok(v):
+                            s = str(v or '').strip()
+                            if not s or s.lower() in ('none', 'good', 'ok'):
+                                return ''
+                            return _iss_zh.get(s.lower(), s)
+                        raw_iss = _fmt_iss_tok(lo.get('issue'))
+                        if not raw_iss:
+                            rem_v = lo.get('reminded')
+                            if isinstance(rem_v, str) and rem_v.strip():
+                                raw_iss = _fmt_iss_tok(rem_v)
+                            elif isinstance(rem_v, list) and rem_v:
+                                raw_iss = '、'.join(filter(None, (_fmt_iss_tok(x) for x in rem_v)))
+                            elif isinstance(lo.get('issues'), list) and lo['issues']:
+                                raw_iss = '、'.join(filter(None, (_fmt_iss_tok(x) for x in lo['issues'])))
+                        raw_at = lo.get('ts') if isinstance(lo.get('ts'), (int, float)) else lo.get('at')
+                        snap['study']['last'] = {
+                            'ts': int(raw_at) if isinstance(raw_at, (int, float)) else 0,
+                            'present': bool(lo['present']) if 'present' in lo and lo.get('present') is not None else None,
+                            'posture': str(lo.get('posture') or '')[:24],
+                            'issue': str(raw_iss or '')[:60],
+                            'spoken': bool(lo.get('spoken') or lo.get('reminded')),
+                            'error': str(lo.get('error') or lo.get('skip') or '')[:80],
+                            'note': str(lo.get('note') or '')[:80],
+                            'engine_used': str(lo.get('engine_used') or '')[:24],
+                            'emotion_cn': str(lo.get('emotion_cn') or '')[:16],
+                            'cloud_model': str(lo.get('cloud_model') or '')[:48],
+                        }
+                    if isinstance(sj.get('today'), dict):
+                        td = sj['today']
+                        rem_v = td.get('reminders')
+                        if isinstance(rem_v, dict):
+                            rem_cnt = sum(_int_or(v, 0, 0, 9999) for v in rem_v.values())
+                        elif isinstance(rem_v, list):
+                            rem_cnt = len(rem_v)
+                        else:
+                            rem_cnt = _int_or(td.get('reminders_count'), 0, 0, 9999)
+                        foc = td.get('focus') if isinstance(td.get('focus'), dict) else {}
+                        snap['study']['today'] = {
+                            'checks': _int_or(td.get('checks'), 0, 0, 99999),
+                            'present': _int_or(td.get('present'), 0, 0, 99999),
+                            'reminders_count': rem_cnt,
+                            'focus_sessions': _int_or(foc.get('sessions', td.get('focus_sessions')), 0, 0, 999),
+                            'focus_minutes': _int_or(foc.get('minutes', td.get('focus_minutes')), 0, 0, 9999),
+                        }
+            if not probed_ok:
+                # Fallback lightweight disk check aligned with thinksmart_study_local.py so transient study restart doesn't flash "未安装"
+                with contextlib.suppress(OSError):
+                    sl_root = Path(os.environ.get('STUDY_LOCAL_BASE_DIR', '/opt/thinksmart-study-local'))
+                    site_d = sl_root / 'site-packages'
+                    mdl_d = sl_root / 'models'
+                    mp_ok = (site_d / 'mediapipe').is_dir()
+                    ort_ok = (site_d / 'onnxruntime').is_dir()
+                    face_ok = (mdl_d / 'face_landmarker.task').is_file()
+                    pose_full = (mdl_d / 'pose_landmarker_full.task').is_file()
+                    pose_ok = pose_full or (mdl_d / 'pose_landmarker_lite.task').is_file()
+                    worker_ok = Path('/usr/local/bin/thinksmart_study_worker.py').is_file()
+                    if mp_ok and face_ok and pose_ok and worker_ok:
+                        nd_ok = (mdl_d / 'nanodet-plus-m_416.onnx').is_file()
+                        enet_ok = (mdl_d / 'enet_b0_8_va_mtl.onnx').is_file()
+                        mbf_ok = (mdl_d / 'mbf_va_mtl.onnx').is_file()
+                        eff_ok = (mdl_d / 'efficientdet_lite0.tflite').is_file()
+                        is_pro = bool(pose_full and nd_ok and enet_ok and ort_ok)
+                        snap['study']['local_engine'] = {
+                            'ready': True,
+                            'profile': 'pro' if is_pro else 'standard',
+                            'object_ready': bool((nd_ok and ort_ok) or (eff_ok and mp_ok)),
+                            'emotion_ready': bool((enet_ok or mbf_ok) and ort_ok),
+                        }
             if not got_focus_inline:
                 with contextlib.suppress(Exception):
                     async with self.sess.get(STUDY_API + '/api/study/focus', timeout=aiohttp.ClientTimeout(total=0.9)) as rf:
@@ -5664,7 +6408,8 @@ class Admin:
                                 snap['device']['shutter_closed'] = bool(ij['shutter_closed'])
                             if snap['device']['mic_on'] is None and 'hw_mic_muted' in ij:
                                 snap['device']['mic_on'] = not bool(ij['hw_mic_muted'])
-                            snap['device']['airplay_mirroring'] = bool(ij.get('mirroring'))
+                            if ij.get('mirroring'):
+                                snap['device']['airplay_mirroring'] = True
                             snap['device']['intercom_in_call'] = bool(ij.get('in_call'))
                             snap['device']['intercom_viewers'] = _int_or(ij.get('viewers'), 0, 0, 99)
                             snap['device']['intercom_listeners'] = _int_or(ij.get('listeners'), 0, 0, 99)
@@ -5694,7 +6439,10 @@ class Admin:
 
     async def _probe_client_idle(self) -> bool:
         with contextlib.suppress(Exception):
-            async with self.sess.get(CLIENT_API + '/events?once=1&brief=1', timeout=aiohttp.ClientTimeout(total=1.0, sock_read=0.6)) as r:
+            async with self.sess.get(
+                CLIENT_API + '/events?once=1&brief=1',
+                timeout=aiohttp.ClientTimeout(total=2.5, sock_connect=1.5, sock_read=2.0),
+            ) as r:
                 if r.status == 200:
                     while True:
                         line = await r.content.readline()
@@ -7040,10 +7788,17 @@ class Admin:
                     old_ids = hcfg.get('city_ids') if isinstance(hcfg.get('city_ids'), dict) else {}
                     kept_names = {city, *hcfg['extra_cities']}
                     prev_names = {prev_city, *prev_extras}
+                    # Prune cross-provider city_ids whenever QWeather is enabled or cleared
+                    _, next_merged = load_hub_configs()
+                    next_gw = (next_merged.get('plugins') or {}).get('get_weather') or {}
+                    next_qw_h = normalize_qweather_host(clean_text_val(next_gw.get('api_host')))
+                    next_qw_k = '' if is_placeholder_secret(next_gw.get('api_key')) else str(next_gw.get('api_key') or '').strip()
+                    next_qw_ok = bool(next_qw_h and (next_qw_k or _has_valid_qweather_jwt()))
                     if old_ids:
                         cleaned_ids = {
                             k: v for k, v in old_ids.items()
                             if k in kept_names and k in prev_names
+                            and (not str(v).startswith('OM') if next_qw_ok else str(v).startswith('OM'))
                         }
                         if cleaned_ids:
                             hcfg['city_ids'] = cleaned_ids
@@ -7063,10 +7818,11 @@ class Admin:
 
         await asyncio.get_running_loop().run_in_executor(None, _write)
         with contextlib.suppress(Exception):
-            async with self.sess.get(
-                HOME_API + '/api/home/weather/detail?force=1',
+            async with self.sess.post(
+                HOME_API + '/api/home/weather/invalidate',
+                json={},
                 headers={'Host': urllib.parse.urlsplit(HOME_API).netloc or '127.0.0.1:8095'},
-                timeout=aiohttp.ClientTimeout(total=4),
+                timeout=aiohttp.ClientTimeout(total=3),
             ) as resp:
                 await resp.read()
         note = await self._notify_hub_reload(['Intent'])
@@ -7103,16 +7859,21 @@ class Admin:
                     raw_c = await read_resp_bounded(r, 65536)
                     if r.status == 409:
                         raise ApiError('大屏已有一次检测正在进行中，请稍候几秒再试', 409)
-                    rj = json.loads(raw_c.decode('utf-8', errors='replace')) if raw_c else {}
-                    if r.status != 200 or (isinstance(rj, dict) and rj.get('ok') is False):
-                        raise ApiError(str((rj or {}).get('error') or f'立即检测返回 HTTP {r.status}'), 502)
+                    try:
+                        rj = json.loads(raw_c.decode('utf-8', errors='replace')) if raw_c else {}
+                    except ValueError:
+                        rj = {}
+                    if r.status != 200 or not isinstance(rj, dict) or rj.get('ok') is False:
+                        raise ApiError(str((rj if isinstance(rj, dict) else {}).get('error') or f'立即检测返回 HTTP {r.status}'), 502)
             except ApiError:
                 raise
             except Exception as e:
                 raise ApiError(fmt_net_err(e, '学习陪伴服务'), 502)
             _iss_zh_c = {
-                'good': '坐姿端正', 'ok': '坐姿端正', 'slouch': '趴桌驼背', 'close': '离书太近',
-                'tilt': '歪头侧身', 'phone': '看手机', 'playing': '走神玩耍', 'eyes': '揉眼犯困', 'focus': '东张西望',
+                'good': '坐姿端正', 'ok': '坐姿端正', 'slouch': '弯腰驼背', 'lying': '趴在桌上',
+                'close': '离书太近', 'eyes': '离书太近', 'tilt': '歪头侧身', 'tilted': '歪头侧身',
+                'posture': '坐姿不正', 'sleep': '犯困打盹', 'sleeping': '犯困打盹',
+                'phone': '看手机', 'playing': '走神玩耍', 'focus': '东张西望', 'unknown': '画面不清',
             }
             raw_post = str(rj.get('posture') or '').strip()
             st_lbl = str(
@@ -7124,10 +7885,62 @@ class Admin:
                 rem_s = '、'.join(_iss_zh_c.get(str(x).strip().lower(), str(x).strip()) for x in raw_rem if str(x or '').strip() and str(x).strip().lower() not in ('none', 'good', 'ok'))[:60]
             else:
                 rem_s = _iss_zh_c.get(str(raw_rem).strip().lower(), str(raw_rem).strip())[:60]
+            _eng_zh_c = {
+                'local': '本机离线', 'hybrid': '本机+Mac增强', 'cloud_hybrid': '本机+云端大模型',
+                'cloud_llm': '云端大模型', 'local_fallback': '本机兜底', 'mac': 'Mac大模型',
+            }
+            eng_tag = _eng_zh_c.get(str(rj.get('engine_used') or '').strip(), '')
+            mdl_tag = str(rj.get('cloud_model') or '').strip()
+            emo_tag = str(rj.get('emotion_cn') or '').strip()
+            fat_tag = '略显疲惫' if rj.get('fatigue') else ''
+            ms_val = rj.get('ms')
+            extra_bits = [b for b in (
+                f'{eng_tag}({mdl_tag})' if (eng_tag and mdl_tag) else eng_tag,
+                fat_tag or (f'情绪:{emo_tag}' if emo_tag else ''),
+                f'{int(ms_val)}ms' if isinstance(ms_val, (int, float)) and ms_val > 0 else '',
+            ) if b]
             return jok(
                 check_res=rj,
-                note=f"单次抓拍检测完成（状态：{st_lbl}" + (f" · {rem_s}" if rem_s and rem_s != st_lbl else '') + '）',
+                note=f"单次抓拍检测完成（状态：{st_lbl}"
+                + (f" · {rem_s}" if rem_s and rem_s != st_lbl else '')
+                + (f" · {' / '.join(extra_bits)}" if extra_bits else '')
+                + '）',
             )
+
+        if d.get('action') in ('calibrate_study', 'clear_baseline'):
+            is_clr = d.get('action') == 'clear_baseline'
+            try:
+                async with self.sess.post(
+                    STUDY_API + '/api/study/calibrate',
+                    json={'clear': True} if is_clr else {},
+                    timeout=aiohttp.ClientTimeout(total=55, sock_connect=2),
+                ) as r:
+                    raw_cal = await read_resp_bounded(r, 32768)
+                    if r.status == 409:
+                        raise ApiError('大屏已有检测正在进行，请稍候几秒再试', 409)
+                    try:
+                        rj = json.loads(raw_cal.decode('utf-8', errors='replace')) if raw_cal else {}
+                    except ValueError:
+                        rj = {}
+                    if r.status != 200 or not isinstance(rj, dict) or rj.get('ok') is False:
+                        raise ApiError(str((rj if isinstance(rj, dict) else {}).get('error') or f'坐姿校准返回 HTTP {r.status}'), 400 if r.status == 400 else 502)
+            except ApiError:
+                raise
+            except Exception as e:
+                raise ApiError(fmt_net_err(e, '学习陪伴服务'), 502)
+            b = rj.get('baseline') if isinstance(rj.get('baseline'), dict) else None
+            if is_clr:
+                note_c = '已清除个性化坐姿基线，恢复通用标准阈值'
+            else:
+                b_bits = []
+                if b and b.get('dist_cm') is not None:
+                    b_bits.append(f"眼距 {b['dist_cm']}cm")
+                if b and b.get('yaw') is not None:
+                    b_bits.append(f"基准偏角 {b['yaw']}°")
+                if b and b.get('nose_shoulder') is not None:
+                    b_bits.append(f"鼻肩比 {b['nose_shoulder']}")
+                note_c = '标准坐姿校准完成' + (f"（{' · '.join(b_bits)}）" if b_bits else '')
+            return jok(baseline=b, note=note_c, **(await self._full_settings()))
 
         if d.get('action') in ('focus_start', 'focus_stop'):
             is_st = d.get('action') == 'focus_start'
@@ -7152,6 +7965,12 @@ class Admin:
             f_note = f"已开启大屏番茄专注（{f_body['minutes']} 分钟专注 + {f_body['break_minutes']} 分钟休息）" if is_st else '已结束大屏番茄专注计时'
             return jok(note=f_note, **(await self._full_settings()))
 
+        eng_raw = str(d.get('engine') or '').strip().lower()
+        engine = eng_raw if eng_raw in ('mac', 'local', 'hybrid', 'cloud_hybrid') else ''
+        raw_cl = str(d.get('cloud_llm_entry') or '').strip()[:64]
+        if any(ord(ch) < 32 for ch in raw_cl):
+            raise ApiError('云端模型条目名称包含非法控制字符')
+        cloud_llm_entry = raw_cl
         v_url = check_safe_url(d.get('vision_url', ''), '学习视觉接口地址', allow_empty=True)
         t_url = check_safe_url(d.get('tts_url', ''), '学习陪伴语音地址', allow_empty=True)
         voice = str(d.get('voice') or 'xiaohe').strip()[:64] or 'xiaohe'
@@ -7162,8 +7981,10 @@ class Admin:
             min_gap = max(30, min(1800, int(d.get('min_gap', 75))))
             burst_frames = max(1, min(4, int(d.get('burst_frames', 3))))
             burst_gap = _clamp_burst_gap(d.get('burst_gap', 2.5))
+            hybrid_vlm_every = max(0, min(20, int(d.get('hybrid_vlm_every', 4))))
         except (TypeError, ValueError):
             raise ApiError('时间间隔与连拍参数必须是数字')
+        local_emotion = bool(d.get('local_emotion', True))
         sec_raw = str(d.get('secret') or '').strip()
         sec_in = '' if _is_masked_or_placeholder_secret(sec_raw) else sec_raw
         if sec_in and not re.fullmatch(r'[0-9a-fA-F]{64}', sec_in):
@@ -7176,7 +7997,12 @@ class Admin:
             'min_gap': min_gap,
             'burst_frames': burst_frames,
             'burst_gap': burst_gap,
+            'hybrid_vlm_every': hybrid_vlm_every,
+            'local_emotion': local_emotion,
+            'cloud_llm_entry': cloud_llm_entry,
         }
+        if engine:
+            study_num_patch['engine'] = engine
         study_patch = {
             'vision_url': v_url,
             'tts_url': t_url,
@@ -7357,6 +8183,15 @@ class Admin:
                 **(await self._full_settings()),
             )
 
+        if isinstance(d.get('qweather_jwt'), dict):
+            with contextlib.suppress(Exception):
+                async with self.sess.post(
+                    HOME_API + '/api/home/weather/invalidate',
+                    json={},
+                    headers={'Host': urllib.parse.urlsplit(HOME_API).netloc or '127.0.0.1:8095'},
+                    timeout=aiohttp.ClientTimeout(total=3),
+                ) as resp:
+                    await resp.read()
         snap = await self._full_settings()
         ok_flag = bool(rj.get('ok'))
         note_s = str(rj.get('note') or ('配置已更新' if ok_flag else '部分线路实测未通过，请查看详情'))[:140]
@@ -7949,6 +8784,8 @@ class Admin:
                 parts_n.append(f'清理旧同步备份 {rm_bks} 份')
             if removed_files > 0:
                 parts_n.append(f'过期临时文件 {removed_files} 个')
+            if int(maint_res.get('removed_apt_cache') or 0) > 0:
+                parts_n.append('清理 apt 安装与索引缓存')
             if maint_res.get('journal_vacuumed'):
                 parts_n.append('压缩系统日志')
             if total_freed > 0:
@@ -8190,9 +9027,12 @@ class Admin:
         screen_off_val = {'enabled': bool(so_in.get('enabled', True)), 'minutes': so_min}
 
         bt_en = bool(d.get('bluetooth', True))
+        has_ap = 'airplay' in d and isinstance(d.get('airplay'), bool)
 
         prev_cc = await asyncio.get_running_loop().run_in_executor(None, read_json, CLIENT_CFG, {})
         prev_bt = bool(prev_cc.get('bluetooth', True)) if isinstance(prev_cc, dict) else True
+        prev_ap = prev_cc.get('airplay') if isinstance(prev_cc, dict) and isinstance(prev_cc.get('airplay'), bool) else None
+        ap_en = bool(d['airplay']) if has_ap else (prev_ap if isinstance(prev_ap, bool) else True)
         prev_vol = prev_cc.get('volume') if isinstance(prev_cc, dict) and isinstance(prev_cc.get('volume'), int) and not isinstance(prev_cc.get('volume'), bool) else None
 
         # 1) Push display first (:8092 requires single-key body + Origin; if monitor plugin is disabled, target :8090 directly)
@@ -8219,6 +9059,29 @@ class Admin:
                 ) as resp:
                     await resp.read()
 
+        ap_persist = has_ap
+        ap_warn = ''
+        if has_ap and (prev_ap is None or ap_en != prev_ap or d.get('force_airplay')):
+            try:
+                async with self.sess.post(
+                    CLIENT_API + '/api/airplay',
+                    json={'enabled': ap_en},
+                    timeout=aiohttp.ClientTimeout(total=18.0),
+                ) as resp:
+                    raw_ap = await read_resp_bounded(resp, 8192)
+                    aj = {}
+                    with contextlib.suppress(Exception):
+                        aj = json.loads(raw_ap.decode('utf-8'))
+                    if resp.status != 200 or (isinstance(aj, dict) and aj.get('ok') is False):
+                        ap_persist = False
+                        ap_warn = str((aj.get('error') if isinstance(aj, dict) else '') or f'HTTP {resp.status}')[:80]
+            except (asyncio.TimeoutError, TimeoutError):
+                ap_persist = False
+                ap_warn = '切换超时，请稍后重试'
+            except Exception:
+                # Offline local-config mode: allow persisting preference for next startup
+                pass
+
         # 3) Persist after HTTP handlers finish so offline mode & mock tests stay consistent without file races
         def _write():
             with self.cfg_lock:
@@ -8228,6 +9091,8 @@ class Admin:
                     'screen_off': screen_off_val,
                     'bluetooth': bt_en,
                 }
+                if ap_persist:
+                    patch['airplay'] = ap_en
                 if not auto_b:
                     patch['brightness'] = b_lvl
                 write_client_cfg_patch(patch)
@@ -8238,7 +9103,12 @@ class Admin:
             snap['device']['auto_brightness'] = bool(ack_disp.get('auto', auto_b))
             if not snap['device']['auto_brightness'] and isinstance(ack_disp.get('level'), (int, float)):
                 snap['device']['brightness'] = max(0, min(100, int(ack_disp['level'])))
-        note_s = f'大屏显示与音量已生效（自动亮度：{disp_warn}）' if disp_warn else '大屏显示与音量设置已实时生效'
+        warns = []
+        if disp_warn:
+            warns.append(f'自动亮度：{disp_warn}')
+        if ap_warn:
+            warns.append(f'AirPlay：{ap_warn}')
+        note_s = f'大屏显示与音量已保存（{"；".join(warns)}）' if warns else '大屏显示与音量设置已实时生效'
         log.info('settings/device updated: auto=%s level=%s vol=%s bt=%s', auto_b, b_lvl, vol, bt_en)
         return jok(note=note_s, **snap)
 
@@ -8491,7 +9361,8 @@ class Admin:
         if kind == 'qweather':
             gw = (merged.get('plugins') or {}).get('get_weather') or {}
             saved_h = normalize_qweather_host(clean_text_val(gw.get('api_host')))
-            host = normalize_qweather_host(d.get('api_host') or saved_h)
+            raw_h = d['api_host'] if 'api_host' in d else saved_h
+            host = normalize_qweather_host(raw_h)
             if not host:
                 raise ApiError('请填写和风天气 API Host')
             typed_key = str(d.get('api_key') or '').strip()
@@ -8582,6 +9453,7 @@ class Admin:
             loc_hit = None
             last_om_err = None
             for cand_p in prx_list:
+                got_200 = False
                 for qc in q_cands:
                     try:
                         async with self.sess.get(
@@ -8594,6 +9466,8 @@ class Admin:
                             if rg.status != 200:
                                 last_om_err = ApiError(f'地理编码返回 HTTP {rg.status}', 502)
                                 continue
+                            got_200 = True
+                            last_om_err = None
                             gj = json.loads((await read_resp_bounded(rg, 131072)).decode('utf-8', errors='replace'))
                             res_l = gj.get('results') if isinstance(gj, dict) and isinstance(gj.get('results'), list) else []
                             if res_l and isinstance(res_l[0], dict):
@@ -8601,7 +9475,7 @@ class Admin:
                                 break
                     except Exception as ex_g:
                         last_om_err = ex_g
-                if loc_hit:
+                if loc_hit or got_200:
                     break
             if not loc_hit:
                 if isinstance(last_om_err, ApiError):
@@ -8635,7 +9509,8 @@ class Admin:
                     w_desc = _WMO_WEATHER_ZH.get(_int_or(cur_w.get('weather_code'), -1, -1, 99), '实时天气')
                     temp_v = cur_w.get('temperature_2m', '')
                     hum_v = cur_w.get('relative_humidity_2m', '')
-                    return jok(ms=ms, message=f"语音免 Key 天气可用 · {loc_nm}：{w_desc} {temp_v}°C · 湿度 {hum_v}%（{ms} ms）")
+                    prx_tag = ' · 经本机代理' if used_prx else ''
+                    return jok(ms=ms, message=f"免 Key 天气可用（大屏与语音通用{prx_tag}）· {loc_nm}：{w_desc} {temp_v}°C · 湿度 {hum_v}%（{ms} ms）")
             except ApiError:
                 raise
             except Exception as e:
@@ -8982,6 +9857,39 @@ class Admin:
             except Exception as e:
                 raise ApiError(fmt_net_err(e, '学习视觉网关'), 502)
 
+        if kind == 'study_cloud_vision':
+            entry_ov = str(d.get('cloud_llm_entry') or '').strip()[:64]
+            if any(ord(ch) < 32 for ch in entry_ov):
+                raise ApiError('云端模型条目名称包含非法控制字符')
+            try:
+                async with self.sess.post(
+                    STUDY_API + '/api/study/test-cloud',
+                    json={'cloud_llm_entry': entry_ov},
+                    timeout=aiohttp.ClientTimeout(total=30, sock_connect=2),
+                ) as r:
+                    raw = await read_resp_bounded(r, 32768)
+                    try:
+                        rj = json.loads(raw.decode('utf-8', errors='replace')) if raw else {}
+                    except ValueError:
+                        rj = {}
+                    if r.status == 409:
+                        raise ApiError(str((rj if isinstance(rj, dict) else {}).get('error') or '云端看图测试正在进行中，请稍候'), 409)
+                    if r.status != 200 or not isinstance(rj, dict) or not rj.get('ok'):
+                        err_msg = str((rj if isinstance(rj, dict) else {}).get('error') or f'云端看图测试返回 HTTP {r.status}')
+                        raise ApiError(err_msg, 400 if r.status == 400 else 502)
+            except ApiError:
+                raise
+            except Exception as e:
+                raise ApiError(fmt_net_err(e, '学习陪伴服务'), 502)
+            c_ms = int(rj.get('ms') or 0)
+            c_mdl = str(rj.get('model') or '')[:48]
+            c_tok = int(rj.get('tokens') or 0)
+            c_rep = str(rj.get('reply') or '').strip()[:60]
+            tok_part = f' · {c_tok} tok' if c_tok > 0 else ''
+            rep_part = f'：{c_rep}' if c_rep else ''
+            return jok(ms=c_ms, model=c_mdl, tokens=c_tok,
+                       message=f'云端看图通过（{c_mdl} · {c_ms} ms{tok_part}）{rep_part}')
+
         if kind == 'tts_preview':
             txt = re.sub(r'\s+', ' ', str(d.get('text') or '你好，我是家里的小智语音助手，现在声音正常。')).strip()[:120]
             if not txt:
@@ -9243,17 +10151,18 @@ class Admin:
 BACKUP_FORMAT = 'thinksmart-backup-v1'
 MAX_BACKUP_IMPORT_BYTES = 32 * 1024 * 1024
 MAX_BACKUP_UNPACK_BYTES = 64 * 1024 * 1024
-MAX_BACKUP_MEMBERS = 64
+MAX_BACKUP_MEMBERS = 96
 MAX_BACKUP_DB_BYTES = 16 * 1024 * 1024
 _SANITIZE_KEYS = frozenset({
     'api_key', 'access_token', 'refresh_token', 'secret_key', 'personal_access_token', 'token',
-    'password_hash', 'auth_key', 'authorization', 'qweather_key', 'jwt', 'secret',
+    'password_hash', 'auth_key', 'authorization', 'auth_header_value', 'qweather_key', 'jwt', 'secret',
     'metaso_key', 'amap_key', 'app_id', 'appid', 'api_secret',
     'cookie', 'cookies', 'cookies_str', 'uin', 'user_profile', 'userid', 'nickname', 'avatarurl',
     'musickey', 'pskey', 'p_skey', 'qm_keyst',
     'psrf_qqrefresh_token', 'psrf_qqopenid', 'x-api-key',
     'mobile_entry_url', 'vps_url', 'wan_url', 'nezha_host',
 })
+_BACKUP_MUSE_HOST_KEY_ARC_RE = re.compile(r'^client/muse_ops_keys/host_([a-zA-Z0-9][a-zA-Z0-9._-]{0,31})\.key$')
 _BACKUP_URL_CREDS_RE = re.compile(r'((?:https?|wss?)://)[^/\s@]+@([^\s/\'"<>)\]]+)', re.I)
 
 
@@ -9402,6 +10311,14 @@ def _backup_specs() -> list[dict]:
          'src': CLIENT_ALARMS_PATH, 'target': CLIENT_ALARMS_PATH, 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('sanitized', 'full')},
         {'arc': 'client/muse_policy.json', 'module': 'client', 'label': 'Muse 权限与主动汇报策略',
          'src': CLIENT_CFG.parent / 'muse_policy.json', 'target': CLIENT_CFG.parent / 'muse_policy.json', 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('sanitized', 'full')},
+        {'arc': 'client/muse_ops.json', 'module': 'client', 'label': 'Muse 运维 SSH 与局域网白名单',
+         'src': CLIENT_CFG.parent / 'muse_ops.json', 'target': CLIENT_CFG.parent / 'muse_ops.json', 'mode': 0o600, 'kind': 'json_sanitized', 'scopes': ('sanitized',)},
+        {'arc': 'client/muse_ops.json', 'module': 'client', 'label': 'Muse 运维 SSH 与局域网白名单',
+         'src': CLIENT_CFG.parent / 'muse_ops.json', 'target': CLIENT_CFG.parent / 'muse_ops.json', 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('full',)},
+        {'arc': 'client/muse_ops_keys/default_ed25519', 'module': 'client', 'label': 'Muse 本机专属 SSH 私钥',
+         'src': CLIENT_CFG.parent / 'muse_ops_keys' / 'default_ed25519', 'target': CLIENT_CFG.parent / 'muse_ops_keys' / 'default_ed25519', 'mode': 0o600, 'kind': 'raw', 'scopes': ('full',)},
+        {'arc': 'client/muse_ops_keys/default_ed25519.pub', 'module': 'client', 'label': 'Muse 本机专属 SSH 公钥',
+         'src': CLIENT_CFG.parent / 'muse_ops_keys' / 'default_ed25519.pub', 'target': CLIENT_CFG.parent / 'muse_ops_keys' / 'default_ed25519.pub', 'mode': 0o644, 'kind': 'raw', 'scopes': ('full',)},
         {'arc': 'home/config.json', 'module': 'home', 'label': '主页与城市设置',
          'src': HOME_STATE / 'config.json', 'target': HOME_STATE / 'config.json', 'mode': 0o600, 'kind': 'json_sanitized', 'scopes': ('sanitized',)},
         {'arc': 'home/config.json', 'module': 'home', 'label': '主页与城市设置',
@@ -9410,6 +10327,8 @@ def _backup_specs() -> list[dict]:
          'src': HOME_STATE / 'countdowns.json', 'target': HOME_STATE / 'countdowns.json', 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('sanitized', 'full')},
         {'arc': 'home/worldclock.json', 'module': 'home', 'label': '世界时钟城市列表',
          'src': HOME_STATE / 'worldclock.json', 'target': HOME_STATE / 'worldclock.json', 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('sanitized', 'full')},
+        {'arc': 'home/tide.json', 'module': 'home', 'label': '潮汐收藏站点',
+         'src': HOME_STATE / 'tide.json', 'target': HOME_STATE / 'tide.json', 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('sanitized', 'full')},
         {'arc': 'home/holidays_extra.json', 'module': 'home', 'label': '自定义节假日调休表',
          'src': HOME_STATE / 'holidays_extra.json', 'target': HOME_STATE / 'holidays_extra.json', 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('sanitized', 'full')},
         {'arc': 'qqmusic/config.json', 'module': 'qqmusic', 'label': 'QQ 音乐偏好',
@@ -9469,6 +10388,16 @@ def _backup_specs() -> list[dict]:
         {'arc': 'monitor/traffic_ledger.json', 'module': 'monitor', 'label': '月流量统计账本',
          'src': MONITOR_STATE / 'traffic_ledger.json', 'target': MONITOR_STATE / 'traffic_ledger.json', 'mode': 0o600, 'kind': 'json_raw', 'scopes': ('full',)},
     ]
+    ops_kdir = CLIENT_CFG.parent / 'muse_ops_keys'
+    if ops_kdir.is_dir() and not ops_kdir.is_symlink():
+        with contextlib.suppress(OSError):
+            for kp in sorted(ops_kdir.glob('host_*.key'))[:16]:
+                arc_k = f'client/muse_ops_keys/{kp.name}'
+                if _BACKUP_MUSE_HOST_KEY_ARC_RE.fullmatch(arc_k) and _safe_is_regular(kp):
+                    specs.append({
+                        'arc': arc_k, 'module': 'client', 'label': f'Muse SSH 主机独立私钥 ({kp.stem})',
+                        'src': kp, 'target': kp, 'mode': 0o600, 'kind': 'raw', 'scopes': ('full',),
+                    })
     return specs
 
 
@@ -9645,6 +10574,14 @@ def _atomic_write_target(target: Path, data: bytes, mode: int) -> None:
         if anc.is_symlink():
             raise ApiError(f'拒绝写入符号链接目录：{anc.name}', 409)
     target.parent.mkdir(mode=0o700 if mode == 0o600 else 0o755, parents=True, exist_ok=True)
+    ubuntu_ids: tuple[int, int] | None = None
+    if hasattr(os, 'geteuid') and os.geteuid() == 0 and str(target).startswith('/home/ubuntu/'):
+        with contextlib.suppress(ImportError, KeyError, OSError):
+            import pwd
+            _pw = pwd.getpwnam('ubuntu')
+            ubuntu_ids = (_pw.pw_uid, _pw.pw_gid)
+            if str(target.parent).startswith('/home/ubuntu/') and not target.parent.is_symlink():
+                os.chown(target.parent, ubuntu_ids[0], ubuntu_ids[1], follow_symlinks=False)
     tmp = target.with_name(f'.{target.name}.{secrets.token_hex(4)}.restore.tmp')
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), mode)
     try:
@@ -9653,9 +10590,15 @@ def _atomic_write_target(target: Path, data: bytes, mode: int) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if ubuntu_ids is not None:
+            with contextlib.suppress(OSError):
+                os.chown(tmp, ubuntu_ids[0], ubuntu_ids[1], follow_symlinks=False)
         if target.is_symlink():
             raise ApiError(f'拒绝覆盖符号链接目标：{target.name}', 409)
         os.replace(tmp, target)
+        if ubuntu_ids is not None:
+            with contextlib.suppress(OSError):
+                os.chown(target, ubuntu_ids[0], ubuntu_ids[1], follow_symlinks=False)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -9738,11 +10681,17 @@ def inspect_backup_archive(raw_bytes: bytes) -> tuple[dict, dict[str, bytes]]:
 
     allow = {sp['arc']: sp for sp in _backup_specs() if mode in sp['scopes']}
     listed_arcs = set()
+    host_key_cnt = 0
     for ent in files:
         if not isinstance(ent, dict):
             raise ApiError('备份清单条目格式错误', 400)
         arc = str(ent.get('arc') or '')
-        if arc not in allow:
+        is_host_key = bool(mode == 'full' and _BACKUP_MUSE_HOST_KEY_ARC_RE.fullmatch(arc))
+        if is_host_key:
+            host_key_cnt += 1
+            if host_key_cnt > 16:
+                raise ApiError('备份包含的独立 SSH 私钥数量超过上限（16 个）', 400)
+        if arc not in allow and not is_host_key:
             raise ApiError(f'备份包含未授权的目标路径：{arc[:80]}', 400)
         if arc in listed_arcs:
             raise ApiError(f'备份清单条目重复：{arc}', 400)
@@ -9799,7 +10748,17 @@ def restore_backup_archive(raw_bytes: bytes, preserve_secrets: bool = True, lock
     prepared: list[tuple[dict, bytes]] = []
     for ent in manifest['files']:
         arc = ent['arc']
-        sp = allow[arc]
+        sp = allow.get(arc)
+        if sp is None and mode == 'full':
+            m_hk = _BACKUP_MUSE_HOST_KEY_ARC_RE.fullmatch(arc)
+            if m_hk:
+                dst_hk = CLIENT_CFG.parent / 'muse_ops_keys' / f'host_{m_hk.group(1)}.key'
+                sp = {
+                    'arc': arc, 'module': 'client', 'label': f'Muse SSH 主机独立私钥 (host_{m_hk.group(1)})',
+                    'src': dst_hk, 'target': dst_hk, 'mode': 0o600, 'kind': 'raw', 'scopes': ('full',),
+                }
+        if sp is None:
+            raise ApiError(f'备份包含未授权的目标路径：{arc[:80]}', 400)
         data = extracted[arc]
         kind = sp['kind']
         target: Path = sp['target']
@@ -9808,10 +10767,15 @@ def restore_backup_archive(raw_bytes: bytes, preserve_secrets: bool = True, lock
                 parsed = json.loads(data.decode('utf-8'))
             except (UnicodeDecodeError, ValueError):
                 raise ApiError(f'JSON 内容损坏：{arc}', 400)
+            if arc in ('client/muse_policy.json', 'client/muse_ops.json') and not isinstance(parsed, dict):
+                raise ApiError(f'JSON 顶层格式无效（需为对象）：{arc}', 400)
+            if arc == 'client/muse_ops.json' and parsed.get('lan_rules') is not None and not isinstance(parsed.get('lan_rules'), list):
+                raise ApiError('client/muse_ops.json 的 lan_rules 格式无效（需为列表）', 400)
             json_dirty = False
             if preserve_secrets and kind == 'json_sanitized' and _safe_is_regular(target):
                 old_obj = read_json(target, None)
                 if isinstance(parsed, dict) and isinstance(old_obj, dict):
+                    raw_parsed_copy = json.loads(data.decode('utf-8')) if arc == 'client/muse_ops.json' else None
                     parsed = _merge_keep_secrets(parsed, old_obj)
                     if arc == 'qqmusic/config.json':
                         for _sk in ('subsonic', 'fnmusic', 'smb'):
@@ -9824,6 +10788,35 @@ def restore_backup_archive(raw_bytes: bytes, preserve_secrets: bool = True, lock
                                     p_sub['subsonic_password'] = ''
                                     if p_key[0] != 'smb':
                                         p_sub['enabled'] = False
+                    elif arc == 'client/muse_ops.json':
+                        old_rules = {
+                            str(r.get('id') or ''): r
+                            for r in (old_obj.get('lan_rules') or [])
+                            if isinstance(r, dict) and r.get('id')
+                        }
+                        raw_lan = (raw_parsed_copy or {}).get('lan_rules')
+                        raw_lan = raw_lan if isinstance(raw_lan, list) else []
+                        parsed_lan = parsed.get('lan_rules')
+                        if isinstance(parsed_lan, list):
+                            for idx, p_rule in enumerate(parsed_lan):
+                                if not isinstance(p_rule, dict):
+                                    continue
+                                r_rule = raw_lan[idx] if (idx < len(raw_lan) and isinstance(raw_lan[idx], dict)) else {}
+                                raw_aval = str(r_rule.get('auth_header_value') or '').strip()
+                                has_explicit_raw_aval = bool(raw_aval) and not is_placeholder_secret(raw_aval)
+                                rid_k = str(p_rule.get('id') or '')
+                                o_rule = old_rules.get(rid_k) if rid_k else None
+                                if o_rule is None:
+                                    if not has_explicit_raw_aval:
+                                        p_rule['auth_header_value'] = ''
+                                    continue
+                                p_url = str(p_rule.get('base_url') or '').strip().rstrip('/').lower()
+                                o_url = str(o_rule.get('base_url') or '').strip().rstrip('/').lower()
+                                r_aname = str(r_rule.get('auth_header_name') or '').strip().lower()
+                                o_aname = str(o_rule.get('auth_header_name') or '').strip().lower()
+                                if not p_url or p_url != o_url or not r_aname or r_aname != o_aname:
+                                    if not has_explicit_raw_aval:
+                                        p_rule['auth_header_value'] = ''
                     json_dirty = True
             if arc == 'admin/wan_access.json' and isinstance(parsed, dict) and parsed.get('enabled'):
                 if not eff_auth_active:
@@ -9918,6 +10911,12 @@ def restore_backup_archive(raw_bytes: bytes, preserve_secrets: bool = True, lock
             if arc == 'home/qweather_ed25519_private.pem':
                 if len(data) > 4096 or b'PRIVATE KEY-----' not in data:
                     raise ApiError(f'无效的 Ed25519 私钥文件：{arc}', 400)
+            elif arc == 'client/muse_ops_keys/default_ed25519' or _BACKUP_MUSE_HOST_KEY_ARC_RE.fullmatch(arc):
+                if len(data) > 16384 or b'PRIVATE KEY-----' not in data:
+                    raise ApiError(f'无效的 SSH 私钥文件：{arc}', 400)
+            elif arc == 'client/muse_ops_keys/default_ed25519.pub':
+                if len(data) > 4096 or not data.strip().startswith((b'ssh-', b'ecdsa-')):
+                    raise ApiError(f'无效的 SSH 公钥文件：{arc}', 400)
         prepared.append((sp, data))
 
     ctx = lock if lock is not None else contextlib.nullcontext()
@@ -10017,6 +11016,9 @@ def restore_backup_archive(raw_bytes: bytes, preserve_secrets: bool = True, lock
                                 with contextlib.suppress(OSError):
                                     wp.unlink(missing_ok=True)
                     _atomic_write_target(target, data, sp['mode'])
+                if sp['arc'].startswith('client/muse_ops_keys/'):
+                    with contextlib.suppress(OSError):
+                        os.chmod(target.parent, 0o700)
                 if sp['arc'] == 'home/qweather_ed25519_private.pem':
                     pub_p = target.parent / 'ed25519-public.pem'
                     if not pub_p.is_symlink():
@@ -10207,7 +11209,7 @@ async def _backup_import_ep(self, request):
                 if isinstance(cc.get('bluetooth'), bool):
                     cli_sync.append(('/api/bluetooth', {'enabled': cc['bluetooth']}, 4.0))
                 if isinstance(cc.get('airplay'), bool):
-                    cli_sync.append(('/api/airplay', {'enabled': cc['airplay']}, 8.0))
+                    cli_sync.append(('/api/airplay', {'enabled': cc['airplay']}, 18.0))
                 if (
                     not restored_auto_bright
                     and 'monitor' not in (res.get('modules') or ())
@@ -10463,6 +11465,14 @@ def _muse_default_ctl_status() -> dict:
             'remaining_s': 0,
             'message': '',
         },
+        'installing': {
+            'active': False,
+            'state': 'idle',
+            'step': '',
+            'progress': 0,
+            'message': '',
+            'error': '',
+        },
         'commands_count': 0,
     }
 
@@ -10579,7 +11589,13 @@ async def _admin_run_muse_ctl(self, subcmd: str, stdin_obj: dict | None = None, 
 async def _admin_muse_snapshot(self, ctl_snap: dict | None = None) -> dict:
     plg_on = _muse_plugin_enabled()
     if not plg_on:
-        snap = {**_muse_default_ctl_status(), 'plugin_enabled': False}
+        if isinstance(ctl_snap, dict) and 'installed' in ctl_snap:
+            snap = {**{k: v for k, v in ctl_snap.items() if k != 'note'}, 'plugin_enabled': False}
+        else:
+            try:
+                snap = {**(await self._run_muse_ctl('status', timeout=6.0)), 'plugin_enabled': False}
+            except ApiError:
+                snap = {**_muse_default_ctl_status(), 'plugin_enabled': False}
     elif isinstance(ctl_snap, dict) and 'installed' in ctl_snap and 'pairing' in ctl_snap:
         snap = {**{k: v for k, v in ctl_snap.items() if k != 'note'}, 'plugin_enabled': True}
     else:
@@ -10618,6 +11634,11 @@ async def _admin_muse_snapshot(self, ctl_snap: dict | None = None) -> dict:
             if (_ts_muse_policy is not None and policy_info)
             else {}
         )
+    ops_info = (
+        await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+        if (plg_on and _ts_muse_ops is not None)
+        else {'ssh_hosts': [], 'lan_rules': [], 'default_ssh_key': {'exists': False, 'public_key': ''}, 'audit': [], 'safe_restart_services': []}
+    )
     return {
         **snap,
         **wake_info,
@@ -10626,6 +11647,7 @@ async def _admin_muse_snapshot(self, ctl_snap: dict | None = None) -> dict:
         'dnd_state': dnd_state,
         'active_scene': active_scene,
         'voice_call': voice_call,
+        'ops': ops_info,
     }
 
 
@@ -10646,7 +11668,13 @@ async def _admin_muse_token(self, request):
         raise ApiError('SDK Token 格式无效：请从 gadgets.muse.ai 复制完整的 mgst_... 密钥（48 位）')
     res = await self._run_muse_ctl('set-token', {'token': tok}, timeout=25.0)
     snap = await self._muse_snapshot(res)
-    snap['note'] = 'SDK Token 已保存（权限 600，仅 root 可读）'
+    svc_err = str(res.get('service_error') or '').strip()
+    if res.get('note'):
+        snap['note'] = str(res['note'])
+    elif svc_err:
+        snap['note'] = f'SDK Token 已保存，但 Muse 服务重启失败：{svc_err}'
+    else:
+        snap['note'] = 'SDK Token 已保存（权限 600，仅 root 可读）'
     return jok(**snap)
 
 
@@ -10662,12 +11690,40 @@ async def _admin_muse_pair(self, request):
     }
     if act not in sub_map:
         raise ApiError('不支持的 Muse 配对操作')
-    res = await self._run_muse_ctl(sub_map[act], timeout=30.0)
+    res = await self._run_muse_ctl(sub_map[act], timeout=45.0 if act == 'unpair' else 30.0)
     note = str(res.get('note') or (
         '已开启 10 分钟蓝牙配对广播，请在手机 Muse App 中添加设备' if act == 'start' else '操作已完成'
     ))
     snap = await self._muse_snapshot(res)
     snap['note'] = note
+    return jok(**snap)
+
+
+async def _admin_muse_install(self, request):
+    _require_muse_plugin()
+    d = await json_body(request, 4096)
+    payload: dict[str, object] = {}
+    if isinstance(d.get('force'), bool):
+        payload['force'] = d['force']
+    if isinstance(d.get('proxy_url'), str) and d['proxy_url'].strip():
+        payload['proxy_url'] = d['proxy_url'].strip()
+    res = await self._run_muse_ctl('install-start', payload, timeout=25.0)
+    note = str(res.get('note') or '已启动 Muse SDK 后台自动安装，请稍候')
+    snap = await self._muse_snapshot(res)
+    snap['note'] = note
+    return jok(**snap)
+
+
+async def _admin_muse_uninstall(self, _request):
+    # Allow uninstalling Muse SDK even when Muse plugin toggle is off so users can always reclaim disk space.
+    res = await self._run_muse_ctl('uninstall', timeout=60.0)
+    _STORAGE_CACHE['at'] = 0.0
+    _STORAGE_CACHE['data'] = None
+    note = str(res.get('note') or '已卸载 Meta Muse SDK 并释放空间')
+    snap = await self._muse_snapshot(res)
+    snap['note'] = note
+    snap['freed_bytes'] = int(res.get('freed_bytes') or 0)
+    snap['deferred_reclaim'] = bool(res.get('deferred_reclaim'))
     return jok(**snap)
 
 
@@ -10693,6 +11749,14 @@ async def _admin_muse_config(self, request):
 
     notes = []
     ctl_res = None
+    if has_pol:
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, _ts_muse_policy.save_policy, pol_patch)
+        except ValueError as exc:
+            raise ApiError(str(exc), 400)
+        except OSError as exc:
+            raise ApiError(_redact_err(f'保存 Muse 策略失败: {exc}'), 500)
+        notes.append('Muse 权限、夜间勿扰与主动汇报设置已保存（实时生效）')
     if has_wake:
         val = d.get('muse_wake_enabled')
         pushed = False
@@ -10725,14 +11789,6 @@ async def _admin_muse_config(self, request):
         res_p = await self._run_muse_ctl('set-proxy', {'proxy_url': str(d.get('proxy_url') or '').strip()}, timeout=25.0)
         ctl_res = res_p
         notes.append(str(res_p.get('note') or 'Muse 代理配置已更新'))
-    if has_pol:
-        try:
-            await asyncio.get_running_loop().run_in_executor(None, _ts_muse_policy.save_policy, pol_patch)
-        except ValueError as exc:
-            raise ApiError(str(exc), 400)
-        except OSError as exc:
-            raise ApiError(_redact_err(f'保存 Muse 策略失败: {exc}'), 500)
-        notes.append('Muse 权限、夜间勿扰与主动汇报设置已保存（实时生效）')
     snap = await self._muse_snapshot(ctl_res)
     snap['note'] = '；'.join(notes)
     return jok(**snap)
@@ -10813,7 +11869,9 @@ async def _admin_muse_proactive_test(self, request):
         ) as resp:
             j = await resp.json(content_type=None)
             if resp.status == 200 and isinstance(j, dict) and j.get('ok'):
-                return jok(**j, note='测试汇报已发送至手机 Muse')
+                out_j = dict(j)
+                out_j['note'] = '测试汇报已发送至手机 Muse'
+                return jok(**out_j)
             err_m = _redact_err((j or {}).get('error') if isinstance(j, dict) else '发送测试汇报失败')
             raise ApiError(err_m or '发送测试汇报失败', resp.status if 400 <= resp.status < 500 else 502)
     except ApiError:
@@ -10825,6 +11883,7 @@ async def _admin_muse_proactive_test(self, request):
 
 
 async def _admin_muse_scene(self, request):
+    _require_muse_plugin()
     d = await json_body(request, 4096)
     sc = str(d.get('scene') or '').strip()
     if not sc:
@@ -10839,7 +11898,9 @@ async def _admin_muse_scene(self, request):
             j = await resp.json(content_type=None)
             if resp.status == 200 and isinstance(j, dict) and j.get('ok'):
                 snap = await self._muse_snapshot()
-                return jok(**j, active_scene=snap.get('active_scene'))
+                out_j = dict(j)
+                out_j['active_scene'] = snap.get('active_scene')
+                return jok(**out_j)
             err_m = _redact_err((j or {}).get('error') if isinstance(j, dict) else '切换场景模式失败')
             raise ApiError(err_m or '切换场景模式失败', resp.status if 400 <= resp.status < 500 else 502)
     except ApiError:
@@ -10850,17 +11911,261 @@ async def _admin_muse_scene(self, request):
         raise ApiError(_redact_err(f'语音主服务不可用: {exc}'), 502)
 
 
+async def _admin_muse_ops_get(self, _request):
+    if _ts_muse_ops is None:
+        raise ApiError('Muse 运维白名单模块未就绪', 503)
+    if not _muse_plugin_enabled():
+        return jok(
+            plugin_enabled=False,
+            ssh_hosts=[],
+            lan_rules=[],
+            default_ssh_key={'exists': False, 'public_key': ''},
+            safe_restart_services=[],
+            audit=[],
+        )
+    snap = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+    return jok(**snap)
+
+
+async def _admin_muse_ops_keygen(self, request):
+    _require_muse_plugin()
+    if _ts_muse_ops is None:
+        raise ApiError('Muse 运维白名单模块未就绪', 503)
+    d = await json_body(request, 1024)
+    rotate = bool(d.get('rotate') is True)
+    try:
+        info = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: _ts_muse_ops.ensure_default_ssh_key(create=True, rotate=rotate)
+        )
+    except Exception as exc:
+        raise ApiError(_redact_err(f'生成 SSH 公钥失败: {exc}'), 500)
+    snap = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+    snap['default_ssh_key'] = info
+    snap['note'] = (
+        '已轮换生成全新设备专属 SSH 公钥，请同步更新各服务器 ~/.ssh/authorized_keys'
+        if rotate
+        else '设备专属 SSH 公钥已就绪，复制到目标服务器 ~/.ssh/authorized_keys 即可'
+    )
+    return jok(**snap)
+
+
+async def _admin_muse_ops_ssh_save(self, request):
+    _require_muse_plugin()
+    if _ts_muse_ops is None:
+        raise ApiError('Muse 运维白名单模块未就绪', 503)
+    d = await json_body(request, 32768)
+    priv_key = d.get('private_key') if isinstance(d.get('private_key'), str) else None
+    clear_key = bool(d.get('clear_key') is True)
+    try:
+        saved = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: _ts_muse_ops.upsert_ssh_host(d, private_key=priv_key, clear_key=clear_key)
+        )
+    except ValueError as exc:
+        raise ApiError(str(exc), 400)
+    except OSError as exc:
+        raise ApiError(_redact_err(f'保存 SSH 主机失败: {exc}'), 500)
+    snap = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+    return jok(**snap, saved=saved, note=f'已保存 SSH 主机「{saved["name"]}」')
+
+
+async def _admin_muse_ops_ssh_delete(self, request):
+    _require_muse_plugin()
+    if _ts_muse_ops is None:
+        raise ApiError('Muse 运维白名单模块未就绪', 503)
+    d = await json_body(request, 4096)
+    hid = str(d.get('id') or '').strip()
+    if not hid:
+        raise ApiError('缺少主机 id', 400)
+    try:
+        removed = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.delete_ssh_host, hid)
+    except OSError as exc:
+        raise ApiError(_redact_err(f'删除 SSH 主机失败: {exc}'), 500)
+    if not removed:
+        raise ApiError('未找到该 SSH 主机', 404)
+    snap = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+    return jok(**snap, note='已删除 SSH 主机及其独立私钥')
+
+
+async def _admin_muse_ops_ssh_toggle(self, request):
+    _require_muse_plugin()
+    if _ts_muse_ops is None:
+        raise ApiError('Muse 运维白名单模块未就绪', 503)
+    d = await json_body(request, 2048)
+    hid = str(d.get('id') or '').strip()
+    if not hid or not isinstance(d.get('enabled'), bool):
+        raise ApiError('参数无效（需提供主机 id 与布尔值 enabled）', 400)
+    try:
+        updated = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: _ts_muse_ops.set_ssh_host_enabled(hid, bool(d['enabled']))
+        )
+    except OSError as exc:
+        raise ApiError(_redact_err(f'切换 SSH 主机状态失败: {exc}'), 500)
+    if updated is None:
+        raise ApiError('未找到该 SSH 主机', 404)
+    snap = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+    state_lbl = '已启用' if updated.get('enabled') else '已暂停'
+    return jok(**snap, note=f'SSH 主机「{updated["name"]}」{state_lbl}')
+
+
+async def _admin_muse_ops_ssh_test(self, request):
+    _require_muse_plugin()
+    if _ts_muse_ops is None:
+        raise ApiError('Muse 运维白名单模块未就绪', 503)
+    d = await json_body(request, 4096)
+    hid = str(d.get('id') or d.get('host') or '').strip()
+    if not hid:
+        raise ApiError('缺少主机 id', 400)
+    sem = getattr(self, '_muse_ops_test_sem', None)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        self._muse_ops_test_sem = sem
+    async with sem:
+        st_c, res = await _ts_muse_ops.run_ssh_action({'action': 'inspect', 'host': hid, 'timeout': 12}, allow_read=True, allow_exec=False, ignore_disabled=True)
+    snap = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+    if st_c != 200 or not res.get('ok'):
+        err_s = _redact_err(str(res.get('error') or 'SSH 连通测试失败'))[:240]
+        return web.json_response({'ok': False, 'error': err_s, 'ops': snap}, status=200, headers=NO_STORE)
+    out_r = dict(res)
+    out_r['ops'] = snap
+    return jok(**out_r)
+
+
+async def _admin_muse_ops_lan_save(self, request):
+    _require_muse_plugin()
+    if _ts_muse_ops is None:
+        raise ApiError('Muse 运维白名单模块未就绪', 503)
+    d = await json_body(request, 16384)
+    try:
+        saved = await asyncio.get_running_loop().run_in_executor(None, lambda: _ts_muse_ops.upsert_lan_rule(d))
+    except ValueError as exc:
+        raise ApiError(str(exc), 400)
+    except OSError as exc:
+        raise ApiError(_redact_err(f'保存局域网规则失败: {exc}'), 500)
+    snap = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+    return jok(**snap, note=f'已保存局域网规则「{saved["name"]}」')
+
+
+async def _admin_muse_ops_lan_delete(self, request):
+    _require_muse_plugin()
+    if _ts_muse_ops is None:
+        raise ApiError('Muse 运维白名单模块未就绪', 503)
+    d = await json_body(request, 4096)
+    rid = str(d.get('id') or '').strip()
+    if not rid:
+        raise ApiError('缺少规则 id', 400)
+    try:
+        removed = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.delete_lan_rule, rid)
+    except OSError as exc:
+        raise ApiError(_redact_err(f'删除局域网规则失败: {exc}'), 500)
+    if not removed:
+        raise ApiError('未找到该局域网规则', 404)
+    snap = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+    return jok(**snap, note='已删除局域网白名单规则')
+
+
+async def _admin_muse_ops_lan_toggle(self, request):
+    _require_muse_plugin()
+    if _ts_muse_ops is None:
+        raise ApiError('Muse 运维白名单模块未就绪', 503)
+    d = await json_body(request, 2048)
+    rid = str(d.get('id') or '').strip()
+    if not rid or not isinstance(d.get('enabled'), bool):
+        raise ApiError('参数无效（需提供规则 id 与布尔值 enabled）', 400)
+    try:
+        updated = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: _ts_muse_ops.set_lan_rule_enabled(rid, bool(d['enabled']))
+        )
+    except OSError as exc:
+        raise ApiError(_redact_err(f'切换局域网规则状态失败: {exc}'), 500)
+    if updated is None:
+        raise ApiError('未找到该局域网规则', 404)
+    snap = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+    state_lbl = '已启用' if updated.get('enabled') else '已暂停'
+    return jok(**snap, note=f'局域网规则「{updated["name"]}」{state_lbl}')
+
+
+async def _admin_muse_ops_lan_test(self, request):
+    _require_muse_plugin()
+    if _ts_muse_ops is None:
+        raise ApiError('Muse 运维白名单模块未就绪', 503)
+    d = await json_body(request, 4096)
+    rid = str(d.get('id') or d.get('target') or '').strip()
+    if not rid:
+        raise ApiError('缺少规则 id', 400)
+    test_path = str(d.get('path') or '').strip()
+    ops = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.load_ops)
+    rule = next((r for r in (ops.get('lan_rules') or []) if r.get('id') == rid), None)
+    if rule is None:
+        raise ApiError('未找到该局域网规则', 404)
+    if not test_path:
+        test_path = (rule.get('allowed_paths') or ['/'])[0]
+    allowed_m = [str(m).upper() for m in (rule.get('allowed_methods') or ['GET'])]
+    req_m = str(d.get('method') or '').strip().upper()
+    confirm_mut = d.get('confirm_mutating') is True
+    use_tcp_probe = False
+    if req_m:
+        if req_m not in allowed_m:
+            raise ApiError(f'该规则未授权方法 {req_m}', 403)
+        if req_m != 'GET' and not confirm_mut:
+            raise ApiError(f'为避免触发真实写入副作用，请勿在连通测试中直接发送 {req_m} 请求', 400)
+        test_method = req_m
+    elif 'GET' in allowed_m:
+        test_method = 'GET'
+    else:
+        test_method = 'TCP'
+        use_tcp_probe = True
+    sem = getattr(self, '_muse_ops_test_sem', None)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        self._muse_ops_test_sem = sem
+    async with sem:
+        if use_tcp_probe:
+            st_c, res = await _ts_muse_ops.probe_lan_tcp(rid, timeout=6.0)
+        else:
+            st_c, res = await _ts_muse_ops.run_lan_request(
+                {'action': 'request', 'target': rid, 'method': test_method, 'path': test_path, 'timeout': 8},
+                allow_lan=True,
+                ignore_disabled=True,
+            )
+    if isinstance(res, dict) and res.get('error'):
+        res = {**res, 'error': _redact_err(str(res['error']))[:240]}
+    snap = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+    return jok(test_ok=(st_c == 200), method=test_method, path=test_path, result=res, ops=snap)
+
+
+async def _admin_muse_ops_audit_clear(self, _request):
+    _require_muse_plugin()
+    if _ts_muse_ops is None:
+        raise ApiError('Muse 运维白名单模块未就绪', 503)
+    await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.clear_audit_log)
+    snap = await asyncio.get_running_loop().run_in_executor(None, _ts_muse_ops.public_ops_snapshot)
+    return jok(**snap, note='运维与拍照审计日志已清空')
+
+
 Admin._run_muse_ctl = _admin_run_muse_ctl
 Admin._muse_snapshot = _admin_muse_snapshot
 Admin._locked_write_client = _admin_locked_write_client
 Admin.muse_status = _admin_muse_status
 Admin.muse_token = _admin_muse_token
+Admin.muse_install = _admin_muse_install
+Admin.muse_uninstall = _admin_muse_uninstall
 Admin.muse_pair = _admin_muse_pair
 Admin.muse_config = _admin_muse_config
 Admin.muse_inbox_clear = _admin_muse_inbox_clear
 Admin.muse_test = _admin_muse_test
 Admin.muse_proactive_test = _admin_muse_proactive_test
 Admin.muse_scene = _admin_muse_scene
+Admin.muse_ops_get = _admin_muse_ops_get
+Admin.muse_ops_keygen = _admin_muse_ops_keygen
+Admin.muse_ops_ssh_save = _admin_muse_ops_ssh_save
+Admin.muse_ops_ssh_delete = _admin_muse_ops_ssh_delete
+Admin.muse_ops_ssh_toggle = _admin_muse_ops_ssh_toggle
+Admin.muse_ops_ssh_test = _admin_muse_ops_ssh_test
+Admin.muse_ops_lan_save = _admin_muse_ops_lan_save
+Admin.muse_ops_lan_delete = _admin_muse_ops_lan_delete
+Admin.muse_ops_lan_toggle = _admin_muse_ops_lan_toggle
+Admin.muse_ops_lan_test = _admin_muse_ops_lan_test
+Admin.muse_ops_audit_clear = _admin_muse_ops_audit_clear
 
 
 async def bridge_ws(a, b):
@@ -10968,7 +12273,7 @@ def make_app(admin: Admin) -> web.Application:
     r = app.router
     r.add_get('/admin', admin.redirect_slash)
     r.add_get('/admin/', admin.page)
-    r.add_get(r'/admin/{name:favicon\.svg|icon\.png}', admin.asset)
+    r.add_get(r'/admin/{name:favicon\.svg|icon\.png|theme-[a-z0-9_-]+\.webp}', admin.asset)
     r.add_get('/admin/api/session', admin.session)
     r.add_post('/admin/api/login', admin.login)
     r.add_post('/admin/api/logout', admin.logout)
@@ -10976,8 +12281,34 @@ def make_app(admin: Admin) -> web.Application:
     r.add_post('/admin/api/wan_access', admin.set_wan_access)
     r.add_get('/admin/api/plugins', admin.get_plugins)
     r.add_post('/admin/api/plugins', admin.set_plugins)
+    r.add_get('/admin/api/themes', admin.get_themes)
+    r.add_post('/admin/api/themes', admin.post_themes)
+    r.add_get('/admin/api/photos', admin.get_photos)
+    r.add_post('/admin/api/photos/upload', admin.upload_photo)
+    r.add_get('/admin/api/photos/file/{id}', admin.get_photo_file)
+    r.add_post('/admin/api/photos/update', admin.update_photos_ep)
+    r.add_post('/admin/api/photos/delete', admin.delete_photos_ep)
+    r.add_post('/admin/api/photos/localize', admin.localize_photos_ep)
+    r.add_post('/admin/api/photos/albums', admin.albums_photos_ep)
+    r.add_post('/admin/api/photos/settings', admin.settings_photos_ep)
+    r.add_post('/admin/api/photos/control', admin.control_photos_ep)
+    r.add_post('/admin/api/photos/nas', admin.nas_photos_ep)
+    r.add_post('/admin/api/photos/nas/sync', admin.nas_sync_photos_ep)
+    r.add_get('/admin/api/photos/nas/status', admin.nas_status_photos_ep)
     r.add_get('/admin/api/ota', admin.get_ota)
     r.add_post('/admin/api/ota', admin.post_ota)
+    r.add_get('/admin/api/deps/status', admin.get_deps_status)
+    r.add_post('/admin/api/deps/repair', admin.post_deps_repair)
+    r.add_get('/admin/api/clash-setup/status', admin.get_clash_setup_status)
+    r.add_post('/admin/api/clash-setup/install', admin.post_clash_setup_install)
+    r.add_post('/admin/api/clash-setup/uninstall', admin.post_clash_setup_uninstall)
+    r.add_get('/admin/api/study-local/status', admin.get_study_local_status)
+    r.add_post('/admin/api/study-local/install', admin.post_study_local_install)
+    r.add_post('/admin/api/study-local/uninstall', admin.post_study_local_uninstall)
+    r.add_get('/admin/api/clash-sub/status', admin.get_clash_sub_status)
+    r.add_post('/admin/api/clash-sub/import', admin.post_clash_sub_import)
+    r.add_post('/admin/api/clash-sub/rollback', admin.post_clash_sub_rollback)
+    r.add_post('/admin/api/components/check', admin.post_components_check)
     r.add_get('/admin/api/songs', admin.songs)
     r.add_post('/admin/api/songs/upload', admin.upload)
     r.add_get('/admin/api/songs/file', admin.song_file)
@@ -11004,12 +12335,25 @@ def make_app(admin: Admin) -> web.Application:
     r.add_post('/admin/api/wake/custom', admin.mutate_wake_word)
     r.add_get('/admin/api/muse/status', admin.muse_status)
     r.add_post('/admin/api/muse/token', admin.muse_token)
+    r.add_post('/admin/api/muse/install', admin.muse_install)
+    r.add_post('/admin/api/muse/uninstall', admin.muse_uninstall)
     r.add_post('/admin/api/muse/pair', admin.muse_pair)
     r.add_post('/admin/api/muse/config', admin.muse_config)
     r.add_post('/admin/api/muse/inbox/clear', admin.muse_inbox_clear)
     r.add_post('/admin/api/muse/test', admin.muse_test)
     r.add_post('/admin/api/muse/proactive/test', admin.muse_proactive_test)
     r.add_post('/admin/api/muse/scene', admin.muse_scene)
+    r.add_get('/admin/api/muse/ops', admin.muse_ops_get)
+    r.add_post('/admin/api/muse/ops/keygen', admin.muse_ops_keygen)
+    r.add_post('/admin/api/muse/ops/ssh/save', admin.muse_ops_ssh_save)
+    r.add_post('/admin/api/muse/ops/ssh/delete', admin.muse_ops_ssh_delete)
+    r.add_post('/admin/api/muse/ops/ssh/toggle', admin.muse_ops_ssh_toggle)
+    r.add_post('/admin/api/muse/ops/ssh/test', admin.muse_ops_ssh_test)
+    r.add_post('/admin/api/muse/ops/lan/save', admin.muse_ops_lan_save)
+    r.add_post('/admin/api/muse/ops/lan/delete', admin.muse_ops_lan_delete)
+    r.add_post('/admin/api/muse/ops/lan/toggle', admin.muse_ops_lan_toggle)
+    r.add_post('/admin/api/muse/ops/lan/test', admin.muse_ops_lan_test)
+    r.add_post('/admin/api/muse/ops/audit/clear', admin.muse_ops_audit_clear)
     r.add_post('/admin/api/settings/apis', admin.save_settings_apis)
     r.add_post('/admin/api/settings/study', admin.save_settings_study)
     r.add_post('/admin/api/settings/extra', admin.save_settings_extra)
@@ -11172,6 +12516,40 @@ def _systemd_listen_socket():
     return sock
 
 
+_ADM_PHOTO_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix='adm-photo')
+atexit.register(_ADM_PHOTO_POOL.shutdown, False)
+_ADM_PHOTO_BG_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='adm-photo-bg')
+atexit.register(_ADM_PHOTO_BG_POOL.shutdown, False)
+_ADM_INBOX_BG_LOCK = threading.Lock()
+_ADM_INBOX_BG_ACTIVE = False
+_ADM_LOCALIZE_ACTIVE = 0
+
+
+def _schedule_adm_inbox_bg() -> None:
+    global _ADM_INBOX_BG_ACTIVE
+    with _ADM_INBOX_BG_LOCK:
+        if _ADM_INBOX_BG_ACTIVE:
+            return
+        _ADM_INBOX_BG_ACTIVE = True
+
+    def _run_inbox() -> None:
+        global _ADM_INBOX_BG_ACTIVE
+        try:
+            if _ts_photos is not None:
+                _ts_photos.ingest_local_inbox(HOME_STATE)
+        except Exception:
+            pass
+        finally:
+            with _ADM_INBOX_BG_LOCK:
+                _ADM_INBOX_BG_ACTIVE = False
+
+    try:
+        _ADM_PHOTO_BG_POOL.submit(_run_inbox)
+    except Exception:
+        with _ADM_INBOX_BG_LOCK:
+            _ADM_INBOX_BG_ACTIVE = False
+
+
 def _admin_busy(admin: Admin) -> bool:
     return (
         bool(admin.open_ws)
@@ -11179,6 +12557,9 @@ def _admin_busy(admin: Admin) -> bool:
         or getattr(admin, 'active_reqs', 0) > 0
         or sum(admin.inflight_bytes.values()) > 0
         or bool(admin.job and admin.job.state == 'running')
+        or bool(_ADM_INBOX_BG_ACTIVE)
+        or _ADM_LOCALIZE_ACTIVE > 0
+        or bool(_ts_photos is not None and _ts_photos.get_sync_status(HOME_STATE).get('running'))
     )
 
 

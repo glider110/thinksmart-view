@@ -831,6 +831,25 @@ MUSIC_TOOLS = [
             },
         },
     },
+    {
+        'name': 'self.home.photos',
+        'description': '控制屏幕电子相框：打开/关闭相框、切上一张/下一张照片、暂停/继续轮播、切换指定相册或精选收藏、查询相册照片数量。',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'action': {
+                    'type': 'string',
+                    'enum': ['open', 'close', 'next', 'prev', 'pause', 'resume', 'album', 'status'],
+                    'description': 'open打开相框/close退出相框/next下一张/prev上一张/pause暂停轮播/resume继续轮播/album切换相册/status查询照片数',
+                },
+                'album': {
+                    'type': 'string',
+                    'description': '可选：相册名称（如「旅行」「收藏」「全部」），action=album 或 open 时生效',
+                },
+            },
+            'required': ['action'],
+        },
+    },
 ]
 _MY_TOOLS = (
     'self.music.play', 'self.music.control', 'self.music.sleep_timer', 'self.study.focus',
@@ -1152,6 +1171,43 @@ def _call_home_countdown(args_: dict) -> str:
         raise RuntimeError('倒数日服务没有回应')
     return str(data.get('text') or ('好的' if data.get('ok') else '没有办成'))
 
+
+
+def _call_home_photos(args_: dict) -> str:
+    act = str(args_.get('action') or 'open').strip().lower()
+    body = {'action': act}
+    alb = str(args_.get('album') or '').strip()[:32]
+    if alb:
+        body['album'] = alb
+    if act in ('open', 'album', 'next', 'prev', '打开', '开始', '播放', '看照片', '电子相框', '相框', '切换相册', '相册', '下一张', '上一张'):
+        try:
+            wreq = urllib.request.Request(
+                'http://127.0.0.1:8090/api/screensaver/wake',
+                headers={'Host': '127.0.0.1:8090'},
+                method='POST',
+            )
+            with _NO_PROXY_OPENER.open(wreq, timeout=2):
+                pass
+        except Exception:
+            pass
+    req = urllib.request.Request(
+        'http://127.0.0.1:8095/api/home/photos/tool',
+        data=json.dumps(body).encode('utf-8'),
+        headers={'Content-Type': 'application/json', 'Host': '127.0.0.1:8095', 'X-TS-Internal': '1'},
+        method='POST',
+    )
+    try:
+        with _NO_PROXY_OPENER.open(req, timeout=8) as r:
+            data = json.loads(r.read(65536).decode('utf-8', errors='replace'))
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read(4096).decode('utf-8', errors='replace').strip()
+        finally:
+            e.close()
+        raise RuntimeError(detail or str(e)) from None
+    if not isinstance(data, dict):
+        raise RuntimeError('电子相框服务没有回应')
+    return str(data.get('text') or ('好的' if data.get('ok') else '没有办成'))
 
 
 _SERVER_OPEN_KW = ('打开', '看面板', '看看面板', '看波形', '波形图', '看详情', '切到', '切屏', '调出', '大盘', '显示面板', '展开面板', '弹出来', '点开')
@@ -1611,22 +1667,37 @@ def _call_music_play_unified(args_: dict) -> str:
     if any(k in q_clean for k in ('收藏这首', '喜欢这首', '加入我喜欢', '加到我喜欢', '把这首歌收藏', '收藏当前')):
         return _call_music_fav_or_status('fav')
     timer = _extract_inline_sleep_timer(args_)
+    sleep_on = True if _plugins is None else bool(_plugins.is_plugin_enabled('sleep'))
+    sleep_off_json = json.dumps({'ok': False, 'disabled': True, 'plugin_disabled': 'sleep', 'error': '助眠睡眠插件未开启'}, ensure_ascii=False)
     if q_clean in _SLEEP_STOP_WORDS:
+        if not sleep_on:
+            return sleep_off_json
         return _call_qqmusic_api('/api/music/sleep_session', {'action': 'stop'})
     for sp in ('关闭', '关掉', '停止', '取消', '停掉', '别放'):
         if q_clean.startswith(sp):
             tail = q_clean[len(sp):].strip()
             if tail in ('睡眠', '睡眠模式', '助眠', '助眠模式') or tail in _SLEEP_SOUND_WORDS or tail in _SLEEP_COMBO_WORDS:
+                if not sleep_on:
+                    return sleep_off_json
                 return _call_qqmusic_api('/api/music/sleep_session', {'action': 'stop'})
     if q_clean in _SLEEP_EXTEND_WORDS:
+        if not sleep_on:
+            return sleep_off_json
         return _call_qqmusic_api('/api/music/sleep_session', {'action': 'extend', 'minutes': timer.get('minutes', 30)})
     if q_clean in _SLEEP_START_WORDS or q_clean in _SLEEP_SOUND_WORDS or q_clean in _SLEEP_COMBO_WORDS:
+        if not sleep_on:
+            return sleep_off_json
         sound = 'last' if q_clean in _SLEEP_START_WORDS else q_arg
         body = {'action': 'start', 'sound': sound, **timer}
         if isinstance(args_.get('volume'), int) and not isinstance(args_.get('volume'), bool) and 0 <= args_['volume'] <= 100:
             body['volume'] = args_['volume']
         return _call_qqmusic_api('/api/music/sleep_session', body)
+    play_req: dict[str, object] = {'query': q_arg}
+    if 'allow_open_ui' in args_:
+        play_req['allow_open_ui'] = bool(args_['allow_open_ui'])
     if timer:
+        if not sleep_on:
+            return sleep_off_json
         try:
             body = {'action': 'start', 'sound': q_arg, **timer}
             if isinstance(args_.get('volume'), int) and not isinstance(args_.get('volume'), bool) and 0 <= args_['volume'] <= 100:
@@ -1637,7 +1708,7 @@ def _call_music_play_unified(args_: dict) -> str:
                 return s_raw
         except Exception:
             pass
-        p_raw = _call_qqmusic_api('/api/music/play', {'query': q_arg})
+        p_raw = _call_qqmusic_api('/api/music/play', play_req)
         try:
             p_obj = json.loads(p_raw)
         except Exception:
@@ -1652,7 +1723,7 @@ def _call_music_play_unified(args_: dict) -> str:
             except Exception:
                 pass
         return p_raw
-    return _call_qqmusic_api('/api/music/play', {'query': q_arg})
+    return _call_qqmusic_api('/api/music/play', play_req)
 
 
 def _call_music_sleep_unified(args_: dict) -> str:
@@ -1725,6 +1796,10 @@ async def dispatch_ecosystem_tool(name: str, args_: dict) -> str:
         return await loop.run_in_executor(None, _call_home_reminder, args_)
     if name == 'self.home.countdown':
         return await loop.run_in_executor(None, _call_home_countdown, args_)
+    if name == 'self.home.photos':
+        if _plugins is not None and not _plugins.is_plugin_enabled('photos'):
+            return '电子相框插件已在「设置 → 插件中心」关闭，如需使用请先在设置或管理后台重新开启。'
+        return await loop.run_in_executor(None, _call_home_photos, args_)
     if name == 'self.server.status':
         return await loop.run_in_executor(None, _call_server_status, args_)
     if name == 'self.tutor.explain':

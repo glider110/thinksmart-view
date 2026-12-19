@@ -22,7 +22,7 @@ HINT_PATH = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/1000')) / 'thinksm
 PHASE_SOCKET = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/1000')) / 'thinksmart-screen-phase.sock'
 SCREEN_OFF_MINUTES = (1, 3, 5, 10, 30)   # the settings page's choices; 5 by default (config.py)
 SCREENSAVER_MINUTES = (1, 2, 3, 5, 10)
-SCREENSAVER_STYLES = ('classic', 'flip', 'black')
+SCREENSAVER_STYLES = ('classic', 'flip', 'photo', 'black')
 # the blanker's MANUAL_MIN (0%), MAX_BRIGHTNESS (100%) and DIM_BRIGHTNESS (sleep hours) on the 0-100 scale
 
 EV_KEY, EV_SW = 0x01, 0x05
@@ -78,7 +78,7 @@ class Screen:
         self.saver_style = 'flip'
         self.saver_preview_style = ''
         self.ui_hold = False         # page focus/QR/CoWrite hold: prevent idle saver/blank
-        self._seq = time.time_ns()   # unique across client restarts
+        self._seq = 0                # passive until first real activity (prevents cold-boot spurious wake)
         self._blank_seq = 0          # monotonic counter for explicit voice screen-off
         self.saver_preview_seq = 0   # monotonic counter for explicit UI screensaver preview
         self.saver_keep_seq = 0      # monotonic counter to keep screensaver active during swipe
@@ -89,11 +89,11 @@ class Screen:
             self.saver_preview_style = ''
             self._write(activity=True)
 
-    def release(self):
+    def release(self, activity=True):
         if self.held is not False:
             self.held = False
             self.saver_preview_style = ''
-            self._write(activity=True)
+            self._write(activity=activity)
 
     def alarm(self, on):
         """An alarm rings: light the screen (it may be blank) and keep it on; when it stops, blank after
@@ -148,6 +148,8 @@ class Screen:
         before = self.saver_preview_style, self.saver_preview_seq
         if style is not None:
             self.saver_preview_style = style if (isinstance(style, str) and style in SCREENSAVER_STYLES) else ''
+        else:
+            self.saver_preview_style = ''
         if self._write(activity=False, saver_preview=True):
             return True
         self.saver_preview_style, self.saver_preview_seq = before

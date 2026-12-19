@@ -26,6 +26,11 @@ DEFAULT_OTA_BACKUPS_DIR = '/var/backups'
 OTA_SOCK_ENV = 'THINKSMART_OTA_SOCK'
 DEFAULT_OTA_SOCK = '/run/thinksmart-ota-ctl.sock'
 OTA_CTL_SCRIPT = '/usr/local/sbin/thinksmart-ota-ctl'
+HARDWARE_CONF_ENV = 'THINKSMART_HARDWARE_CONF'
+HARDWARE_MODEL_ENV = 'THINKSMART_HARDWARE_MODEL'
+DEFAULT_HARDWARE_CONF = '/etc/thinksmart-hardware.json'
+DEFAULT_HARDWARE_MODEL = 'cd-18781y'
+_HARDWARE_MODEL_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,47}$')
 
 DEFAULT_CONFIG: dict[str, object] = {
     'repo': 'glider110/thinksmart-view',
@@ -50,6 +55,7 @@ _BACKUP_NAME_RE = re.compile(r'^thinksmart-ota-\d{8}-\d{6}(?:-\d+)?$')
 
 _PROTECTED_EXACT_PATHS = frozenset({
     '/etc/thinksmart-ota.json',
+    '/etc/thinksmart-hardware.json',
     '/etc/thinksmart-plugins.json',
     '/etc/thinksmart-admin-proxy.secret',
     '/usr/local/share/thinksmart-monitor/servers.json',
@@ -63,8 +69,10 @@ _PROTECTED_PREFIXES = (
     '/etc/mihomo/',
     '/var/lib/thinksmart-',
     '/var/lib/musegadget/',
+    '/var/lib/musegadget-storage/',
     '/var/lib/musegadget-space/',
     '/opt/musegadget/',
+    '/opt/thinksmart-study-local/',
     '/etc/systemd/system/musegadget.service.d/',
     '/home/ubuntu/.config/thinksmart-',
     '/home/ubuntu/.local/share/thinksmart-client/',
@@ -378,6 +386,7 @@ def build_local_status(
         'installed': inst,
         'check': check,
         'backups': bks,
+        'hardware_model': detect_hardware_model(),
         'sock_ready': bool(ota_sock_path() and os.path.exists(ota_sock_path())),
     }
 
@@ -389,19 +398,78 @@ def resolve_disk_path(remote_path: str, root_prefix: str = '') -> Path:
     return Path(root_prefix).resolve() / rp.lstrip('/')
 
 
-def collect_device_manifest(dev_dir: Path, root_prefix: str = '') -> list[dict[str, object]]:
-    """Collect the canonical 13-module ThinkSmart View manifest matching tools/sync_device.py."""
+def _normalize_hardware_model(raw: object) -> str:
+    val = str(raw or '').strip().lower()
+    return val if _HARDWARE_MODEL_RE.fullmatch(val) else ''
+
+
+def detect_hardware_model(root_prefix: str = '', *, explicit_model: str = '') -> str:
+    """Detect the active device hardware profile ('cd-18781y' 8\" View vs 'sd-x501f' 10.1\" M10)."""
+    cand = _normalize_hardware_model(explicit_model)
+    if cand:
+        return cand
+    if not root_prefix:
+        env_model = _normalize_hardware_model(os.environ.get(HARDWARE_MODEL_ENV, ''))
+        if env_model:
+            return env_model
+        conf_p = Path(os.environ.get(HARDWARE_CONF_ENV, DEFAULT_HARDWARE_CONF))
+    else:
+        conf_p = resolve_disk_path(DEFAULT_HARDWARE_CONF, root_prefix)
+    try:
+        if conf_p.is_file() and not conf_p.is_symlink():
+            raw = json.loads(conf_p.read_text(encoding='utf-8'))
+            if isinstance(raw, dict):
+                fm = _normalize_hardware_model(raw.get('model'))
+                if fm:
+                    return fm
+    except (OSError, ValueError):
+        pass
+
+    # Fallback probe for existing flashed 10.1" M10 units without /etc/thinksmart-hardware.json yet
+    sdx_markers = (
+        '/usr/local/sbin/tas5805m-apply-profile',
+        '/etc/udev/rules.d/99-sdx501f-goodix-touch.rules',
+        '/usr/lib/firmware/tas5805m_dsp_lenovo_sdx501f.bin',
+        '/lib/firmware/tas5805m_dsp_lenovo_sdx501f.bin',
+    )
+    for mp in sdx_markers:
+        try:
+            if resolve_disk_path(mp, root_prefix).is_file():
+                return 'sd-x501f'
+        except OSError:
+            pass
+    if not root_prefix:
+        try:
+            mods_txt = Path('/proc/modules').read_text(encoding='utf-8', errors='ignore')
+            if 'snd_soc_tas5805m_sdx501f ' in mods_txt or 'panel_lenovo_blueberry_jd9365 ' in mods_txt:
+                return 'sd-x501f'
+        except OSError:
+            pass
+    return DEFAULT_HARDWARE_MODEL
+
+
+def collect_device_manifest(dev_dir: Path, root_prefix: str = '', *, hardware_model: str = '') -> list[dict[str, object]]:
+    """Collect the canonical 13-module ThinkSmart manifest plus device/hardware/<model>/ overlay."""
     items: list[dict[str, object]] = []
+    by_remote: dict[str, int] = {}
     dev_dir = Path(dev_dir)
+    _LIB_FILES_644 = frozenset({
+        'thinksmart_http.py', 'thinksmart_plugins.py', 'thinksmart_themes.py', 'thinksmart_photos.py',
+        'thinksmart_ota.py', 'thinksmart_deps.py', 'thinksmart_tz.py', 'thinksmart_muse_policy.py',
+        'thinksmart_muse_ops.py',
+        'thinksmart_subsonic.py', 'thinksmart_fnmusic.py', 'thinksmart_smb_music.py',
+        'thinksmart_smb_vendor.zip', 'thinksmart_wakeword.py', 'thinksmart_wakeword_pinyin.txt',
+        'thinksmart_study_local.py',
+    })
 
     def _is_junk(p: Path) -> bool:
-        return p.name == '.DS_Store' or p.name.startswith('._')
+        return p.name == '.DS_Store' or p.name.startswith('._') or '.sync-conflict-' in p.name
 
     def add_file(mod: str, lp: Path, rp: str, owner: str = 'root', mode: int = 0o644) -> None:
         if _is_junk(lp) or not lp.is_file() or is_protected_user_path(rp):
             return
         data = lp.read_bytes()
-        items.append({
+        entry = {
             'module': mod,
             'local_path': str(lp),
             'remote_path': rp,
@@ -409,7 +477,13 @@ def collect_device_manifest(dev_dir: Path, root_prefix: str = '') -> list[dict[s
             'owner': owner,
             'mode': mode,
             'sha256': hashlib.sha256(data).hexdigest(),
-        })
+        }
+        prev_idx = by_remote.get(rp)
+        if prev_idx is not None:
+            items[prev_idx] = entry
+        else:
+            by_remote[rp] = len(items)
+            items.append(entry)
 
     def add_tree(mod: str, ldir: Path, rdir: str, owner: str = 'root', skip_rel=(), skip_prefixes=()) -> None:
         if not ldir.is_dir():
@@ -513,7 +587,7 @@ def collect_device_manifest(dev_dir: Path, root_prefix: str = '') -> list[dict[s
 
     if (dev_dir / 'system/bin').is_dir():
         for p in sorted((dev_dir / 'system/bin').glob('*')):
-            mode = 0o644 if p.name in ('thinksmart_http.py', 'thinksmart_plugins.py', 'thinksmart_ota.py', 'thinksmart_tz.py', 'thinksmart_muse_policy.py', 'thinksmart_subsonic.py', 'thinksmart_fnmusic.py', 'thinksmart_smb_music.py', 'thinksmart_smb_vendor.zip', 'thinksmart_wakeword.py', 'thinksmart_wakeword_pinyin.txt') else 0o755
+            mode = 0o644 if p.name in _LIB_FILES_644 else 0o755
             add_file('system', p, f'/usr/local/bin/{p.name}', 'root', mode)
     if (dev_dir / 'system/sbin').is_dir():
         for p in sorted((dev_dir / 'system/sbin').glob('*')):
@@ -548,15 +622,171 @@ def collect_device_manifest(dev_dir: Path, root_prefix: str = '') -> list[dict[s
         for p in sorted((dev_dir / 'tests').glob('test_*.py')):
             add_file('tests', p, f'/opt/thinksmart-addons/{p.name}', 'root', 0o755)
 
+    hw_model = detect_hardware_model(root_prefix=root_prefix, explicit_model=hardware_model)
+    hw_dir = dev_dir / 'hardware' / hw_model
+    if hw_dir.is_dir():
+        for p in sorted(hw_dir.rglob('*')):
+            if not p.is_file() or _is_junk(p) or p.suffix in ('.pyc', '.pyo'):
+                continue
+            rel = p.relative_to(hw_dir).as_posix()
+            if rel.endswith(('.example', '.example.conf', '.example.yaml', '.example.json')) or rel == 'README.md':
+                continue
+            if rel.startswith('etc/'):
+                mode = 0o440 if rel.startswith('etc/sudoers.d/') else (0o755 if rel.startswith('etc/NetworkManager/dispatcher.d/') else 0o644)
+                add_file('configs', p, f'/{rel}', 'root', mode)
+            elif rel.startswith('systemd-system/'):
+                add_file('configs', p, f"/etc/systemd/system/{rel[len('systemd-system/'):]}", 'root', 0o644)
+            elif rel.startswith('systemd-user/'):
+                add_file('configs', p, f"/home/ubuntu/.config/systemd/user/{rel[len('systemd-user/'):]}", 'ubuntu', 0o644)
+            elif rel.startswith('user-wireplumber/'):
+                add_file('configs', p, f"/home/ubuntu/.config/wireplumber/main.lua.d/{rel[len('user-wireplumber/'):]}", 'ubuntu', 0o644)
+            elif rel.startswith('user-wireplumber-bt/'):
+                add_file('configs', p, f"/home/ubuntu/.config/wireplumber/bluetooth.lua.d/{rel[len('user-wireplumber-bt/'):]}", 'ubuntu', 0o644)
+            elif rel.startswith('user-pipewire/'):
+                add_file('configs', p, f"/home/ubuntu/.config/pipewire/{rel[len('user-pipewire/'):]}", 'ubuntu', 0o644)
+            elif rel.startswith('system/bin/'):
+                sub = rel[len('system/bin/'):]
+                mode = 0o644 if sub in _LIB_FILES_644 else 0o755
+                add_file('system', p, f'/usr/local/bin/{sub}', 'root', mode)
+            elif rel.startswith('system/sbin/'):
+                sub = rel[len('system/sbin/'):]
+                add_file('system', p, f'/usr/local/sbin/{sub}', 'root', 0o755)
+            elif rel.startswith('firmware/'):
+                sub = rel[len('firmware/'):]
+                # Use canonical /usr/lib/firmware/ (not /lib/firmware/) because /lib -> usr/lib is a symlink on usrmerge Linux
+                add_file('configs', p, f'/usr/lib/firmware/{sub}', 'root', 0o644)
+
     return items
+
+
+_AUX_PROTECTED_LOOPBACK_PORTS = frozenset({
+    22, 8000, 8003,
+    8090, 8091, 8092, 8093, 8094, 8095, 8096, 8097, 8098,
+    9090, 16688, 16689, 18022, 18023, 18090, 18091, 18092,
+})
+
+
+def _validate_aux_proxy_url(raw: object) -> tuple[str, str | None]:
+    import ipaddress as _ip
+    import socket as _sock
+    import urllib.parse as _up
+    if raw is None:
+        return '', None
+    s = str(raw).strip()
+    if not s:
+        return '', None
+    if len(s) > 256 or any(ch.isspace() or ord(ch) < 32 for ch in s):
+        return '', '代理地址不能包含空格或控制字符'
+    try:
+        parsed = _up.urlsplit(s)
+        port = parsed.port
+    except ValueError:
+        return '', '代理地址或端口格式无效'
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return '', '代理地址仅支持 http:// 或 https:// 协议'
+    if parsed.username is not None or parsed.password is not None:
+        return '', '代理地址不支持内嵌账号密码'
+    if parsed.path not in ('', '/') or parsed.query or parsed.fragment:
+        return '', '代理地址不应包含路径或查询参数'
+    if port is not None and not (1 <= port <= 65535):
+        return '', '代理端口无效'
+    host = parsed.hostname.lower().rstrip('.')
+    if not host or '%' in host:
+        return '', '代理主机名无效'
+    eff_port = port if port is not None else (443 if parsed.scheme == 'https' else 80)
+
+    def _check_ip(ip_o) -> str | None:
+        if isinstance(ip_o, _ip.IPv6Address) and ip_o.ipv4_mapped is not None:
+            ip_o = ip_o.ipv4_mapped
+        if ip_o.is_unspecified or ip_o.is_link_local or ip_o.is_multicast or ip_o.is_reserved:
+            return '代理地址不能指向受限或保留 IP'
+        if ip_o.is_loopback and eff_port in _AUX_PROTECTED_LOOPBACK_PORTS:
+            return '代理端口指向受保护的本机内部服务，已拦截'
+        return None
+
+    try:
+        ip_obj = _ip.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        err_ip = _check_ip(ip_obj)
+        if err_ip:
+            return '', err_ip
+    elif host in ('localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback') or host.endswith('.localhost'):
+        if eff_port in _AUX_PROTECTED_LOOPBACK_PORTS:
+            return '', '代理端口指向受保护的本机内部服务，已拦截'
+    elif all(bool(re.fullmatch(r'(?:0x[0-9a-f]+|0[0-7]+|\d+)', p)) for p in host.split('.')):
+        return '', '不支持非常规数字格式的代理主机名'
+    else:
+        try:
+            infos = _sock.getaddrinfo(host, eff_port, 0, _sock.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for _fam, _st, _pr, _cn, sockaddr in infos:
+            ip_s = str(sockaddr[0]).split('%', 1)[0]
+            try:
+                resolved = _ip.ip_address(ip_s)
+            except ValueError:
+                continue
+            err_r = _check_ip(resolved)
+            if err_r:
+                return '', err_r
+    return s.rstrip('/'), None
 
 
 def validate_ota_payload(body: object) -> tuple[dict[str, object] | None, str | None]:
     if not isinstance(body, dict):
         return None, '请求必须是 JSON 对象'
     action = str(body.get('action') or '').strip().lower()
-    if action not in ('status', 'config', 'check', 'apply', 'rollback'):
+    if action not in (
+        'status', 'config', 'check', 'apply', 'rollback',
+        'deps-check', 'deps-repair', 'clash-status', 'clash-install', 'clash-uninstall', 'components-check',
+        'clash-sub-status', 'clash-sub-import', 'clash-sub-rollback',
+        'study-local-status', 'study-local-install', 'study-local-uninstall',
+    ):
         return None, f'不支持的 OTA 操作: {action or "empty"}'
+    if action in ('clash-sub-status', 'clash-sub-rollback', 'clash-uninstall', 'study-local-status', 'study-local-uninstall'):
+        return {'action': action}, None
+    if action == 'clash-sub-import':
+        mode = str(body.get('mode') or '').strip().lower()
+        if mode not in ('url', 'yaml'):
+            return None, '导入模式仅支持 url 或 yaml'
+        out_sub: dict[str, object] = {'action': 'clash-sub-import', 'mode': mode}
+        if mode == 'url':
+            use_saved = bool(body.get('use_saved'))
+            if 'use_saved' in body and not isinstance(body.get('use_saved'), bool):
+                return None, 'use_saved 必须是布尔值'
+            out_sub['use_saved'] = use_saved
+            if not use_saved:
+                raw_u = str(body.get('url') or '').strip()
+                if not raw_u or len(raw_u) > 2048 or any(ch.isspace() or ord(ch) < 32 for ch in raw_u):
+                    return None, '订阅链接格式无效'
+                out_sub['url'] = raw_u
+            px, px_err = _validate_aux_proxy_url(body.get('proxy_url'))
+            if px_err:
+                return None, px_err
+            if px:
+                out_sub['proxy_url'] = px
+        else:
+            raw_y = body.get('yaml_text')
+            if not isinstance(raw_y, str) or not raw_y.strip():
+                return None, '请粘贴或上传 Clash YAML 配置内容'
+            if len(raw_y.encode('utf-8')) > 2 * 1024 * 1024:
+                return None, 'YAML 配置体积不能超过 2 MiB'
+            out_sub['yaml_text'] = raw_y
+        return out_sub, None
+    if action in ('deps-repair', 'clash-install', 'study-local-install', 'components-check'):
+        px, px_err = _validate_aux_proxy_url(body.get('proxy_url'))
+        if px_err:
+            return None, px_err
+        out: dict[str, object] = {'action': action}
+        if px:
+            out['proxy_url'] = px
+        if action in ('clash-install', 'study-local-install'):
+            if 'force' in body and not isinstance(body.get('force'), bool):
+                return None, 'force 必须是布尔值'
+            out['force'] = bool(body.get('force'))
+        return out, None
     if action == 'config':
         cfg_patch = body.get('config') if isinstance(body.get('config'), dict) else {
             k: body[k] for k in DEFAULT_CONFIG if k in body
@@ -594,7 +824,7 @@ def _resolve_ctl_script() -> str | None:
     return None
 
 
-def _run_direct_ctl_sync(payload: dict) -> dict:
+def _run_direct_ctl_sync(payload: dict, timeout: float = 45.0) -> dict:
     import subprocess
     import sys
 
@@ -620,9 +850,39 @@ def _run_direct_ctl_sync(payload: dict) -> dict:
             args.append(str(payload['backup']))
     elif action == 'config':
         args.extend(['config', json.dumps(payload.get('config') or {}, ensure_ascii=False)])
+    elif action in ('deps-check', 'clash-status', 'clash-uninstall', 'clash-sub-status', 'clash-sub-rollback', 'study-local-status', 'study-local-uninstall'):
+        args.append(action)
+    elif action == 'clash-sub-import':
+        args.extend(['clash-sub-import', '--stdin'])
+    elif action == 'deps-repair':
+        args.append('deps-repair')
+        if payload.get('proxy_url'):
+            args.extend(['--proxy', str(payload['proxy_url'])])
+    elif action in ('clash-install', 'study-local-install'):
+        args.append(action)
+        if payload.get('proxy_url'):
+            args.extend(['--proxy', str(payload['proxy_url'])])
+        if payload.get('force'):
+            args.append('--force')
+    elif action == 'components-check':
+        args.append('components-check')
+        if payload.get('proxy_url'):
+            args.extend(['--proxy', str(payload['proxy_url'])])
     else:
         return {'ok': False, 'error': f'不支持的操作: {action}'}
-    r = subprocess.run(args, capture_output=True, text=True, timeout=45)
+    stdin_text = json.dumps(payload, ensure_ascii=False) if action == 'clash-sub-import' else None
+    try:
+        r = subprocess.run(
+            args,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=max(10.0, float(timeout or 45.0)),
+        )
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': 'OTA 更新控制响应超时: TimeoutExpired'}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {'ok': False, 'error': f'ota-ctl 执行失败: {type(exc).__name__}'}
     out = (r.stdout or '').strip().splitlines()
     if out:
         with contextlib.suppress(Exception):
@@ -635,7 +895,7 @@ def _run_direct_ctl_sync(payload: dict) -> dict:
 async def call_ota_ctl_async(payload: dict, timeout: float = 40.0) -> dict:
     import asyncio
     if os.environ.get('THINKSMART_OTA_CTL_DIRECT') == '1':
-        return await asyncio.get_running_loop().run_in_executor(None, _run_direct_ctl_sync, payload)
+        return await asyncio.get_running_loop().run_in_executor(None, lambda: _run_direct_ctl_sync(payload, timeout=timeout))
 
     sock_path = ota_sock_path()
     action = str(payload.get('action') or 'status').strip()
@@ -652,13 +912,16 @@ async def call_ota_ctl_async(payload: dict, timeout: float = 40.0) -> dict:
             rd, wr = await asyncio.wait_for(asyncio.open_unix_connection(sock_path), timeout=2.5)
             connected = True
             try:
+                deadline = asyncio.get_running_loop().time() + float(timeout)
                 msg = (json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
                 wr.write(msg)
-                await wr.drain()
+                rem_w = deadline - asyncio.get_running_loop().time()
+                if rem_w <= 0:
+                    raise TimeoutError('ota ctl socket write timeout')
+                await asyncio.wait_for(wr.drain(), timeout=rem_w)
                 with contextlib.suppress(OSError):
                     wr.write_eof()
                 buf = bytearray()
-                deadline = asyncio.get_running_loop().time() + float(timeout)
                 while len(buf) < 131072:
                     rem = deadline - asyncio.get_running_loop().time()
                     if rem <= 0:
@@ -683,7 +946,9 @@ async def call_ota_ctl_async(payload: dict, timeout: float = 40.0) -> dict:
                 st['ctl_warning'] = f'root_sock_err:{type(exc).__name__}'
                 return st
             if connected:
-                return {'ok': False, 'error': f'OTA 更新控制响应超时或中断: {type(exc).__name__}'}
+                if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                    return {'ok': False, 'error': f'OTA 更新控制响应超时: {type(exc).__name__}'}
+                return {'ok': False, 'error': f'OTA 更新控制连接中断: {type(exc).__name__}'}
             return {'ok': False, 'error': f'无法连接 OTA 更新控制服务: {type(exc).__name__}'}
 
     if action == 'status':

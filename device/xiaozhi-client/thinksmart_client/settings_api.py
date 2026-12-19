@@ -325,7 +325,7 @@ def register(app, client, origin_ok):
     async def set_assistant(values, skip_hub_sync=False):
         nonlocal _saved_voice_snap
         _saved_voice_snap = None
-        own = {k: v for k, v in values.items() if k in assistant.LIMITS or k in ('wake_words', 'custom_wake_words', 'wake_verify', 'wake_sound', 'muse_wake_enabled', 'muse_wake_word')}
+        own = {k: v for k, v in values.items() if k in assistant.LIMITS or k in ('wake_words', 'custom_wake_words', 'wake_verify', 'wake_local_verify', 'wake_sound', 'muse_wake_enabled', 'muse_wake_word')}
         rest = {k: v for k, v in values.items() if k not in own}
         if own:
             try:
@@ -498,7 +498,7 @@ def register(app, client, origin_ok):
         q = (request.query.get('q') or '').strip()[:40]
         if not q:
             return web.json_response({'ok': True, 'items': []}, headers={'Cache-Control': 'no-store'})
-        st, data = await ask(HOME + '/api/home/cities/search?' + urlencode({'q': q}), timeout=7.0)
+        st, data = await ask(HOME + '/api/home/cities/search?' + urlencode({'q': q}), timeout=14.0)
         if st == 200 and isinstance(data, dict) and data.get('ok'):
             return web.json_response({
                 'ok': True,

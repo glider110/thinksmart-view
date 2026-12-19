@@ -141,17 +141,17 @@ class MuseDualWakeTests(unittest.TestCase):
             [wk.PRESETS[0][0], wk.PRESETS[1][0], assistant.MUSE_DEFAULT_WAKE_WORD],
         )
         kw_lines = assistant.kws_keyword_lines(enabled_cfg)
-        # r65 (Claude 12-14): 小智 follows the slider minus 0.04; Muse has 6 variants (+ miù zī, méi yǒu sī)
+        # 6 human-matched Muse variants (with méi yǒu sī, miù sǐ, mì sī; high-FP mò/mù/miào sī dropped)
         self.assertEqual(kw_lines[:2], ['n ǐ h ǎo x iǎo zh ì :2 #0.21 @你好小智', wk.PRESETS[1][0]])
         self.assertEqual(
             kw_lines[2:],
             [
-                'n ǐ h ǎo m iù s ī :2.8 #0.16 @你好缪斯',
-                'n ǐ h ǎo m iū s ī :2.6 #0.18 @你好缪斯',
-                'n ǐ h ǎo m iù s ǐ :2.4 #0.18 @你好缪斯',
-                'n ǐ h ǎo m iào s ī :2.2 #0.2 @你好缪斯',
-                'n ǐ h ǎo m iù z ī :2.6 #0.18 @你好缪斯',
-                'n ǐ h ǎo m éi y ǒu s ī :2.4 #0.2 @你好缪斯',
+                'n ǐ h ǎo m iù s ī :2.6 #0.17 @你好缪斯',
+                'n ǐ h ǎo m iū s ī :2.4 #0.2 @你好缪斯',
+                'n ǐ h ǎo m iù z ī :2.4 #0.2 @你好缪斯',
+                'n ǐ h ǎo m iù s ǐ :2.4 #0.2 @你好缪斯',
+                'n ǐ h ǎo m éi y ǒu s ī :2.5 #0.2 @你好缪斯',
+                'n ǐ h ǎo m ì s ī :2.3 #0.21 @你好缪斯',
             ],
         )
         self.assertEqual(assistant.kws_effective_paths(enabled_cfg), 12)
@@ -161,12 +161,12 @@ class MuseDualWakeTests(unittest.TestCase):
         self.assertEqual(
             assistant.kws_keyword_lines(scaled_cfg)[2:],
             [
-                'n ǐ h ǎo m iù s ī :3.3 #0.15 @你好缪斯',
-                'n ǐ h ǎo m iū s ī :3.1 #0.17 @你好缪斯',
-                'n ǐ h ǎo m iù s ǐ :2.9 #0.17 @你好缪斯',
-                'n ǐ h ǎo m iào s ī :2.7 #0.19 @你好缪斯',
-                'n ǐ h ǎo m iù z ī :3.1 #0.17 @你好缪斯',
-                'n ǐ h ǎo m éi y ǒu s ī :2.9 #0.19 @你好缪斯',
+                'n ǐ h ǎo m iù s ī :3.1 #0.16 @你好缪斯',
+                'n ǐ h ǎo m iū s ī :2.9 #0.18 @你好缪斯',
+                'n ǐ h ǎo m iù z ī :2.9 #0.18 @你好缪斯',
+                'n ǐ h ǎo m iù s ǐ :2.9 #0.18 @你好缪斯',
+                'n ǐ h ǎo m éi y ǒu s ī :3 #0.18 @你好缪斯',
+                'n ǐ h ǎo m ì s ī :2.8 #0.19 @你好缪斯',
             ],
         )
         high_th_cfg = {**enabled_cfg, 'kws_score': 2.0, 'kws_threshold': 0.4}
@@ -174,12 +174,12 @@ class MuseDualWakeTests(unittest.TestCase):
         self.assertEqual(
             assistant.kws_keyword_lines(high_th_cfg)[2:],
             [
-                'n ǐ h ǎo m iù s ī :2.8 #0.2 @你好缪斯',
-                'n ǐ h ǎo m iū s ī :2.6 #0.22 @你好缪斯',
-                'n ǐ h ǎo m iù s ǐ :2.4 #0.22 @你好缪斯',
-                'n ǐ h ǎo m iào s ī :2.2 #0.24 @你好缪斯',
-                'n ǐ h ǎo m iù z ī :2.6 #0.22 @你好缪斯',
-                'n ǐ h ǎo m éi y ǒu s ī :2.4 #0.24 @你好缪斯',
+                'n ǐ h ǎo m iù s ī :2.6 #0.25 @你好缪斯',
+                'n ǐ h ǎo m iū s ī :2.4 #0.27 @你好缪斯',
+                'n ǐ h ǎo m iù z ī :2.4 #0.27 @你好缪斯',
+                'n ǐ h ǎo m iù s ǐ :2.4 #0.27 @你好缪斯',
+                'n ǐ h ǎo m éi y ǒu s ī :2.5 #0.27 @你好缪斯',
+                'n ǐ h ǎo m ì s ī :2.3 #0.28 @你好缪斯',
             ],
         )
 
@@ -893,19 +893,34 @@ class MuseDualWakeTests(unittest.TestCase):
         expected_cmd_names = [
             'thinksmart.alarm.json',
             'thinksmart.broadcast.json',
+            'thinksmart.camera.call.json',
+            'thinksmart.camera.snap.json',
             'thinksmart.card.json',
+            'thinksmart.converse.json',
             'thinksmart.device.display.json',
             'thinksmart.device.music.json',
             'thinksmart.device.navigate.json',
             'thinksmart.device.scene.json',
+            'thinksmart.device.sensors.json',
             'thinksmart.device.status.json',
+            'thinksmart.env.weather.json',
             'thinksmart.home.brief.json',
             'thinksmart.home.checkin.json',
             'thinksmart.home.countdown.json',
             'thinksmart.home.message.json',
             'thinksmart.home.schedule.json',
+            'thinksmart.mic.listen.json',
+            'thinksmart.monitor.nodes.json',
+            'thinksmart.music.library.json',
             'thinksmart.notify.json',
+            'thinksmart.ops.lan.json',
+            'thinksmart.ops.ssh.json',
+            'thinksmart.photo.control.json',
+            'thinksmart.proxy.clash.json',
+            'thinksmart.sys.diag.json',
             'thinksmart.time.json',
+            'thinksmart.tutor.history.json',
+            'thinksmart.xiaozhi.memory.json',
         ]
         self.assertEqual([p.name for p in cmd_files], expected_cmd_names)
         for p in cmd_files:
@@ -1181,7 +1196,7 @@ class MuseDualWakeTests(unittest.TestCase):
             'id="museQrModal"',
             '/qrcode.js',
             'dock-9',
-            "DEFAULT_OFF_PLUGINS = new Set(['muse'])",
+            "DEFAULT_OFF_PLUGINS = new Set(['muse', 'tide'])",
             'openMusePage',
             'closeMusePage',
             "if (a.id === 'muse' && !pluginOn('muse')) return;",
@@ -1634,7 +1649,7 @@ class MuseDualWakeTests(unittest.TestCase):
                     return False
 
             async def _run():
-                with mock.patch.dict(os.environ, {'THINKSMART_MUSE_WATCH_SEC': '10'}), \
+                with mock.patch.dict(os.environ, {'THINKSMART_MUSE_WATCH_SEC': '10', 'THINKSMART_PLUGINS_FILE': str(plg_p)}), \
                      mock.patch.object(muse_bridge, 'announce_sync', side_effect=lambda text, tag='': spoken.append((text, tag)) or True):
                     fail_inbox = td_p / 'fail_inbox.json'
                     with mock.patch.dict(os.environ, {'THINKSMART_MUSE_INBOX': str(fail_inbox), 'THINKSMART_MUSE_SOCK': str(sock_p)}):
