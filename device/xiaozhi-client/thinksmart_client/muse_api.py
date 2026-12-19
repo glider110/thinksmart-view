@@ -56,7 +56,9 @@ DEFAULT_DEVICE_STATE_PATH = '/var/lib/musegadget/device_state.json'
 MAX_INBOX_ITEMS = 50
 MAX_WATCH_TASKS = 3
 MAX_SPEAK_TASKS = 8
-MAX_SPEAK_CHARS = 195
+# owner choice 2026-12-19: 195 truncated long replies mid-sentence with
+# '完整内容已同步到大屏页面'; speak the whole reply instead
+MAX_SPEAK_CHARS = 3000
 MAX_STREAM_CHARS = 32768
 WATCH_TIMEOUT_S = 600.0
 PROBE_TTL_S = 2.5
