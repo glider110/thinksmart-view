@@ -1413,12 +1413,6 @@ class Client:
             self._wake_test_seq = getattr(self, '_wake_test_seq', 0) + 1
         if source != 'voice':
             self.backlog = None
-        if source == 'voice' and self.state == 'speaking':
-            # owner choice 2026-12-19: long TTS replies were interrupted by
-            # the device hearing its own playback as the wake word; while
-            # speaking, only a screen tap interrupts
-            log.info('wake (voice) suppressed: speaking')
-            return
         if self._intercom_active() or self._muse_call_active():
             log.info('wake (%s) suppressed: call active', source)
             self.backlog = None
