@@ -571,7 +571,9 @@ class Kws:
                 if (k + 2 < n and a[0] == 'm' and a[2] in ('ei', 'i')
                         and syls[k + 1][0] in ('y', '') and syls[k + 1][2] in ('ou', 'iu')):
                     si = syls[k + 2]
-                    if si[2] == 'i' and ((si[0] == 's' and si[3] != 4)
+                    # sh/c accepted too: real calls decode as méi yǒu shí méi yǒu
+                    # (device log 2026-12-19) and were rejected as mumu_reject
+                    if si[2] == 'i' and ((si[0] in ('s', 'sh', 'c') and si[3] != 4)
                                          or (si[0] == 'z' and si[3] in (1, 0))):
                         return 3
                     return 0
@@ -591,6 +593,11 @@ class Kws:
                     return True, 'mumu_ok'
                 if j + 1 < n and unit_at(j + 1):
                     return True, 'mumu_ok_gap'
+                # truncated second unit at the end of the decode window:
+                # méi yǒu shí méi yǒu (the final sī fell outside the window)
+                if (j + 1 < n and syls[j][0] == 'm' and syls[j][2] in ('ei', 'i')
+                        and syls[j + 1][0] in ('y', '') and syls[j + 1][2] in ('ou', 'iu')):
+                    return True, 'mumu_ok_trunc'
             return False, 'mumu_reject'
 
         return True, 'other'
