@@ -184,6 +184,11 @@ def judge_muse(text):
             return True, 'asr_far_mi'
         elif g == 'zh' and p == 'mei' and i + 3 == n and nxt == 'you' and sy[i + 2] in _MEIYOU_END:
             return True, 'asr_far_meiyou'      # 没有事的 / 没有四个 / 没有时间 still turned away
+    # owner pronunciation (2026-12-19): his 你好缪斯 decodes as
+    # 啊你好没有我穿干 / 银行没有可以 — accept a méi yǒu pair in a short
+    # window; the KWS hit already matched the tuned keyword variants
+    if len(sy) <= 8 and any(sy[i] == 'mei' and sy[i + 1] == 'you' for i in range(len(sy) - 1)):
+        return True, 'asr_meiyou_loose'
     if any(p in _GREET_SYL for p in sy[:3]) and len(sy) <= 4:
         return False, 'asr_greeting_other'
     return False, 'asr_other'
