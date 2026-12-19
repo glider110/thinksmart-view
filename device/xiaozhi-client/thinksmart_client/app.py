@@ -1430,7 +1430,9 @@ class Client:
             self._wake_test_seq = getattr(self, '_wake_test_seq', 0) + 1
         if source != 'voice':
             self.backlog = None
-        if source == 'voice' and self.state == 'speaking':
+        if source == 'voice' and route == 'muse' and self.state == 'speaking':
+            # only the Muse wake word is suppressed; 菠萝菠萝 (route default)
+            # can still interrupt Xiaozhi mid-speech, as the owner expects
             # owner choice 2026-12-19: long TTS replies mention Muse, the
             # device hears its own playback as 你好缪斯 (verified in journal
             # 14:54, heard '你好 milse', accepted) and interrupts itself;
