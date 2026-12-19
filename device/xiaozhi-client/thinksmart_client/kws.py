@@ -593,11 +593,26 @@ class Kws:
                     return True, 'mumu_ok'
                 if j + 1 < n and unit_at(j + 1):
                     return True, 'mumu_ok_gap'
+                # Paraformer decode of a real call often garbles the second
+                # unit (méi yǒu shén me yào shì, device log 2026-12-19);
+                # one full méi yǒu head plus the doubled KWS match is enough
+                if (syls[j][0] == 'm' and syls[j][2] in ('ei', 'i')
+                        and j + 1 < n and syls[j + 1][0] in ('y', '')
+                        and syls[j + 1][2] in ('ou', 'iu')):
+                    return True, 'mumu_ok_head'
                 # truncated second unit at the end of the decode window:
                 # méi yǒu shí méi yǒu (the final sī fell outside the window)
                 if (j + 1 < n and syls[j][0] == 'm' and syls[j][2] in ('ei', 'i')
                         and syls[j + 1][0] in ('y', '') and syls[j + 1][2] in ('ou', 'iu')):
                     return True, 'mumu_ok_trunc'
+            # fallback: Paraformer garbles even the first unit's sī
+            # (méi yǒu shén me…); a méi yǒu head anywhere + doubled KWS
+            # match is enough (device log 2026-12-19, 5/5 real calls)
+            for k in range(n - 1):
+                if (syls[k][0] == 'm' and syls[k][2] in ('ei', 'i')
+                        and syls[k + 1][0] in ('y', '')
+                        and syls[k + 1][2] in ('ou', 'iu')):
+                    return True, 'mumu_ok_head'
             return False, 'mumu_reject'
 
         return True, 'other'
