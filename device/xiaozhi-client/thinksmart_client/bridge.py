@@ -835,7 +835,7 @@ MUSIC_TOOLS = [
 _MY_TOOLS = (
     'self.music.play', 'self.music.control', 'self.music.sleep_timer', 'self.study.focus',
     'self.music.ambient', 'self.home.timer', 'self.home.message', 'self.home.reminder',
-    'self.home.countdown', 'self.server.status', 'self.tutor.explain',
+    'self.home.countdown', 'self.home.photos', 'self.server.status', 'self.tutor.explain',
     'self.tutor.dictation', 'self.study.summary', 'self.podcast.play', 'self.podcast.control',
 )
 
