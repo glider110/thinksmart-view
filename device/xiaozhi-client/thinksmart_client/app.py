@@ -137,6 +137,23 @@ def fit_tts_text(text, limit=KIOSK_TTS_MAX_CHARS):
     return cut[:end + 1] if end >= limit // 2 else cut
 
 
+def split_tts_chunks(text, limit=190):
+    """Split long text into hub-sized chunks at sentence boundaries (2026-12-19:
+    say_internal used to speak only the first ~200 chars and stop)."""
+    s = str(text or '').strip()
+    chunks = []
+    while len(s) > limit:
+        cut = s[:limit]
+        end = max(cut.rfind(ch) for ch in _TTS_STOPS)
+        if end < limit // 2:
+            end = limit - 1
+        chunks.append(s[:end + 1].strip())
+        s = s[end + 1:].strip()
+    if s:
+        chunks.append(s)
+    return [c for c in chunks if c]
+
+
 def describe(option):
     vendor = option['vendor']
     if vendor not in VENDORS:
@@ -2384,7 +2401,8 @@ class Client:
             if test_id not in self._wake_test_canceled:
                 self._wake_test_canceled.append(test_id)
             if (self._wake_test_session != (seq, test_id)
-                    or getattr(self, '_verifying_wake', 0) > 0
+                    or (getattr(self, '_verifying_wake', 0) > 0
+                and not getattr(self, '_internal_say_playing', False))
                     or 0 < self._wake_test_until <= time.monotonic()):
                 return False
         self._wake_test_session = None
@@ -3907,54 +3925,11 @@ class Client:
             say_lock = self._internal_say_lock = asyncio.Lock()
         try:
             async with say_lock:
-                if self._say_internal_blocked():
-                    return False
-                raw = await self._speech(fit_tts_text(text))
-                if not raw:
-                    return False
-                if tag_s and self._internal_say_tags.get(tag_s, 0) > start_gen:
-                    return False
-                if self._say_internal_blocked():
-                    return False
-                clips = await asyncio.to_thread(self._clip_sound, raw)
-                if not clips:
-                    return False
-                stereo = np.concatenate(clips)
-                if len(stereo) == 0:
-                    return False
-                if tag_s and self._internal_say_tags.get(tag_s, 0) > start_gen:
-                    return False
-                if self._say_internal_blocked():
-                    return False
-                clip_sec = len(stereo) / float(OUT_RATE)
-                self._internal_say_playing = True
-                try:
-                    self.audio.player.push(stereo)
-                    bg = getattr(self.audio, 'background', None)
-                    if bg is not None and hasattr(self, 'background_target'):
-                        bg.target = self.background_target()
-                    tw = getattr(self, '_ticker_wake', None)
-                    if tw is not None:
-                        tw.set()
-                    deadline = time.monotonic() + max(0.3, clip_sec) + 1.5
-                    while time.monotonic() < deadline:
-                        if self._say_internal_blocked():
-                            self.audio.player.trim(0)
-                            return False
-                        if tag_s and self._internal_say_tags.get(tag_s, 0) > start_gen:
-                            self.audio.player.trim(0)
-                            return False
-                        if self.audio.player.buffered() <= 0.05:
-                            break
-                        await asyncio.sleep(0.08)
-                    if self.audio.player.buffered() > 0.05:
-                        self.audio.player.trim(0)
+                # long replies speak chunk by chunk (hub limit ~200 chars);
+                # before 2026-12-19 only the first chunk was spoken
+                for chunk_text in split_tts_chunks(text):
+                    if not await self._say_one_chunk(chunk_text, tag_s, start_gen):
                         return False
-                except asyncio.CancelledError:
-                    self.audio.player.trim(0)
-                    raise
-                finally:
-                    self._internal_say_playing = False
                 return True
         except asyncio.CancelledError:
             raise
@@ -3964,6 +3939,57 @@ class Client:
         finally:
             if from_duck:
                 await self._unduck_music_study()
+
+    async def _say_one_chunk(self, text, tag_s, start_gen):
+        if self._say_internal_blocked():
+            return False
+        raw = await self._speech(fit_tts_text(text))
+        if not raw:
+            return False
+        if tag_s and self._internal_say_tags.get(tag_s, 0) > start_gen:
+            return False
+        if self._say_internal_blocked():
+            return False
+        clips = await asyncio.to_thread(self._clip_sound, raw)
+        if not clips:
+            return False
+        stereo = np.concatenate(clips)
+        if len(stereo) == 0:
+            return False
+        if tag_s and self._internal_say_tags.get(tag_s, 0) > start_gen:
+            return False
+        if self._say_internal_blocked():
+            return False
+        clip_sec = len(stereo) / float(OUT_RATE)
+        self._internal_say_playing = True
+        try:
+            self.audio.player.push(stereo)
+            bg = getattr(self.audio, 'background', None)
+            if bg is not None and hasattr(self, 'background_target'):
+                bg.target = self.background_target()
+            tw = getattr(self, '_ticker_wake', None)
+            if tw is not None:
+                tw.set()
+            deadline = time.monotonic() + max(0.3, clip_sec) + 1.5
+            while time.monotonic() < deadline:
+                if self._say_internal_blocked():
+                    self.audio.player.trim(0)
+                    return False
+                if tag_s and self._internal_say_tags.get(tag_s, 0) > start_gen:
+                    self.audio.player.trim(0)
+                    return False
+                if self.audio.player.buffered() <= 0.05:
+                    break
+                await asyncio.sleep(0.08)
+            if self.audio.player.buffered() > 0.05:
+                self.audio.player.trim(0)
+                return False
+        except asyncio.CancelledError:
+            self.audio.player.trim(0)
+            raise
+        finally:
+            self._internal_say_playing = False
+        return True
 
     async def broadcast_internal(
         self,
