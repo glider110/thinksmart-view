@@ -226,6 +226,22 @@ def kws_keyword_lines(cfg, *, muse_allowed=True, en_phones=False):
                     line = f'n ǐ h ǎo {toks} :{sc:g} #{th:g} @{MUSE_DEFAULT_LABEL}'
                     if line not in words:
                         words.append(line)
+        elif mw_lbl == '缪斯缪斯':
+            # Repeated Muse wake phrase ("Muse Muse"): same multi-variant
+            # acoustic tuning as the 你好缪斯 default, doubled for the repeated
+            # phrase. A single raw line is far less sensitive than the tuned
+            # default (device-verified 2026-12-15; lost in the v1.2.7 OTA
+            # because it only lived on-device, so it lives in the repo now).
+            # Music false wakes are guarded by the local verifier requiring
+            # two mu-si units (kws.py), so keep the loose variants.
+            m_delta = max(0.0, base_th - 0.16) * 0.3
+            for toks, d_sc, th0 in (('m iù s ī', 0.8, 0.13), ('m iū s ī', 0.6, 0.15), ('m iù s ǐ', 0.4, 0.15),
+                                    ('m iào s ī', 0.2, 0.17), ('m iù z ī', 0.6, 0.15), ('m éi y ǒu s ī', 0.4, 0.17)):
+                sc = min(3.2, round(base_sc + d_sc, 2))
+                th = min(0.40, max(th0, round(th0 + m_delta, 2)))
+                line = f'{toks} {toks} :{sc:g} #{th:g} @缪斯缪斯'
+                if line not in words:
+                    words.append(line)
         elif mw not in words:
             words.append(mw)
     return words
