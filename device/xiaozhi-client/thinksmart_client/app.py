@@ -3588,10 +3588,19 @@ class Client:
                                 (await r.text())[:120])
                     return None
 
-            if shared is not None:
-                return await _do_tts(shared)
-            async with aiohttp.ClientSession(timeout=t_out, trust_env=False) as s:
-                return await _do_tts(s)
+            # Edge TTS occasionally returns no audio for a chunk (seen
+            # 2026-12-19 mid-reply); retry instead of dropping the chunk
+            for attempt in range(3):
+                if shared is not None:
+                    clip = await _do_tts(shared)
+                else:
+                    async with aiohttp.ClientSession(timeout=t_out, trust_env=False) as s:
+                        clip = await _do_tts(s)
+                if clip:
+                    return clip
+                if attempt < 2:
+                    await asyncio.sleep(1.5)
+            return None
         except Exception as e:
             log.warning('the hub did not synthesise %d characters: %s', len(text), e)
         return None
