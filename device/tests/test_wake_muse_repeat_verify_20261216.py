@@ -63,9 +63,15 @@ class MuseRepeatVerifyTests(unittest.TestCase):
             self.assertTrue(ok, f'{heard!r} should pass, got {why}')
 
     def test_single_unit_from_lyrics_rejected(self):
-        for heard in ('wǒ méi yǒu sī niàn', 'miù sī', 'méi yǒu shí jiān', 'méi yǒu shì'):
+        # 2026-12-19: Paraformer garbles real calls to méi yǒu shén me…,
+        # so a méi yǒu head is accepted (lyric false-wake risk accepted
+        # for wake reliability); bare single units still reject
+        for heard in ('miù sī',):
             ok, why = self._verify(heard)
             self.assertFalse(ok, f'{heard!r} should reject, got {why}')
+        for heard in ('méi yǒu shén me yào shì', 'méi yǒu shí méi yǒu'):
+            ok, why = self._verify(heard)
+            self.assertTrue(ok, f'{heard!r} should pass, got {why}')
 
     def test_custom_muse_label_is_locally_verified(self):
         cfg = {'muse_wake_enabled': True,
