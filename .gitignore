@@ -21,6 +21,12 @@ device/xiaozhi-hub/main/xiaozhi-server/models/
 device/xiaozhi-hub/main/xiaozhi-server/music/
 /dist/
 
+# Godfery local runtime data
+device/drive/cache/
+device/drive/index.json
+device/drive/progress.json
+device/podcast/progress.json
+device/podcast/subscriptions.json
 # Local Muse state and credentials, including copies from device diagnostics
 muse_storage.json
 muse_storage.json.*
