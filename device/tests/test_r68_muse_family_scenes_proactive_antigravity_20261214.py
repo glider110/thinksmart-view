@@ -228,9 +228,9 @@ class UiAndAdminPolicyContractsTests(unittest.TestCase):
         pro_ids = ('museProEn', 'museProAlarm', 'museProCheckin', 'museProOverdueMin', 'museProMonitor', 'museProLight')
         for eid in pro_ids:
             self.assertIn(f'id="{eid}"', adm_html)
-        ns_line = next(ln for ln in adm_html.splitlines() if 'const notSetting = new Set(' in ln)
+        policy = adm_html[adm_html.index('<section class="view" data-view="muse"'):adm_html.index('<section class="view" data-view="cfg"')]
         for eid in pro_ids:
-            self.assertIn(eid, ns_line)
+            self.assertIn(f'id="{eid}"', policy)
         self.assertIn('proactive_reports', adm_html)
 
 
@@ -300,6 +300,8 @@ class ScheduleCheckinSceneBroadcastEndToEndTests(unittest.TestCase):
                                         '3': ['英语', '语文', '数学', '体育', '信息', '音乐'],
                                     },
                                 }
+                                # Claude r108: the example it comes with is nobody's timetable, the first import just goes in
+                                self.assertEqual((await cli.post('/home/schedule', json=imp_body)).status, 200)
                                 # Claude r70: replacing a timetable that already has classes waits for the user's yes
                                 r_imp_nc = await cli.post('/home/schedule', json=imp_body)
                                 self.assertEqual(r_imp_nc.status, 409)

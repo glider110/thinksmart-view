@@ -41,7 +41,8 @@ DEFAULTS = {
     # digital gain in front of the wake word model (not its quiet gate): it misses more at low
     # levels; with 10 dB eval/wake missed 15% -> 7% at -30 dBFS, 39% -> 32% across the room
     'kws_gain_db': 10,
-    # second look at each wake word hit (wake_verify.py): 'hub' asks the hub's speech recogniser
+    # second look at each wake word hit (wake_verify.py): 'hub' asks the hub's speech recogniser, only for
+    # the words wake_local_verify cannot check on this device (r106)
     # whether the wake word is really there, '' trusts the wake word model. Off for now: the hub
     # takes 2-2.5 s here, which delays the answer to "小麦小麦今天天气怎么样" said in one go by ~4 s
     'wake_verify': '',
@@ -52,8 +53,8 @@ DEFAULTS = {
     'brightness': 100,    # the screen's 0-100, set on the page or by voice (no automatic brightness: the user asked)
     # blank this long after the last touch or conversation (device.SCREEN_OFF_MINUTES); off: never
     'screen_off': {'enabled': True, 'minutes': 5},
-    # two-stage pure-black clock screensaver before screen-off
-    'screensaver': {'enabled': True, 'minutes': 2, 'style': 'flip', 'night_skip': True},
+    # Missing time windows are all-day, including on upgrades.
+    'screensaver': {'enabled': True, 'minutes': 2, 'style': 'flip'},
     'alarm_volume': 70,   # countdowns, alarms and reminders ring at this, whatever the device volume (alarms.py)
     'alarm_tone': 'coffee',   # alarms.TONES
     'bluetooth': True,    # the Bluetooth speaker switch (bt.py): off powers the adapter down
@@ -151,8 +152,8 @@ def load():
     return cfg
 
 
-def save(**values):
-    """Store these keys in the user file, keeping whatever else it has."""
+def save(*, _merge=None, **values):
+    """Store these keys. Optional _merge computes edits under the shared file lock."""
     PATH.parent.mkdir(parents=True, exist_ok=True)
     if PATH.is_symlink():
         raise OSError(f'refusing symlink config: {PATH}')
@@ -177,8 +178,14 @@ def save(**values):
                     loaded = json.loads(f.read())
                 if isinstance(loaded, dict):
                     data = loaded
-            except (FileNotFoundError, ValueError, OSError):
+                elif _merge is not None:
+                    raise ValueError('expected settings object')
+            except (ValueError, OSError) as exc:
+                if _merge is not None:
+                    raise OSError('cannot safely merge unreadable device settings') from exc
                 data = {}
+        if _merge is not None:
+            values.update(_merge(data))
         data.update(values)
         payload = json.dumps(data, ensure_ascii=False, indent=2)
         tmp_fd, tmp_name = tempfile.mkstemp(dir=PATH.parent, prefix='.config.', suffix='.tmp')
@@ -211,3 +218,5 @@ def save(**values):
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
             os.close(lock_fd)
+    if _merge is not None:
+        return values

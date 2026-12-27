@@ -46,12 +46,12 @@ class TestMuseOpsAndPolicy(unittest.TestCase):
         cls.pol = _load_mod('ts_r83_pol', _resolve('/usr/local/bin/thinksmart_muse_policy.py', 'device/system/bin/thinksmart_muse_policy.py'))
         cls.ops = _load_mod('ts_r83_ops', _resolve('/usr/local/bin/thinksmart_muse_ops.py', 'device/system/bin/thinksmart_muse_ops.py'))
 
-    def test_01_policy_22_permissions_and_card_actions(self):
-        self.assertEqual(len(self.pol.PERMISSION_SPECS), 22)
+    def test_01_policy_24_permissions_and_card_actions(self):
+        self.assertEqual(len(self.pol.PERMISSION_SPECS), 24)
         for pid in (
             'ops_ssh_read', 'ops_ssh_exec', 'lan_webhook', 'photo_control', 'env_read', 'sys_diag',
             'camera_vision', 'video_call', 'mic_listen',
-            'tutor_read', 'monitor_read', 'memory_access', 'proxy_control', 'music_library', 'sensors_read',
+            'tutor_read', 'monitor_read', 'memory_access', 'proxy_control', 'music_library', 'sensors_read', 'storage_read', 'storage_write',
         ):
             self.assertIn(pid, self.pol.PERMISSION_IDS)
             self.assertTrue(self.pol.DEFAULT_PERMISSIONS[pid])
@@ -283,28 +283,24 @@ class TestMuseOpsAndPolicy(unittest.TestCase):
                     self.assertIn(v['type'], param_types)
 
         adm_html = _resolve('/usr/local/share/thinksmart-admin/index.html', 'device/admin/web/index.html').read_text(encoding='utf-8')
-        # Muse sits directly below themes and directly above cfg in VIEWS
+        # Muse sits directly below themes and directly above cfg in VIEWS. The user asked for this order
+        # again on 12-23, after two newer pages had come in between.
         v_idx = adm_html.index('const VIEWS = [')
-        v_end = adm_html.index('];', v_idx)
-        v_slice = adm_html[v_idx:v_end]
-        self.assertLess(v_slice.index("id: 'themes'"), v_slice.index("id: 'muse'"))
-        self.assertLess(v_slice.index("id: 'muse'"), v_slice.index("id: 'cfg'"))
-        # Habit-driven sub-tab order: overview -> inbox -> policy -> ops -> connect
+        v_slice = adm_html[v_idx:adm_html.index('];', v_idx)]
+        order = [part.split("'", 1)[0] for part in v_slice.split("{ id: '")[1:]]
+        self.assertEqual(order[-3:], ['themes', 'muse', 'cfg'])
+        # Habit-driven sub-tab order: overview -> inbox -> policy -> family -> ops（连接和配对并进第一页）
         st_idx = adm_html.index('id="museSubTabs"')
         st_end = adm_html.index('</div>', st_idx)
         st_slice = adm_html[st_idx:st_end]
-        for a_sub, b_sub in (('overview', 'inbox'), ('inbox', 'policy'), ('policy', 'ops'), ('ops', 'connect')):
+        for a_sub, b_sub in (('overview', 'inbox'), ('inbox', 'policy'), ('policy', 'family'), ('family', 'ops')):
             self.assertLess(st_slice.index(f'data-msub="{a_sub}"'), st_slice.index(f'data-msub="{b_sub}"'))
         self.assertNotIn('var(--bad)', adm_html)
         for marker in (
             'data-view="muse"', 'id="museSec-ops"', 'data-msub="ops"', 'call-auto', 'tsRequestAutoCall',
             'museOpsCard', 'btnMuseOpsKeygen', 'btnMuseOpsCopyCmd', 'btnMuseOpsRotateKey',
             'btnMuseSshKeyFile', 'museSshList', 'museLanList', 'museLanTestBox', 'btnMuseResetPolicy',
-            'museOpsKeyDetails', 'museOpsSwDetails',
-            'data-mops-sw="ops_ssh_read"', 'data-mops-sw="camera_vision"', 'data-mops-sw="video_call"',
-            'data-mops-sw="mic_listen"', 'data-mops-sw="notify_card"',
-            'data-mops-sw="tutor_read"', 'data-mops-sw="monitor_read"', 'data-mops-sw="memory_access"',
-            'data-mops-sw="proxy_control"', 'data-mops-sw="music_library"', 'data-mops-sw="sensors_read"',
+            'museOpsKeyDetails',
             'musePerm_ops_ssh_read', 'musePerm_camera_vision', 'musePerm_video_call', 'musePerm_mic_listen',
             'musePerm_tutor_read', 'musePerm_monitor_read', 'musePerm_memory_access', 'musePerm_proxy_control',
             'musePerm_music_library', 'musePerm_sensors_read',
@@ -312,6 +308,7 @@ class TestMuseOpsAndPolicy(unittest.TestCase):
             'api/muse/ops/lan/toggle', 'api/muse/ops/audit/clear',
         ):
             self.assertIn(marker, adm_html, f'missing marker {marker}')
+        self.assertNotIn('data-mops-sw', adm_html)   # 12-22：权限开关只放在「权限」一页，不再两处都有
         home_html = _resolve('/usr/local/share/thinksmart-home/index.html', 'device/home/web/index.html').read_text(encoding='utf-8')
         self.assertIn('data-muse-card-act', home_html)
         self.assertIn('/api/home/muse/card/action', home_html)
@@ -401,7 +398,10 @@ class TestMuseOpsAndPolicy(unittest.TestCase):
             import subprocess
             ctl_run = td_p / 'ctl_run'
             ctl_run.mkdir()
-            with mock.patch.object(ctl, '_ctl_run_dir', return_value=ctl_run), \
+            # The old .2f timestamp rounded .006 up. The second request then
+            # appeared to predate the first, despite the clock not changing.
+            with mock.patch.object(ctl.time, 'time', return_value=1800000000.006), \
+                 mock.patch.object(ctl, '_ctl_run_dir', return_value=ctl_run), \
                  mock.patch.object(ctl, '_plugins', types.SimpleNamespace(is_plugin_enabled=lambda _p: True)), \
                  mock.patch.object(ctl, '_run_cmd', return_value=subprocess.CompletedProcess(['systemctl'], 0, '', '')):
                 rc_rst, out_rst = ctl.cmd_restart_service({'service': 'thinksmart-home'})
@@ -411,6 +411,8 @@ class TestMuseOpsAndPolicy(unittest.TestCase):
                 rc_cd, out_cd = ctl.cmd_restart_service({'service': 'thinksmart-home'})
                 self.assertNotEqual(rc_cd, 0)
                 self.assertTrue(out_cd.get('busy'))
+                with mock.patch.object(ctl.time, 'time', return_value=1800000012.006):
+                    self.assertEqual(ctl.cmd_restart_service({'service': 'thinksmart-home'})[0], 0)
             with mock.patch.object(ctl, '_ctl_run_dir', return_value=ctl_run), \
                  mock.patch.object(ctl, '_plugins', types.SimpleNamespace(is_plugin_enabled=lambda _p: True)), \
                  mock.patch.object(ctl, '_run_cmd', return_value=subprocess.CompletedProcess(['systemctl'], 1, '', 'boom')):
@@ -457,7 +459,7 @@ class TestMuseOpsAndPolicy(unittest.TestCase):
             # Creating corrupt file after missing-cache must immediately fail CLOSED (no None==None cache hit!)
             bad_pol.write_text('{corrupt again', encoding='utf-8')
             self.assertFalse(self.pol.is_allowed('ops_ssh_exec', path=bad_pol))
-            # Full 22-permission save recovers cleanly from corrupt file
+            # Full 24-permission save recovers cleanly from corrupt file
             self.pol.save_policy({'permissions': {k: True for k in self.pol.PERMISSION_IDS}}, path=bad_pol)
             self.assertTrue(self.pol.is_allowed('ops_ssh_exec', path=bad_pol))
 
@@ -642,7 +644,7 @@ class TestMuseHookEndpointsAsync(unittest.IsolatedAsyncioTestCase):
 
                 async with TestClient(TestServer(app)) as cli:
                     # 1. Proactive converse: speaks opening, navigates to muse, auto-starts live voice call!
-                    r_conv = await cli.post('/converse', json={'opening': '晚上想吃什么？', 'who': '付总', 'auto_listen': True})
+                    r_conv = await cli.post('/converse', json={'opening': '晚上想吃什么？', 'who': '妈妈', 'auto_listen': True})
                     self.assertEqual(r_conv.status, 200)
                     j_conv = await r_conv.json()
                     self.assertTrue(j_conv['started'])

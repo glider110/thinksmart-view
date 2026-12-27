@@ -52,13 +52,13 @@ class TestTutorAdminAutoSleep(unittest.TestCase):
             "configs/systemd-system/thinksmart-admin.socket",
         ).read_text(encoding="utf-8")
 
-        self.assertIn("TUTOR_IDLE_EXIT_SEC=1200", tut_svc)
+        self.assertIn("TUTOR_IDLE_EXIT_SEC=600", tut_svc)      # r109: with its page (was 1200)
         self.assertIn("Restart=on-failure", tut_svc)
         self.assertNotIn("WantedBy=multi-user.target", tut_svc)
         self.assertIn("ListenStream=127.0.0.1:8096", tut_sock)
         self.assertIn("WantedBy=sockets.target", tut_sock)
 
-        self.assertIn("ADMIN_IDLE_EXIT_SEC=600", adm_svc)
+        self.assertIn("ADMIN_IDLE_EXIT_SEC=300", adm_svc)      # r109: waking takes 1.8 s now (was 600)
         self.assertIn("Restart=on-failure", adm_svc)
         self.assertNotIn("WantedBy=multi-user.target", adm_svc)
         self.assertIn("ListenStream=127.0.0.1:8097", adm_sock)
@@ -89,7 +89,7 @@ class TestTutorAdminAutoSleep(unittest.TestCase):
         self.assertIn("def _tutor_busy(eng: TutorEngine) -> bool:", tut_src)
         self.assertIn("eng.recorder.is_recording", tut_src)
         self.assertIn("eng.camera._stream_proc is not None", tut_src)
-        self.assertIn("_save_tutor_active_pref(eng)", tut_src)
+        self.assertIn("await asyncio.to_thread(_save_tutor_active_pref, eng)", tut_src)
         self.assertIn("LISTEN_FDS", tut_src)
 
         self.assertIn("os.environ.get('ADMIN_IDLE_EXIT_SEC', '300')", adm_src)
@@ -121,7 +121,7 @@ class TestTutorAdminAutoSleep(unittest.TestCase):
                 "_TUTOR_ENGINE_KEY": "engine",
                 "web": SimpleNamespace(AppRunner=Mock(return_value=runner), SockSite=Mock(return_value=site)),
                 "asyncio": SimpleNamespace(Event=asyncio.Event, get_running_loop=lambda: loop,
-                                           create_task=asyncio.create_task, sleep=advance,
+                                           create_task=asyncio.create_task, sleep=advance, to_thread=asyncio.to_thread,
                                            CancelledError=asyncio.CancelledError),
                 "time": SimpleNamespace(monotonic=lambda: now), "signal": signal, "contextlib": contextlib,
                 "os": SimpleNamespace(environ={"TUTOR_IDLE_EXIT_SEC": "1200"}),

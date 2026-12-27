@@ -83,6 +83,56 @@ def _load_mod(name: str, path: Path):
 
 
 class WakeDeepAuditTests(unittest.TestCase):
+    @unittest.skipIf(np is None or sherpa_onnx is None, 'sherpa_onnx + numpy required')
+    def test_warmup_finishes_before_native_library_shutdown(self):
+        # A real Kws from another test can still be loading its second model.
+        # Keep mocks and worker bookkeeping private to this test.
+        kws = _load_mod('warmup_fixture', CLIENT_ROOT / 'thinksmart_client/kws.py')
+
+        model = '/fixture/awake'
+        entered, release = threading.Event(), threading.Event()
+        workers = []
+
+        def load(_path, ahead=False):
+            workers.append(threading.current_thread())
+            with kws._LOCAL_REC_LOCK:
+                entered.set()
+                release.wait(5)
+
+        with mock.patch.object(kws, '_get_local_recognizer', side_effect=load) as init:
+            try:
+                kws._warmup_local_recognizer(model)
+                self.assertTrue(entered.wait(3))
+                self.assertFalse(workers[0].daemon)
+                self.assertIsNot(workers[0], threading.current_thread())
+                # A settings refresh on the event loop must not queue behind
+                # a long ONNX load that is already running for this model.
+                repeat = threading.Thread(target=kws._warmup_local_recognizer, args=(model,))
+                repeat.start()
+                repeat.join(2)
+                self.assertFalse(repeat.is_alive())
+                init.assert_called_once_with(model, ahead=True)
+            finally:
+                release.set()
+                for worker in workers:
+                    if worker is not threading.current_thread():
+                        worker.join(3)
+            self.assertFalse(workers[0].is_alive())
+            self.assertNotIn(model, kws._LOCAL_REC_WARMING)
+
+    @unittest.skipIf(np is None or sherpa_onnx is None, 'sherpa_onnx + numpy required')
+    def test_warmup_start_failure_allows_retry(self):
+        kws = _load_mod('retry_fixture', CLIENT_ROOT / 'thinksmart_client/kws.py')
+
+        with mock.patch.object(kws, 'threading') as local_threads:
+            thread = local_threads.Thread
+            thread.return_value.start.side_effect = RuntimeError('worker unavailable')
+            with self.assertLogs(kws.log, 'WARNING'):
+                for _ in range(2):
+                    kws._warmup_local_recognizer('/fixture/zh', '/fixture/en')
+            self.assertEqual(thread.return_value.start.call_count, 2)
+            self.assertFalse({'/fixture/zh', '/fixture/en'} & kws._LOCAL_REC_WARMING)
+
     def test_microphone_drops_incomplete_phrase_at_trial_timeout_and_settings_change(self):
         if np is None:
             self.skipTest('numpy required')
@@ -112,7 +162,7 @@ class WakeDeepAuditTests(unittest.TestCase):
             keys=types.SimpleNamespace(mic_on=True),
             audio=types.SimpleNamespace(want_mic_level=False),
             cfg={'wake_verify': '', 'kws_gain_db': 8},
-            _intercom_active=lambda: False,
+            _intercom_active=lambda: False, _muse_call_active=lambda: False,
             state='idle', uploading=False, vad_ended=False, backlog=None,
             _wake_test_until=101.0, _wake_test_seq=1, _wake_cfg_seq=0,
             kws=spotter, _kws_obj=None, verifier=None,
@@ -219,13 +269,17 @@ class WakeDeepAuditTests(unittest.TestCase):
             mock.patch.object(ctl, '_device_is_idle_for_auto', return_value=(True, 'idle')),
             mock.patch.object(ctl, '_run_apply_job', return_value=0) as job,
         ):
-            units = {'thinksmart-ota-job.service': 'inactive', 'thinksmart-ota-auto.service': 'activating'}
+            jobs = ('thinksmart-ota-job.service', ctl._DEPS_JOB_UNIT, ctl._CLASH_JOB_UNIT,
+                    ctl._STUDY_LOCAL_JOB_UNIT, ctl._MUSE_JOB_UNIT)
+            units = dict.fromkeys(jobs, 'inactive')
+            units['thinksmart-ota-auto.service'] = 'activating'
             with mock.patch.object(ctl, '_run_cmd', side_effect=lambda args, **kw: (0, units[args[-1]], '')):
                 self.assertTrue(ctl.handle_request({'action': 'auto-tick'})['ok'])
                 job.assert_called_once_with(automatic=True)
-                units['thinksmart-ota-job.service'] = 'activating'
-                self.assertEqual(ctl.handle_request({'action': 'auto-tick'})['reason'], 'ota_busy')
-                self.assertEqual(job.call_count, 1)
+                for unit in jobs:
+                    with self.subTest(unit=unit), mock.patch.dict(units, {unit: 'activating'}):
+                        self.assertEqual(ctl.handle_request({'action': 'auto-tick'})['reason'], 'ota_busy')
+                        self.assertEqual(job.call_count, 1)
 
     def test_ota_auto_update_defers_while_wake_test_is_active(self):
         ctl = _load_mod('ts_ota_wake_active', SYS_SBIN / 'thinksmart-ota-ctl')
@@ -287,7 +341,7 @@ class WakeDeepAuditTests(unittest.TestCase):
         ctl = _load_mod('ts_ota_download_complete', SYS_SBIN / 'thinksmart-ota-ctl')
         url = 'https://codeload.github.com/example/test/tar.gz/1'
         opener = mock.Mock()
-        response = io.BytesIO(b'firmware')
+        response = io.BytesIO(b'\x1f\x8bfirmware')  # Reach the length check with a gzip header.
         response.status = 200
         response.headers = {'Content-Length': '16'}
         opener.open.return_value = response

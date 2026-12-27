@@ -36,7 +36,7 @@ class TestTutorStaticDockAndR2Helpers(unittest.TestCase):
         ids = [a['id'] for a in apps]
         self.assertIn('server', ids)
         self.assertIn('tutor', ids)
-        self.assertEqual(ids.index('tutor'), ids.index('server') + 1, 'AI讲题 must sit immediately after 服务器')
+        self.assertEqual([i for i in ids if i in ('server', 'market', 'tutor')], ['server', 'market', 'tutor'])      # 12-23 行情排在中间
         tutor_tile = apps[ids.index('tutor')]
         self.assertEqual(tutor_tile['title'], 'AI讲题')
         self.assertEqual(tutor_tile['action']['url'], 'http://127.0.0.1:8096/')
@@ -1004,6 +1004,11 @@ class TestTutorHttpStreamingAndSecuritySilent(AioHTTPTestCase):
             self.assertEqual(r_red.status, 308)
             self.assertEqual(r_red.headers.get('Location'), '/tutor/')
 
+            # Exercise the plugin gate independently of the owner's enabled apps.
+            ic_mod._plugin_enabled = lambda name: name != 'tutor'
+            async with ic_cli.get('/tutor/', headers=H_IC) as disabled:
+                self.assertEqual(disabled.status, 503)
+            ic_mod._plugin_enabled = lambda name: name == 'tutor'
             r_mpage = await ic_cli.get('/tutor/', headers=H_IC)
             self.assertEqual(r_mpage.status, 200)
             self.assertIn('AI 手机拍题讲题', await r_mpage.text())

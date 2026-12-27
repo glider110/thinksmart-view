@@ -182,6 +182,13 @@ def wifi_status_sync() -> dict:
     return res
 
 
+def wifi_band(freq: str) -> str:
+    """'5200 MHz' -> '5G' (the same as in the kiosk shell)"""
+    num = freq.split()[0] if freq.split() else ''
+    mhz = int(num) if num.isdigit() else 0
+    return '' if not mhz else '2.4G' if mhz < 3000 else '5G' if mhz < 5925 else '6G'
+
+
 def wifi_scan_sync(rescan: bool = True) -> dict:
     can_cache = (not rescan) and getattr(_nmcli, '__code__', None) is _ORIG_NMCLI_CODE and subprocess.run is _ORIG_SUBPROCESS_RUN
     if can_cache:
@@ -189,16 +196,19 @@ def wifi_scan_sync(rescan: bool = True) -> dict:
         if _WIFI_SCAN_MEMO['val'] is not None and now_m - _WIFI_SCAN_MEMO['at'] < 10.0:
             return {'ok': True, 'networks': [dict(x) for x in _WIFI_SCAN_MEMO['val']]}
     try:
-        out = _nmcli(
-            '-t', '-f', 'IN-USE,SSID,SIGNAL,SECURITY', 'dev', 'wifi', 'list',
+        r = _nmcli(
+            '-t', '-f', 'IN-USE,SSID,SIGNAL,SECURITY,FREQ', 'dev', 'wifi', 'list',
             '--rescan', 'yes' if rescan else 'no',
             timeout=25 if rescan else 6,
-        ).stdout
+        )
+        if r.returncode:
+            return {'ok': False}
         saved = _wifi_profiles()
     except (OSError, subprocess.SubprocessError):
         return {'ok': False}
     best = {}
-    for line in out.splitlines():
+    bands = {}
+    for line in r.stdout.splitlines():
         f = nmcli_fields(line)
         if len(f) < 4:
             continue
@@ -212,9 +222,12 @@ def wifi_scan_sync(rescan: bool = True) -> dict:
             'active': f[0] == '*',
             'saved': ssid in saved,
         }
+        bands.setdefault(ssid, set()).add(wifi_band(f[4]) if len(f) > 4 else '')
         old = best.get(ssid)
         if old is None or n['active'] or (not old['active'] and n['signal'] > old['signal']):
             best[ssid] = n
+    for ssid, n in best.items():
+        n['band'] = '/'.join(sorted(bands[ssid] - {''}))
     nets = sorted(best.values(), key=lambda x: (not x['active'], not x['saved'], -x['signal']))
     if getattr(_nmcli, '__code__', None) is _ORIG_NMCLI_CODE and subprocess.run is _ORIG_SUBPROCESS_RUN:
         _WIFI_SCAN_MEMO['at'] = time.monotonic()
@@ -416,9 +429,11 @@ def wifi_connect_sync(msg: dict, progress=None) -> dict:
             _nmcli('connection', 'modify', 'uuid', saved, 'remove', '802-11-wireless-security')
     except (OSError, subprocess.SubprocessError):
         pass
-    if previous and (previous != saved or password or hidden):
+    back = bool(previous and (previous != saved or password or hidden))
+    if back:
         _reconnect_later(previous, my_gen)
-    return {'ok': False, 'reason': reason, 'detail': err.splitlines()[-1][:120] if err else ''}
+    # back：正在后台连回原来的网络（之前没连着就没有「原来的」），页面照实说
+    return {'ok': False, 'reason': reason, 'detail': err.splitlines()[-1][:120] if err else '', 'back': back}
 
 
 def wifi_forget_sync(msg: dict) -> dict:
@@ -582,7 +597,7 @@ def airplay_status_sync(force: bool = False) -> dict:
             props = dict(ln.split('=', 1) for ln in (r_show.stdout or '').splitlines() if '=' in ln)
             if r_show.returncode == 0 and 'ActiveState' in props and 'UnitFileState' in props:
                 active = props['ActiveState'] == 'active'
-                unit_enabled = active or (props['UnitFileState'] not in ('disabled', 'masked', 'not-found', ''))
+                unit_enabled = active or (props['UnitFileState'] not in ('disabled', 'masked', 'masked-runtime', 'not-found', ''))
                 query_ok = True
             else:
                 r_act = subprocess.run(
@@ -595,7 +610,7 @@ def airplay_status_sync(force: bool = False) -> dict:
                     capture_output=True, text=True, timeout=3, env=env,
                 )
                 en_txt = (r_en.stdout or '').strip()
-                unit_enabled = active or (bool(en_txt) and en_txt not in ('disabled', 'masked', 'not-found'))
+                unit_enabled = active or (bool(en_txt) and en_txt not in ('disabled', 'masked', 'masked-runtime', 'not-found'))
                 query_ok = True
         except (OSError, subprocess.SubprocessError):
             query_ok = False
@@ -607,10 +622,13 @@ def airplay_status_sync(force: bool = False) -> dict:
                 _AIRPLAY_MEMO['unit_enabled'] = unit_enabled
     mirroring = os.path.exists(os.path.join(rt, 'uxplay-mirroring-active'))
     streaming = os.path.exists(os.path.join(rt, 'uxplay-audio-active'))
+    # 2026-12-19 Claude：enabled 以前等于「此刻在运行」，服务重启那 3 秒、或被人 stop 了，设置页和后台都显示「已关闭」，
+    # 后台表单顺手一保存就把关闭写进配置。现在 enabled 是开关本身（开机自启或正在运行），running 才是运行状态。
     return {
         'ok': bool(query_ok or not available),
         'available': available,
-        'enabled': active,
+        'enabled': unit_enabled,
+        'running': active,
         'unit_enabled': unit_enabled,
         'mirroring': active and mirroring,
         'streaming': active and streaming,

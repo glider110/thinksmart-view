@@ -9,6 +9,7 @@ All endpoints run inside `thinksmart-client` (`ubuntu`) and enforce:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 from datetime import datetime, timedelta
 import inspect
@@ -18,6 +19,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import tempfile
 import time
@@ -27,7 +29,7 @@ import weakref
 import aiohttp
 from aiohttp import web
 
-from . import bridge as _bridge, muse_api
+from . import bridge as _bridge, muse_api, muse_proactive
 
 for _sys_dir in ('/usr/local/bin', str(Path(__file__).resolve().parents[2] / 'system' / 'bin')):
     if os.path.isdir(_sys_dir) and _sys_dir not in sys.path:
@@ -94,6 +96,7 @@ DEFAULT_INTERCOM_URL = 'http://127.0.0.1:18091'
 _VALID_MUSIC_CONTROLS = frozenset({
     'pause', 'resume', 'stop', 'next', 'prev',
     'single', 'loop', 'shuffle', 'fav', 'unfav',
+    'restart', 'forward', 'rewind', 'seek',
 })
 _VALID_MUSIC_ACTIONS = _VALID_MUSIC_CONTROLS | frozenset({'status', 'play', 'ambient', 'sleep_timer'})
 _COUNTDOWN_READ_ACTIONS = frozenset({'list', 'query', 'check', 'get'})
@@ -139,17 +142,28 @@ _SCENE_ALIASES = {
 }
 
 # Claude r70 (2026-12-14): Muse may say 大宝/二宝/爸/mom etc.; the home board only keeps exact family
-# names (its FAMILY order: dad, mom, first kid, second kid), so map the common aliases onto that list.
+# names (default order: dad, mom, first kid, second kid), so map the common aliases onto that list.
 _WHO_ALIAS_INDEX = {
     '爸': 0, '老爸': 0, '爸爸': 0, '父亲': 0, 'dad': 0, 'daddy': 0, 'father': 0,
     '妈': 1, '老妈': 1, '妈妈': 1, '母亲': 1, 'mom': 1, 'mum': 1, 'mommy': 1, 'mother': 1,
     '大宝': 2, '老大': 2, 'kid1': 2, '孩子1': 2,
     '二宝': 3, '老二': 3, 'kid2': 3, '孩子2': 3,
 }
+# The check-in page calls people by these names, the message board by their own; both lists are in this order.
+_CHECKIN_PEOPLE = ('爸爸', '妈妈', '大宝', '二宝')
 _SCENE_STATE_NAME = 'muse_scene.json'
+_GROWN_UP = set('爸妈爷奶公婆姥姑姨叔舅伯婶')
 
 
-def _map_family_who(raw: object, family: list[str]) -> str:
+def _by_place(family) -> bool:
+    """r114：名单是「爸爸、妈妈、老大、老二」这个排法吗？默认名单是，把后两位换成自己孩子名字的也是：
+    这时大宝就是第三位、二宝就是第四位。后两位里有长辈，或者小的排在前面，就不按位置猜。"""
+    names = [str(n) for n in family or ()]
+    return (len(names) == 4 and names[:2] == ['爸爸', '妈妈'] and not any(_GROWN_UP & set(n) for n in names[2:])
+            and names[2] not in ('弟弟', '妹妹') and names[3] not in ('哥哥', '姐姐'))
+
+
+def _map_family_who(raw: object, family: list[str], *, custom=False) -> str:
     """Return the family member a who/from value means, or '' when it names nobody on the board."""
     s = str(raw or '').strip()
     if not s or not family:
@@ -157,10 +171,36 @@ def _map_family_who(raw: object, family: list[str]) -> str:
     if s in family:
         return s
     idx = _WHO_ALIAS_INDEX.get(s.lower())
+    if custom and not _by_place(family):
+        # A free-form list has no implicit parent or child positions.
+        hits = [f for f in family if f.casefold() == s.casefold()]
+        if idx is not None and not hits:
+            hits = [f for f in family if _WHO_ALIAS_INDEX.get(f.lower()) == idx]
+        return hits[0] if len(hits) == 1 else ''
     if idx is not None and idx < len(family):
         return family[idx]
     hits = [f for f in family if f and (f in s or s in f)]
     return hits[0] if len(hits) == 1 else ''
+
+
+def _person_no(raw: object, family=None) -> int | None:
+    s = str(raw or '').strip().lower()
+    family = family or getattr(_bridge, '_FAMILY', ())
+    names = [str(n).lower() for n in family] if _by_place(family) else []
+    return names.index(s) if s in names else _WHO_ALIAS_INDEX.get(s)
+
+
+def _checkin_person(raw: object, family=None) -> str:
+    """The name the check-in page has for this person; a name it does not know stays as it was given."""
+    no = _person_no(raw, family)
+    return _CHECKIN_PEOPLE[no] if no is not None else str(raw or '').strip()
+
+
+def _is_for(item: dict, who: str, family=None) -> bool:
+    """Whether a check-in belongs to who, whichever of the person's names either side uses."""
+    stored = str(item.get('who') or '').strip()
+    no = _person_no(who, family)
+    return who.strip().lower() in stored.lower() or (no is not None and no == _person_no(stored, family))
 
 
 def _confirm_flag(body: dict) -> tuple[bool, str | None]:
@@ -361,14 +401,23 @@ def _summarize_music_result(action: str, parsed: dict, raw_out: object) -> tuple
     trk = parsed.get('track') if isinstance(parsed.get('track'), dict) else {}
     title = str(trk.get('title') or trk.get('name') or parsed.get('title') or '').strip()
     artist = str(trk.get('singer') or trk.get('artist') or parsed.get('artist') or '').strip()
+    def _with_sleep(base_s: str) -> str:
+        s_msg = str(parsed.get('sleep_message') or '').strip()
+        s_err = str(parsed.get('sleep_error') or '').strip()
+        if s_msg and s_msg not in base_s:
+            return f'{base_s}；{s_msg}'[:240]
+        if s_err and s_err not in base_s:
+            return f'{base_s}（定时未设：{s_err}）'[:240]
+        return base_s[:240]
+
     msg_val = str(parsed.get('message') or '').strip()
     if msg_val and not msg_val.startswith('{'):
-        return msg_val[:240], title, artist
+        return _with_sleep(msg_val), title, artist
     if title:
         desc = f'{artist}《{title}》' if artist else f'《{title}》'
         st = str(parsed.get('state') or '').strip().lower()
         prefix = '正在播放：' if (action == 'play' or st == 'playing') else ''
-        return f'{prefix}{desc}'[:240], title, artist
+        return _with_sleep(f'{prefix}{desc}'), title, artist
     amb_obj = parsed.get('ambient')
     if isinstance(amb_obj, dict):
         amb = str(amb_obj.get('name') or amb_obj.get('preset') or '').strip()
@@ -382,6 +431,30 @@ def _summarize_music_result(action: str, parsed: dict, raw_out: object) -> tuple
     if isinstance(raw_out, str) and raw_out.strip() and not raw_out.strip().startswith('{'):
         return raw_out.strip()[:240], title, artist
     return (_MUSIC_ACTION_LABELS.get(action) or f'已完成音乐操作：{action}')[:240], title, artist
+
+
+_MUSE_ACTION_KEY = web.RequestKey('muse_action', str) if hasattr(web, 'RequestKey') else 'muse_action'
+
+
+@web.middleware
+async def log_command(request, handler):
+    """One line per command from the phone: which one, how it ended, how long it took. Never what it said."""
+    began, status, action = time.monotonic(), 500, ''
+    try:
+        resp = await handler(request)
+        status = resp.status
+        word = request.get(_MUSE_ACTION_KEY)
+        if word is None:
+            with contextlib.suppress(Exception):
+                word = json.loads(await request.read()).get('action')
+        if isinstance(word, str) and len(word) <= 24 and word.replace('_', '').isalnum() and word.isascii():
+            action = f' {word}'
+        return resp
+    except web.HTTPException as exc:
+        status = exc.status
+        raise
+    finally:
+        log.info('muse command %s%s: %s, %.1f s', request.path, action, status, time.monotonic() - began)
 
 
 def _home_base() -> str:
@@ -419,6 +492,7 @@ async def _req_json_dict(request, *, required: bool = True) -> tuple[dict | None
         return None, web.json_response({'ok': False, 'error': '请求内容无法解析'}, status=400)
     if not isinstance(data, dict):
         return None, web.json_response({'ok': False, 'error': '无效参数'}, status=400)
+    request[_MUSE_ACTION_KEY] = data.get('action') if isinstance(data.get('action'), str) else ''
     return data, None
 
 
@@ -517,9 +591,25 @@ def _alarm_matches(it: dict, kw: str, time_vars: set[str]) -> bool:
     return _alarm_time_matches(it, kw_vars)
 
 
+def _due_text(m: dict) -> str:
+    """「明天 07:10」「工作日 07:10」「每月15号 09:00」: when a message-board reminder comes up."""
+    try:
+        d = datetime.fromtimestamp(float(m['due']), _local_now_dt().tzinfo)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return ''
+    rp, days = m.get('repeat'), [x for x in (m.get('days') or []) if isinstance(x, int)]
+    if rp and not m.get('fired'):
+        day = {'daily': '每天', 'workdays': '工作日', 'monthly': f'每月{days[0]}号' if days else '每月',
+               'weekly': '每周' + ''.join('一二三四五六日'[x - 1] for x in days if 1 <= x <= 7)}.get(str(rp), '')
+    else:
+        n = (d.date() - _local_now_dt().date()).days
+        day = {-1: '昨天', 0: '今天', 1: '明天', 2: '后天'}.get(n) or f'{d.month}月{d.day}日'
+    return f'{day} {d:%H:%M}'.strip()
+
+
 def _msg_brief(m: dict) -> dict[str, object]:
     out: dict[str, object] = {}
-    for k in ('id', 'text', 'who', 'source', 'kind', 'at', 'due', 'repeat', 'transcript'):
+    for k in ('id', 'text', 'who', 'source', 'kind', 'at', 'due', 'repeat', 'days', 'transcript'):
         v = m.get(k)
         if v not in (None, ''):
             out[k] = v
@@ -527,6 +617,8 @@ def _msg_brief(m: dict) -> dict[str, object]:
         out['read'] = m.get('read_at') is not None
     if m.get('fired') is True:
         out['fired'] = True
+    if m.get('due'):
+        out['when'] = _due_text(m)
     return out
 
 
@@ -580,7 +672,16 @@ def _resolve_kid(kids: list[dict], raw_kid: object) -> tuple[int | None, dict | 
     return None, None, f'没有找到「{raw_kid}」，目前有：{names}'
 
 
+def _school_off(day) -> bool:
+    """[Claude r108] 工作日放假（国务院放假安排，仅中国时区）。课表只写了周几，不查这个，元旦当天也会报课。"""
+    from .alarms import _is_china_tz
+    from .workdays import is_workday
+    return day.isoweekday() <= 5 and _is_china_tz(None) and not is_workday(day)
+
+
 def _sched_filled_cells(kid: dict) -> int:
+    if kid.get('sample') == 'all':   # 出厂示例，换掉它不用再问一遍
+        return 0
     grid = kid.get('grid') if isinstance(kid.get('grid'), dict) else {}
     return sum(1 for col in grid.values() if isinstance(col, list) for cell in col if str(cell or '').strip())
 
@@ -602,6 +703,8 @@ def _compact_kid_schedule(kid: dict) -> dict[str, object]:
         'am_periods': int(kid.get('am_periods') or 4),
         'has_sat': bool(kid.get('has_sat')),
         'grid': grid_out,
+        # 2026-12-23 Claude r108：'all' = 还是出厂示例（没填过），'most' = 多数格子还是示例
+        **({'sample': str(kid['sample'])} if kid.get('sample') else {}),
     }
 
 
@@ -740,14 +843,14 @@ async def run_device_scene(
 
     if scene == 'status':
         if check_perm and not (_perm_allowed('device_display') or _perm_allowed('device_status')):
-            return web.json_response({'ok': False, 'forbidden': True, 'permission': 'device_display', 'error': '管理后台未开启 Muse 屏幕控制或状态查询权限'}, status=403)
+            return web.json_response({'ok': False, 'forbidden': True, 'permission': 'device_display', 'error': '后台「Muse 云电脑 → 权限」里还没允许「调屏幕和音量」和「看大屏状态」'}, status=403)
         snap = client._scene_snapshot() if callable(getattr(client, '_scene_snapshot', None)) else {'name': 'normal', 'quiet_remaining_s': 0, 'since': 0}
         return web.json_response({'ok': True, 'scene': snap, 'night_dnd': _eval_dnd(urgent=False)})
 
     if check_perm and not _perm_allowed('device_display'):
         lbl_fn = getattr(pol, 'permission_label', None) if pol is not None else None
         lbl = lbl_fn('device_display') if callable(lbl_fn) else 'device_display'
-        return web.json_response({'ok': False, 'forbidden': True, 'permission': 'device_display', 'error': f'管理后台未开启 Muse「{lbl}」权限'}, status=403)
+        return web.json_response({'ok': False, 'forbidden': True, 'permission': 'device_display', 'error': f'后台「Muse 云电脑 → 权限」里还没允许「{lbl}」'}, status=403)
 
     # Validate ALL parameters BEFORE acquiring lock, cancelling active timers, or mutating state
     req_vol = None
@@ -899,8 +1002,16 @@ async def run_device_scene(
             client._quiet_until = 0.0
             cur_v = await _cur_vol()
             prev_v = saved_prev_vol if (isinstance(saved_prev_vol, int) and saved_prev_vol > 0) else (cur_v if (cur_v is not None and cur_v > 0) else None)
-            sound = str(body.get('sound') or '雨声').strip()[:40]
-            want_music = bool(mins > 0 and sound.lower() not in ('none', 'off', '无', '关') and _plg_on('qqmusic') and _plg_on('sleep') and (not check_perm or _perm_allowed('device_music')))
+            raw_sound = body.get('sound')
+            if raw_sound is not None and not isinstance(raw_sound, str):
+                return web.json_response({'ok': False, 'error': 'sound 必须是字符串'}, status=400)
+            sound = (raw_sound if isinstance(raw_sound, str) and raw_sound.strip() else '雨声').strip()[:40]
+            want_music = bool(
+                mins > 0
+                and sound.lower() not in ('none', 'off', '无', '关', '关闭', '停止', '静音', '不放')
+                and _plg_on('qqmusic') and _plg_on('sleep')
+                and (not check_perm or _perm_allowed('device_music'))
+            )
             if req_vol is not None:
                 target_v = req_vol
             elif cur_v is not None and cur_v > 35:
@@ -915,7 +1026,10 @@ async def run_device_scene(
             music_error = ''
             if want_music:
                 try:
-                    m_raw = await _bridge.dispatch_ecosystem_tool('self.music.play', {'query': sound, 'sleep_minutes': mins})
+                    play_gn_args: dict[str, object] = {'query': sound, 'sleep_minutes': mins}
+                    if target_v is not None:
+                        play_gn_args['volume'] = target_v
+                    m_raw = await _bridge.dispatch_ecosystem_tool('self.music.play', play_gn_args)
                     m_obj = json.loads(m_raw) if isinstance(m_raw, str) and m_raw.strip().startswith('{') else {}
                     if isinstance(m_obj, dict) and m_obj.get('ok') is False:
                         music_error = str(m_obj.get('error') or '助眠音频启动失败')
@@ -978,10 +1092,9 @@ async def run_device_scene(
         if scene == 'morning':
             _cancel_restore()
             client._quiet_until = 0.0
-            was_goodnight = isinstance(cur_sc, dict) and cur_sc.get('name') == 'goodnight'
             await _wake_screen(restore_auto_brightness=True)
             notes = ['已唤醒屏幕并恢复自动亮度']
-            if was_goodnight and await _stop_sleep_sound_if_active():
+            if await _stop_sleep_sound_if_active():
                 notes.append('已关闭夜间助眠声')
             cur_v = await _cur_vol()
             restore_v = req_vol if req_vol is not None else (saved_prev_vol if (isinstance(saved_prev_vol, int) and saved_prev_vol > 0) else (55 if (cur_v is not None and cur_v < 35) else None))
@@ -1002,9 +1115,9 @@ async def run_device_scene(
                     st_s, s_json = await do_http(_home_base(), '/api/home/schedules', timeout_s=2.0)
                     if st_s == 200 and isinstance(s_json, dict):
                         wd = str(_local_now_dt().isoweekday())
-                        if wd != '7':
+                        if wd != '7' and not _school_off(_local_now_dt().date()):
                             for kd in (s_json.get('kids') or [])[:2]:
-                                if isinstance(kd, dict):
+                                if isinstance(kd, dict) and kd.get('sample') != 'all':
                                     per_cap = int(kd.get('periods') or 9)
                                     sat_ok = True if 'has_sat' not in kd else bool(kd.get('has_sat'))
                                     if wd == '6' and not sat_ok:
@@ -1043,6 +1156,45 @@ async def run_device_scene(
         return web.json_response({'ok': True, 'scene': 'normal', 'notes': notes, 'message': '已切换为正常模式：' + '、'.join(notes)})
 
 
+def _card_screen_on(client, dnd: dict) -> bool:
+    """Check at receipt. A lit clock can be in night mode without being blank."""
+    phase = getattr(client, 'screen_phase', 'awake')
+    if phase not in ('awake', 'saver'):
+        return False
+    snapshot = getattr(getattr(client, 'display', None), 'snapshot', None)
+    if callable(snapshot):
+        try:
+            return snapshot().get('screen_on') is True
+        except Exception:
+            return False
+    return not dnd.get('screen_sleeping') and not getattr(client, 'screen_night', False)
+
+
+def _save_card_preview(encoded: str) -> str:
+    """Bound the private thumbnail cache independently of the user's workspace originals."""
+    if not isinstance(encoded, str) or len(encoded) > 40960:
+        raise ValueError('invalid image size')
+    jpeg = base64.b64decode(encoded, validate=True)
+    if not jpeg.startswith(b'\xff\xd8\xff') or not jpeg.endswith(b'\xff\xd9'):
+        raise ValueError('invalid image')
+    folder = muse_api.inbox_path().parent / 'card-previews'
+    if folder.parent.is_symlink():
+        raise OSError('invalid parent')
+    folder.mkdir(mode=0o700, exist_ok=True)
+    if folder.is_symlink() or not folder.is_dir() or folder.stat().st_uid != os.geteuid():
+        raise OSError('invalid folder')
+    key = secrets.token_hex(16)
+    target = folder / (key + '.jpg')
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(jpeg)
+    with contextlib.suppress(OSError):
+        files = [p for p in folder.iterdir() if re.fullmatch(r'[a-f0-9]{32}\.jpg', p.name)]
+        for old in sorted(files, key=lambda p: p.lstat().st_mtime_ns, reverse=True)[muse_api.MAX_INBOX_ITEMS:]:
+            old.unlink(missing_ok=True)
+    return key
+
+
 def register_hook_routes(
     hook: web.Application,
     client,
@@ -1050,8 +1202,8 @@ def register_hook_routes(
     get_plugins: Callable[[], object],
     get_policy: Callable[[], object],
     create_alarm_fn,
-) -> None:
-    """Attach all Unix-socket Muse reverse-control endpoints onto `hook`."""
+):
+    """Attach Unix-socket commands and return the per-device family scheduler."""
     say_tasks: set[asyncio.Task] = set()
     _sess_box: dict[str, aiohttp.ClientSession | None] = {'sess': None}
 
@@ -1093,7 +1245,7 @@ def register_hook_routes(
                 lbl_fn = getattr(pol, 'permission_label', None)
                 lbl = lbl_fn(perm_key) if callable(lbl_fn) else perm_key
                 return web.json_response(
-                    {'ok': False, 'forbidden': True, 'permission': perm_key, 'error': f'管理后台未开启 Muse「{lbl}」权限'},
+                    {'ok': False, 'forbidden': True, 'permission': perm_key, 'error': f'后台「Muse 云电脑 → 权限」里还没允许「{lbl}」'},
                     status=403,
                 )
         return None
@@ -1206,26 +1358,33 @@ def register_hook_routes(
         if u_err:
             return web.json_response({'ok': False, 'error': u_err}, status=400)
         dnd = _eval_dnd(urgent=urgent)
+        disp_raw = body.get('display_text')
+        log_txt = str(disp_raw if isinstance(disp_raw, str) and disp_raw.strip() else text).strip()[:400]
         if dnd.get('silent'):
-            return web.json_response({'ok': True, 'queued': False, 'silent': True, 'reason': dnd.get('reason', 'night_dnd')})
+            saved = await _log_inbox(log_txt, 'notify', silent=True, urgent=urgent)
+            return web.json_response({'ok': True, 'queued': False, 'silent': True, 'logged': bool(saved), 'reason': dnd.get('reason', 'night_dnd')})
         raw_tag = str(body.get('tag') or 'muse-notify').strip()
         tag = raw_tag if raw_tag in ('muse-notify', 'muse-card') else 'muse-notify'
         ok_say, say_err = _queue_say(text, tag=tag, urgent=urgent)
         if not ok_say:
             status = 429 if say_err and '队列' in say_err else 503
             return web.json_response({'ok': False, 'error': say_err or '无法播报'}, status=status)
-        return web.json_response({'ok': True, 'queued': True, 'silent': False, 'reason': dnd.get('reason', 'daytime')})
+        saved = await _log_inbox(log_txt, 'notify', silent=False, urgent=urgent)
+        return web.json_response({'ok': True, 'queued': True, 'silent': False, 'logged': bool(saved), 'reason': dnd.get('reason', 'daytime')})
 
-    async def _fetch_desk_timer() -> dict | None:
+    async def _fetch_desk_timer(include_done: bool = True, exclude_stopwatch: bool = False) -> dict | None:
         st_c, st_j = await _local_http(_home_base(), '/api/home/state', timeout_s=2.0)
         if st_c == 200 and isinstance(st_j, dict):
             tmr = st_j.get('timer')
-            if isinstance(tmr, dict) and tmr.get('phase') in ('running', 'paused'):
+            phases = ('running', 'paused', 'done') if include_done else ('running', 'paused')
+            if isinstance(tmr, dict) and tmr.get('phase') in phases:
+                if exclude_stopwatch and tmr.get('mode') == 'stopwatch':
+                    return None
                 return tmr
         return None
 
-    async def _stop_desk_timer() -> tuple[dict | None, str | None]:
-        tmr = await _fetch_desk_timer()
+    async def _stop_desk_timer(exclude_stopwatch: bool = False) -> tuple[dict | None, str | None]:
+        tmr = await _fetch_desk_timer(include_done=True, exclude_stopwatch=exclude_stopwatch)
         if tmr is None:
             return None, None
         try:
@@ -1245,7 +1404,23 @@ def register_hook_routes(
             return err
         act = str(body.get('action') or 'create').strip().lower()
         if act in ('create', 'add', 'set'):
-            return await create_alarm_fn(client, body)
+            resp = await create_alarm_fn(client, body)
+            if getattr(resp, 'status', 500) == 200:
+                try:
+                    rj = json.loads(resp.text or '{}')
+                    if isinstance(rj, dict) and rj.get('ok'):
+                        it = rj.get('item') if isinstance(rj.get('item'), dict) else {}
+                        kind_s = str(body.get('kind') or it.get('kind') or 'reminder').strip().lower()
+                        kind_cn = {'alarm': '闹钟', 'reminder': '提醒', 'timer': '倒计时'}.get(kind_s, kind_s)
+                        lbl_s = str(body.get('label') or it.get('label') or '').strip()[:60]
+                        raw_when = it.get('when') or it.get('at') or body.get('time') or ''
+                        when_s = str(raw_when).strip()
+                        saved = await _log_inbox(f"已设置{kind_cn}「{lbl_s}」{(' · ' + when_s) if when_s else ''}", 'alarm')
+                        rj['logged'] = bool(saved)
+                        return web.json_response(rj, status=200)
+                except Exception:
+                    pass
+            return resp
 
         kind = None
         if body.get('kind') not in (None, ''):
@@ -1263,7 +1438,7 @@ def register_hook_routes(
         if act in ('list', 'query', 'get'):
             items = [_alarm_brief(i) for i in (av.get('items') or []) if isinstance(i, dict) and (not kind or i.get('kind') == kind)]
             if kind in (None, 'timer'):
-                tmr = await _fetch_desk_timer()
+                tmr = await _fetch_desk_timer(include_done=True, exclude_stopwatch=(kind == 'timer'))
                 if tmr is not None:
                     desk_item: dict[str, object] = {
                         'id': 0,
@@ -1348,7 +1523,7 @@ def register_hook_routes(
                     return web.json_response({'ok': False, 'error': conf_err}, status=400)
                 if not conf_ok:
                     del_cand = [_alarm_brief(i) for i in raw_items if not _is_med_alarm(i)]
-                    tmr_now = await _fetch_desk_timer() if kind in (None, 'timer') else None
+                    tmr_now = await _fetch_desk_timer(include_done=True, exclude_stopwatch=(kind == 'timer')) if kind in (None, 'timer') else None
                     if tmr_now is not None:
                         del_cand.append({'id': 0, 'kind': 'timer', 'type': '主页正向计时' if tmr_now.get('mode') == 'stopwatch' else '主页倒计时'})
                     if del_cand:
@@ -1361,7 +1536,7 @@ def register_hook_routes(
                     if gone:
                         deleted.append(_alarm_brief(gone))
                 if kind in (None, 'timer'):
-                    tmr, t_err = await _stop_desk_timer()
+                    tmr, t_err = await _stop_desk_timer(exclude_stopwatch=(kind == 'timer'))
                     if tmr is not None and not t_err:
                         d_tmr = {'id': 0, 'kind': 'timer', 'type': '主页正向计时' if tmr.get('mode') == 'stopwatch' else '主页倒计时'}
                         if tmr.get('label'):
@@ -1382,11 +1557,11 @@ def register_hook_routes(
                     if len(exact_hits) == 1:
                         hits = exact_hits
                 if not hits and kw and not time_vars and kind in (None, 'timer'):
-                    tmr = await _fetch_desk_timer()
+                    tmr = await _fetch_desk_timer(include_done=True, exclude_stopwatch=(kind == 'timer'))
                     if tmr is not None:
                         t_hay = f"主页倒计时 主页正向计时 timer {tmr.get('label') or ''}".lower()
                         if kw.lower() in t_hay or (tmr.get('label') and str(tmr['label']).lower() in kw.lower()):
-                            tmr, t_err = await _stop_desk_timer()
+                            tmr, t_err = await _stop_desk_timer(exclude_stopwatch=(kind == 'timer'))
                             if t_err:
                                 return web.json_response({'ok': False, 'error': t_err}, status=502)
                             if tmr is not None:
@@ -1427,7 +1602,7 @@ def register_hook_routes(
                 })
             if not raw_items:
                 if kind in (None, 'timer'):
-                    tmr, t_err = await _stop_desk_timer()
+                    tmr, t_err = await _stop_desk_timer(exclude_stopwatch=(kind == 'timer'))
                     if tmr is not None and not t_err:
                         d_tmr = {'id': 0, 'kind': 'timer', 'type': '主页正向计时' if tmr.get('mode') == 'stopwatch' else '主页倒计时'}
                         if tmr.get('label'):
@@ -1441,6 +1616,12 @@ def register_hook_routes(
             if not callable(stop_fn):
                 return web.json_response({'ok': False, 'error': '停止响铃能力未就绪'}, status=503)
             stopped = bool(await _maybe_await(stop_fn()))
+            if not stopped:
+                tmr_done = await _fetch_desk_timer(include_done=True, exclude_stopwatch=True)
+                if tmr_done is not None and tmr_done.get('phase') == 'done':
+                    _, t_err = await _stop_desk_timer(exclude_stopwatch=True)
+                    if not t_err:
+                        stopped = True
             return web.json_response({'ok': True, 'action': 'stop', 'stopped': stopped, 'message': '已停止响铃' if stopped else '当前没有正在响的闹钟'})
 
         if act == 'snooze':
@@ -1469,13 +1650,17 @@ def register_hook_routes(
         body, err = await _req_json_dict(request, required=True)
         if err is not None:
             return err
+        return await present_card(body)
+
+    async def present_card(body):
         raw_title = body.get('title')
         raw_body = body.get('body')
         if not isinstance(raw_title, str) or not raw_title.strip():
             return web.json_response({'ok': False, 'error': '缺少卡片标题 title'}, status=400)
         if not isinstance(raw_body, str) or not raw_body.strip():
             return web.json_response({'ok': False, 'error': '缺少卡片正文 body'}, status=400)
-        speak, s_err = _opt_bool_strict(body, 'speak', True)
+        popup = body.get('popup') is True or 'attachment' in body
+        speak, s_err = _opt_bool_strict(body, 'speak', not popup)
         if s_err:
             return web.json_response({'ok': False, 'error': s_err}, status=400)
         urgent, u_err = _opt_bool_strict(body, 'urgent', False)
@@ -1486,10 +1671,33 @@ def register_hook_routes(
         card = pol.sanitize_card(body) if (pol is not None and callable(getattr(pol, 'sanitize_card', None))) else None
         if card is None:
             return web.json_response({'ok': False, 'error': '情报卡片内容无效'}, status=400)
-        dnd = _eval_dnd(urgent=urgent)
-        is_silent = bool(dnd.get('silent'))
+        # Receipt and preview IDs are assigned locally, never supplied by the sender.
+        card.pop('action_taken', None)
+        if 'attachment' in body:
+            err_resp = _require_perm('storage_read')
+            if err_resp is not None:
+                return err_resp
+            attachment = card.get('attachment')
+            if not attachment:
+                return web.json_response({'ok': False, 'error': '附件信息无效'}, status=400)
+            attachment.pop('preview', None)
+            if 'preview_jpeg' in body:
+                try:
+                    attachment['preview'] = await asyncio.to_thread(_save_card_preview, body['preview_jpeg'])
+                except (ValueError, OSError):
+                    return web.json_response({'ok': False, 'error': '图片预览保存失败'}, status=400)
+        # Decide sound, visibility and wake separately. Never let a sender opt in
+        # an old or screen-off card to a later popup, including via urgent=True.
+        card.pop('silent_popup', None)
+        interactive = popup or bool(card.get('actions'))
+        dnd = _eval_dnd(urgent=urgent and not interactive)
+        screen_off = interactive and not _card_screen_on(client, dnd)
+        is_silent = bool(dnd.get('silent')) or screen_off
         card['urgent'] = urgent
         card['dnd_silent'] = is_silent
+        if (interactive and is_silent and not screen_off and dnd.get('in_window')
+                and not dnd.get('quiet_scene') and not dnd.get('goodnight_scene')):
+            card['silent_popup'] = True
 
         line_parts = [str(card.get('title') or '').strip()]
         metric = str(card.get('metric') or '').strip()
@@ -1505,11 +1713,17 @@ def register_hook_routes(
         display_text = '\n'.join(p for p in line_parts if p)
 
         saved = await _log_inbox(display_text, 'card', silent=is_silent, urgent=urgent, card=card)
-        if not is_silent or dnd.get('urgent_override'):
+        if popup and not saved:
+            return web.json_response({'ok': False, 'error': '卡片未保存，请检查本机空间'}, status=503)
+        show_popup = bool(saved and interactive and (not is_silent or card.get('silent_popup')))
+        if show_popup:
+            with contextlib.suppress(Exception):
+                client.events.publish('muse_card', {'id': saved.get('id', '')})
+        if not is_silent:
             scr = getattr(client, 'screen', None)
             if scr is not None and callable(getattr(scr, 'poke', None)):
                 with contextlib.suppress(Exception):
-                    scr.poke()
+                    scr.poke('muse')
         spoken = False
         if speak and not is_silent:
             tts_parts = [str(card.get('title') or '').strip()]
@@ -1529,7 +1743,8 @@ def register_hook_routes(
             'id': (saved or {}).get('id', ''),
             'spoken': spoken,
             'silent': is_silent,
-            'reason': dnd.get('reason', 'daytime'),
+            'popup_queued': show_popup,
+            'reason': 'screen_off' if screen_off else dnd.get('reason', 'daytime'),
             'card': card,
         }
         if url_dropped:
@@ -1693,8 +1908,10 @@ def register_hook_routes(
                 if not isinstance(body['screensaver'], str) or not body['screensaver'].strip():
                     raise ValueError('screensaver 必须是非空字符串')
                 saver = body['screensaver'].strip().lower()
-                if saver not in ('flip', 'classic', 'photo', 'black', 'wake', 'off'):
-                    raise ValueError('screensaver 必须是 flip / classic / photo / black / wake')
+                if saver == 'muse' and str(getattr(client, 'screen_phase', '')).lower() == 'blank':
+                    raise ValueError('息屏期间不预览 Muse 桌面')
+                if saver not in ('flip', 'classic', 'photo', 'market', 'muse', 'black', 'wake', 'off'):
+                    raise ValueError('screensaver 必须是 flip / classic / photo / market / muse / black / wake')
 
             if power is None and saver is None and theme is None and bri_level is None and bri_chg is None and auto_bri is None and vol_target is None and al_vol_target is None:
                 raise ValueError('请至少提供一项有效控制参数')
@@ -1737,8 +1954,14 @@ def register_hook_routes(
                     applied['screensaver'] = 'wake'
                     notes.append('已退出屏保')
                 else:
+                    if saver == 'photo' and not _plg_on('photos'):
+                        return web.json_response({'ok': False, 'error': '电子相框插件未开启'}, status=409)
+                    if saver == 'market' and not _plg_on('market'):
+                        return web.json_response({'ok': False, 'error': '金融行情插件未开启'}, status=409)
+                    if getattr(client, 'ring', None) is not None or str(getattr(client, 'state', 'idle') or 'idle') != 'idle':
+                        return web.json_response({'ok': False, 'error': '当前正在响铃或语音对话，暂不能预览屏保'}, status=409)
                     if (
-                        saver in ('flip', 'classic', 'photo')
+                        saver in ('flip', 'classic', 'photo', 'market')
                         and str(getattr(client, 'screen_phase', 'awake') or 'awake').lower() == 'blank'
                         and callable(getattr(client, 'control_display', None))
                     ):
@@ -1841,9 +2064,6 @@ def register_hook_routes(
         if action not in _VALID_MUSIC_ACTIONS:
             return web.json_response({'ok': False, 'error': f'不支持的音乐控制动作: {action}'}, status=400)
 
-        if action in ('ambient', 'sleep_timer') and not _plg_on('sleep'):
-            return web.json_response({'ok': False, 'disabled': True, 'error': '助眠睡眠插件未开启'}, status=409)
-
         if action == 'status':
             st_c, data = await _local_http(_music_base(), '/api/music/status?omit_heavy=1', timeout_s=3.0)
             if st_c != 200 or not isinstance(data, dict):
@@ -1858,7 +2078,8 @@ def register_hook_routes(
                 'active': bool(data.get('playing') or amb),
                 'paused': bool(data.get('paused')),
                 'mode': data.get('play_mode') if data.get('play_mode') is not None else data.get('mode'),
-                'track': {'title': trk.get('title') or trk.get('name') or '', 'artist': trk.get('singer') or trk.get('artist') or ''},
+                'track': {'title': trk.get('title') or trk.get('name') or '', 'artist': trk.get('singer') or trk.get('artist') or '',
+                          **({'problem': str(trk['problem'])[:80]} if trk.get('problem') else {})},
                 'ambient': amb,
                 'sleep': slp,
                 'sleep_timer': slp,
@@ -1874,7 +2095,12 @@ def register_hook_routes(
                 raw_sm = body.get('sleep_minutes') if body.get('sleep_minutes') is not None else body.get('minutes')
                 raw_su = body.get('sleep_until') if body.get('sleep_until') is not None else body.get('until')
                 raw_an = body.get('all_night')
-                if (raw_sm is not None or raw_su is not None or raw_an is not None) and not _plg_on('sleep'):
+                an_val = None
+                if raw_an is not None:
+                    an_val, an_err = _opt_bool_strict(body, 'all_night')
+                    if an_err:
+                        return web.json_response({'ok': False, 'error': an_err}, status=400)
+                if (raw_sm is not None or raw_su is not None or an_val is True) and not _plg_on('sleep'):
                     return web.json_response({'ok': False, 'disabled': True, 'error': '助眠睡眠插件未开启'}, status=409)
                 if raw_sm is not None:
                     play_args['sleep_minutes'] = _int_strict(raw_sm, 1, 480, 'minutes')
@@ -1882,22 +2108,23 @@ def register_hook_routes(
                     if not isinstance(raw_su, str) or not raw_su.strip():
                         return web.json_response({'ok': False, 'error': 'until 必须是非空时间字符串'}, status=400)
                     play_args['sleep_until'] = raw_su.strip()[:8]
-                if raw_an is not None:
-                    an_val, an_err = _opt_bool_strict(body, 'all_night')
-                    if an_err:
-                        return web.json_response({'ok': False, 'error': an_err}, status=400)
+                if an_val is not None:
                     play_args['all_night'] = an_val
                 raw_out = await _bridge.dispatch_ecosystem_tool('self.music.play', play_args)
             elif action == 'ambient':
                 preset = body.get('preset')
                 if not isinstance(preset, str) or not preset.strip():
                     return web.json_response({'ok': False, 'error': '环境音动作需要提供 preset'}, status=400)
+                p_clean = preset.strip()
+                is_amb_off = p_clean.lower() in ('off', 'none', 'stop', '关闭', '停止', '关', '关掉', '取消')
+                if not is_amb_off and not _plg_on('sleep'):
+                    return web.json_response({'ok': False, 'disabled': True, 'error': '助眠睡眠插件未开启'}, status=409)
                 norm_amb_fn = getattr(_bridge, '_norm_ambient_arg', None)
                 if callable(norm_amb_fn):
-                    chk_p = norm_amb_fn(preset.strip(), default='', allow_recipes=True)
+                    chk_p = norm_amb_fn(p_clean, default='', allow_recipes=True)
                     if not chk_p:
-                        return web.json_response({'ok': False, 'error': f'不支持的环境音 preset: {preset.strip()[:40]}'}, status=400)
-                amb_args: dict[str, object] = {'preset': preset.strip()[:40]}
+                        return web.json_response({'ok': False, 'error': f'不支持的环境音 preset: {p_clean[:40]}'}, status=400)
+                amb_args: dict[str, object] = {'preset': p_clean[:40]}
                 if body.get('layer') is not None:
                     if not isinstance(body['layer'], str) or not body['layer'].strip():
                         return web.json_response({'ok': False, 'error': 'layer 必须是非空字符串'}, status=400)
@@ -1918,14 +2145,16 @@ def register_hook_routes(
                 raw_out = await _bridge.dispatch_ecosystem_tool('self.music.ambient', amb_args)
             elif action == 'sleep_timer':
                 st_args: dict[str, object] = {}
-                if body.get('minutes') is not None:
-                    st_args['minutes'] = _int_strict(body['minutes'], 1, 480, 'minutes')
+                raw_st_m = body.get('minutes') if body.get('minutes') is not None else body.get('sleep_minutes')
+                if raw_st_m is not None:
+                    st_args['minutes'] = _int_strict(raw_st_m, 1, 480, 'minutes')
                 if body.get('tracks') is not None:
                     st_args['tracks'] = _int_strict(body['tracks'], 1, 50, 'tracks')
-                if body.get('until') is not None:
-                    if not isinstance(body['until'], str) or not body['until'].strip():
+                raw_st_u = body.get('until') if body.get('until') is not None else body.get('sleep_until')
+                if raw_st_u is not None:
+                    if not isinstance(raw_st_u, str) or not raw_st_u.strip():
                         return web.json_response({'ok': False, 'error': 'until 必须是非空时间字符串'}, status=400)
-                    st_args['until'] = body['until'].strip()[:8]
+                    st_args['until'] = raw_st_u.strip()[:8]
                 has_true_bool = False
                 for bk in ('all_night', 'extend', 'stop_sleep', 'cancel'):
                     if body.get(bk) is not None:
@@ -1937,9 +2166,14 @@ def register_hook_routes(
                             has_true_bool = True
                 if not (has_true_bool or 'minutes' in st_args or 'tracks' in st_args or 'until' in st_args):
                     return web.json_response({'ok': False, 'error': 'sleep_timer 需要至少一个有效的定时或取消参数'}, status=400)
+                if (st_args.get('all_night') or st_args.get('extend')) and not _plg_on('sleep'):
+                    return web.json_response({'ok': False, 'disabled': True, 'error': '助眠睡眠插件未开启'}, status=409)
                 raw_out = await _bridge.dispatch_ecosystem_tool('self.music.sleep_timer', st_args)
             else:
-                raw_out = await _bridge.dispatch_ecosystem_tool('self.music.control', {'action': action})
+                ctl_args: dict[str, object] = {'action': action}
+                if action in ('forward', 'rewind', 'seek') and body.get('seconds') is not None:
+                    ctl_args['seconds'] = _int_strict(body['seconds'], 0 if action == 'seek' else 1, 86400, 'seconds')
+                raw_out = await _bridge.dispatch_ecosystem_tool('self.music.control', ctl_args)
         except ValueError as exc:
             return web.json_response({'ok': False, 'error': str(exc)}, status=400)
         except Exception as exc:
@@ -1963,7 +2197,7 @@ def register_hook_routes(
             if parsed.get('disabled'):
                 return web.json_response({'ok': False, 'disabled': True, 'error': str(parsed.get('error') or '助眠睡眠插件未开启')}, status=409)
             if parsed.get('open_ui_denied'):
-                return web.json_response({'ok': False, 'forbidden': True, 'permission': 'device_display', 'error': str(parsed.get('error') or '未开启屏幕显示权限')}, status=403)
+                return web.json_response({'ok': False, 'forbidden': True, 'permission': 'device_display', 'error': str(parsed.get('error') or '后台「Muse 云电脑 → 权限」里还没允许「调屏幕和音量」')}, status=403)
             return web.json_response({'ok': False, 'error': str(parsed.get('error') or '音乐控制未成功')}, status=400)
         msg, title, artist = _summarize_music_result(action, parsed, raw_out)
         resp_obj: dict[str, object] = {'ok': True, 'action': action, 'message': msg}
@@ -1989,6 +2223,8 @@ def register_hook_routes(
         err_resp = _require_perm(need_perm)
         if err_resp is not None:
             return err_resp
+        if not _plg_on('messages'):
+            return web.json_response({'ok': False, 'disabled': True, 'error': '家庭留言板插件未开启'}, status=409)
 
         if act in ('list', 'read', 'get', 'query'):
             lim = 15
@@ -2002,7 +2238,7 @@ def register_hook_routes(
                 return web.json_response({'ok': False, 'error': f'读取家庭留言失败 (HTTP {st_c})'}, status=502)
             items = [_msg_brief(m) for m in (h_json.get('messages') or []) if isinstance(m, dict)]
             summary = '；'.join(
-                f"#{it.get('id', '')} {it.get('who') or it.get('source', '')}：{it.get('text', '')}".strip('： ')
+                f"#{it.get('id', '')} {(it['when'] + ('已提醒' if it.get('fired') else ' 提醒')) if it.get('when') else ''}{it.get('who') or ('' if it.get('when') else it.get('source', ''))}：{it.get('transcript') or it.get('text', '')}".strip('： ')
                 for it in items
             ) or '留言板目前没有留言'
             fam_l = [str(f) for f in (h_json.get('family') or []) if isinstance(f, str) and f.strip()]
@@ -2036,14 +2272,14 @@ def register_hook_routes(
             msgs = [m for m in (h_json.get('messages') or []) if isinstance(m, dict) and m.get('id')]
             fam_del = [str(f) for f in (h_json.get('family') or []) if isinstance(f, str) and f.strip()]
             if who_f:
-                who_f = _map_family_who(who_f, fam_del) or who_f
+                who_f = _map_family_who(who_f, fam_del, custom=h_json.get('custom_family')) or who_f
 
             def _msg_matches(m: dict) -> bool:
                 if kw:
                     hay = f"{m.get('text') or ''} {m.get('transcript') or ''}".lower()
                     if kw.lower() not in hay:
                         return False
-                if who_f and who_f.lower() not in str(m.get('who') or '').strip().lower():
+                if who_f and who_f.casefold() != str(m.get('who') or '').strip().casefold():
                     return False
                 return True
 
@@ -2094,7 +2330,8 @@ def register_hook_routes(
                 if c_st < 200 or c_st >= 300 or not isinstance(c_json, dict) or not c_json.get('ok'):
                     return web.json_response({'ok': False, 'error': f'取消留言提醒失败 (HTTP {c_st})'}, status=502)
                 c_brief = _msg_brief(hits[0]) if hits else {'id': target_id}
-                return web.json_response({'ok': True, 'action': 'cancel', 'cancelled': c_brief, 'message': f"已取消留言提醒「{c_brief.get('text', target_id)}」"})
+                c_when = f"（{c_brief['when']}）" if c_brief.get('when') else ''
+                return web.json_response({'ok': True, 'action': 'cancel', 'cancelled': c_brief, 'message': f"已取消留言提醒「{c_brief.get('text', target_id)}」{c_when}"})
 
             brief_msgs = [_msg_brief(m) for m in msgs]
             if msg_id:
@@ -2153,6 +2390,8 @@ def register_hook_routes(
             return web.json_response({'ok': False, 'error': '留言内容不能为空'}, status=400)
         text = raw_txt.strip()[:200]
         raw_who = body.get('who') if body.get('who') is not None else body.get('from')
+        if raw_who is not None and not isinstance(raw_who, str):
+            return web.json_response({'ok': False, 'error': 'who 必须是字符串'}, status=400)
         who = str(raw_who or '').strip()[:16]
         speak, s_err = _opt_bool_strict(body, 'speak', False)
         if s_err:
@@ -2167,7 +2406,7 @@ def register_hook_routes(
             f_st, f_json = await _local_http(_home_base(), '/api/home/messages?limit=1', timeout_s=3.0)
             if f_st == 200 and isinstance(f_json, dict):
                 family = [str(f) for f in (f_json.get('family') or []) if isinstance(f, str) and f.strip()]
-            mapped = _map_family_who(who, family)
+            mapped = _map_family_who(who, family, custom=isinstance(f_json, dict) and f_json.get('custom_family'))
             if mapped:
                 who = mapped
             elif family:
@@ -2209,7 +2448,7 @@ def register_hook_routes(
         if who_ignored:
             msg_out['who_ignored'] = who_ignored
             msg_out['family'] = family
-            msg_out['note'] = f"留言已保存，但「{who_ignored}」不是留言板上的家庭成员，所以没有署名（可选：{'、'.join(family)}，也可以说大宝/二宝）"
+            msg_out['note'] = f"留言已保存，但「{who_ignored}」不是留言板上的家庭成员，所以没有署名（可选：{'、'.join(family)}）"
         if speak_denied:
             msg_out['speak_denied'] = True
         return web.json_response(msg_out)
@@ -2305,6 +2544,9 @@ def register_hook_routes(
         if err is not None:
             return err
 
+        return await collect_family_brief(body)
+
+    async def collect_family_brief(body):
         raw_secs = body.get('sections') if body else None
         if raw_secs is None:
             want = set(_BRIEF_ALL_SECTIONS)
@@ -2352,8 +2594,12 @@ def register_hook_routes(
                     'aqi': aw.get('aqi'),
                     'daily': (wj.get('daily') or [])[:3],
                 }
+                al = wj.get('alert') if isinstance(wj.get('alert'), dict) else None
+                if al and al.get('short'):
+                    w_entry['alert'] = {k: al.get(k) for k in ('short', 'color', 'n')}
                 brief['weather'] = w_entry
-                summary_lines.append(f"天气：{w_entry['city']} {w_entry['text']} {w_entry['temp']}°C" + (f" AQI {w_entry['aqi']}" if w_entry.get('aqi') is not None else ''))
+                summary_lines.append(f"天气：{w_entry['city']} {w_entry['text']} {w_entry['temp']}°C" + (f" AQI {w_entry['aqi']}" if w_entry.get('aqi') is not None else '')
+                                     + (f"，{al['short']}生效中" if w_entry.get('alert') else ''))
 
         if 'alarms' in want:
             st_j = fetched.get('state') if isinstance(fetched.get('state'), dict) else {}
@@ -2386,14 +2632,19 @@ def register_hook_routes(
                 today_wd = str(now_dt.isoweekday())
                 tmr_wd = str((now_dt + timedelta(days=1)).isoweekday())
                 kids_out = []
+                off_td, off_tm = _school_off(now_dt.date()), _school_off((now_dt + timedelta(days=1)).date())
+                sample_n = 0
                 for kd in (fetched['schedules'].get('kids') or [])[:4]:
                     if not isinstance(kd, dict):
+                        continue
+                    if kd.get('sample') == 'all':   # 没填过的是出厂示例，不进简报
+                        sample_n += 1
                         continue
                     grid = kd.get('grid') if isinstance(kd.get('grid'), dict) else {}
                     per_cap = int(kd.get('periods') or 9)
                     sat_ok = True if 'has_sat' not in kd else bool(kd.get('has_sat'))
-                    td_raw = grid.get(today_wd) if (today_wd != '6' or sat_ok) else []
-                    tm_raw = grid.get(tmr_wd) if (tmr_wd != '6' or sat_ok) else []
+                    td_raw = grid.get(today_wd) if (today_wd != '6' or sat_ok) and not off_td else []
+                    tm_raw = grid.get(tmr_wd) if (tmr_wd != '6' or sat_ok) and not off_tm else []
                     td_list = [str(s).strip() for s in (td_raw or [])[:per_cap] if str(s).strip()]
                     tm_list = [str(s).strip() for s in (tm_raw or [])[:per_cap] if str(s).strip()]
                     kids_out.append({
@@ -2404,8 +2655,12 @@ def register_hook_routes(
                         'tomorrow_subjects': tm_list,
                     })
                 brief['schedules'] = {'kids': kids_out}
+                if off_td or off_tm:
+                    brief['schedules']['holiday'] = [x for x, on in (('today', off_td), ('tomorrow', off_tm)) if on]
+                if sample_n:
+                    brief['schedules']['not_filled'] = sample_n
                 if kids_out:
-                    summary_lines.append('课表：' + '；'.join(f"{k['name']}今日{'/'.join(k['today_subjects']) or '无课'}" for k in kids_out))
+                    summary_lines.append('课表：' + ('今天放假' if off_td else '；'.join(f"{k['name']}今日{'/'.join(k['today_subjects']) or '无课'}" for k in kids_out)))
 
         if 'checkins' in want:
             if not _plg_on('checkins'):
@@ -2511,7 +2766,7 @@ def register_hook_routes(
                 for dk in sorted(g):
                     row = [s or '空' for s in g[dk]]
                     days_s.append(f"{_WEEKDAY_CN.get(dk, dk)}：{'/'.join(row)}")
-                parts.append(f"{ck['name']}（{'；'.join(days_s)}）")
+                parts.append(f"{ck['name']}（{'；'.join(days_s)}）" + {'all': '【没填过，这是出厂示例，不是真的课】', 'most': '【多数格子还是出厂示例】'}.get(ck.get('sample') or '', ''))
             return web.json_response({'ok': True, 'action': 'list', 'kids': compact, 'summary': '\n'.join(parts)})
 
         _, kd, kerr = _resolve_kid(kids, body.get('kid'))
@@ -2563,6 +2818,9 @@ def register_hook_routes(
             if extra_upd:
                 await _local_http(_home_base(), '/api/home/schedules', method='POST', payload={'action': 'update_kid', 'kid': kid_id, **extra_upd}, timeout_s=4.0)
             desc = f'已把{kid_name}{_WEEKDAY_CN[d_key]}第{per}节' + (f'改为「{subj}」' if subj else '清空')
+            now_kid = next((k for k in (p_json.get('kids') or []) if isinstance(k, dict) and k.get('id') == kid_id), {})
+            if now_kid.get('sample'):
+                desc += f'。提醒：{kid_name}的课表其余格子还是出厂示例，建议把整张课表发来一次导入'
             return web.json_response({'ok': True, 'action': 'set_cell', 'kid': kid_id, 'kid_name': kid_name, 'day': d_key, 'period': per, 'subject': subj, 'message': desc})
 
         if act == 'swap':
@@ -2776,14 +3034,18 @@ def register_hook_routes(
         today_log = c_json.get('today_log') if isinstance(c_json.get('today_log'), dict) else {}
         due_map = c_json.get('due_map') if isinstance(c_json.get('due_map'), dict) else {}
         brief_items = [_checkin_brief(it, today_log, due_map) for it in raw_items]
+        fam = None   # 这台屏幕留言板上的名单：Muse 说孩子的名字，打卡里存的是大宝、二宝，得对得上
+        if any(str(body.get(k) or '').strip() for k in ('who', 'keyword', 'title')):
+            _, f_json = await _local_http(_home_base(), '/api/home/messages?limit=1', timeout_s=3.0)
+            fam = f_json.get('family') if isinstance(f_json, dict) and isinstance(f_json.get('family'), list) else None
 
         if act in _CHECKIN_READ_ACTIONS:
             kw_q = str(body.get('keyword') or body.get('title') or '').strip().lower()
-            who_q = str(body.get('who') or '').strip().lower()
+            who_q = str(body.get('who') or '').strip()
             filtered = [
                 it for it in brief_items
-                if (not kw_q or kw_q in str(it['title']).lower() or kw_q in str(it['who']).lower())
-                and (not who_q or who_q in str(it['who']).lower())
+                if (not kw_q or kw_q in str(it['title']).lower() or _is_for(it, kw_q, fam))
+                and (not who_q or _is_for(it, who_q, fam))
             ]
             sum_parts = []
             for it in filtered[:8]:
@@ -2820,7 +3082,7 @@ def register_hook_routes(
             pay: dict[str, object] = {'action': 'create', 'title': title}
             for sk in ('who', 'cat', 'meal', 'cyc'):
                 if isinstance(body.get(sk), str) and body[sk].strip():
-                    pay[sk] = body[sk].strip()[:16]
+                    pay[sk] = (_checkin_person(body[sk], fam) if sk == 'who' else body[sk].strip())[:16]
             if body.get('times') is not None:
                 if not isinstance(body['times'], list) or not all(isinstance(x, str) for x in body['times']):
                     return web.json_response({'ok': False, 'error': 'times 必须是 HH:MM 字符串数组'}, status=400)
@@ -2864,17 +3126,17 @@ def register_hook_routes(
         # Resolve target item for punch / unpunch / update / toggle / delete
         cid_in = str(body.get('id') or '').strip()[:16]
         kw_in = str(body.get('keyword') or ('' if act == 'update' else body.get('title')) or '').strip()
-        who_in = str(body.get('who') or '').strip()
+        who_in = '' if act == 'update' else str(body.get('who') or '').strip()
         hits: list[dict] = []
         if cid_in:
             hits = [x for x in raw_items if x.get('id') == cid_in]
         elif kw_in:
             kw_l = kw_in.lower()
-            pool = [x for x in raw_items if not who_in or who_in.lower() in str(x.get('who') or '').lower()]
+            pool = [x for x in raw_items if not who_in or _is_for(x, who_in, fam)]
             exact = [x for x in pool if str(x.get('title') or '').strip().lower() == kw_l]
             hits = exact if len(exact) == 1 else [x for x in pool if kw_l in str(x.get('title') or '').lower()]
         elif who_in and act in ('punch', 'unpunch', 'toggle', 'delete', 'remove'):
-            hits = [x for x in raw_items if who_in.lower() in str(x.get('who') or '').lower()]
+            hits = [x for x in raw_items if _is_for(x, who_in, fam)]
         elif len(raw_items) == 1 and act in ('punch', 'unpunch', 'toggle'):
             hits = list(raw_items)
         else:
@@ -2955,7 +3217,7 @@ def register_hook_routes(
             pay_u['title'] = body['title'].strip()[:20]
         for sk in ('who', 'cat', 'meal', 'cyc'):
             if isinstance(body.get(sk), str) and body[sk].strip():
-                pay_u[sk] = body[sk].strip()[:16]
+                pay_u[sk] = (_checkin_person(body[sk], fam) if sk == 'who' else body[sk].strip())[:16]
         if body.get('times') is not None:
             if not isinstance(body['times'], list) or not all(isinstance(x, str) for x in body['times']):
                 return web.json_response({'ok': False, 'error': 'times 必须是 HH:MM 字符串数组'}, status=400)
@@ -3027,7 +3289,7 @@ def register_hook_routes(
         if l_err:
             return web.json_response({'ok': False, 'error': l_err}, status=400)
         if listen_after and not _perm_allowed('mic_listen'):
-            return web.json_response({'ok': False, 'forbidden': True, 'permission': 'mic_listen', 'error': '广播后自动开启麦克风聆听需要开启「麦克风全权限」开关'}, status=403)
+            return web.json_response({'ok': False, 'forbidden': True, 'permission': 'mic_listen', 'error': '广播后接着听家里的声音，要先在后台「Muse 云电脑 → 权限」里允许「听家里的声音」'}, status=403)
         who = str(body.get('who') or '').strip()[:16]
         body_clean = muse_api.clean_for_display(raw_text)[:200]
         spoken_src = f'{who}传话：{body_clean}' if who else body_clean
@@ -3047,9 +3309,22 @@ def register_hook_routes(
             return web.json_response({'ok': False, 'error': '语音播报队列已满，请稍后再试'}, status=429)
 
         bcast_fn = getattr(client, 'broadcast_internal', None)
-        bcast_task: asyncio.Task | None = None
+        mic_on = bool(getattr(getattr(client, 'keys', None), 'mic_on', True))
+        mv = getattr(client, 'muse_voice', None)
+        want_listen = bool(listen_after and mic_on and callable(bcast_fn) and mv is not None and callable(getattr(mv, 'start', None)))
         if callable(bcast_fn):
-            bcast_task = asyncio.create_task(bcast_fn(tts_text, volume=vol, repeat=rep, chime=chime, tag='muse-broadcast'))
+            async def _run_bcast_and_optional_listen():
+                spoken_ok = await bcast_fn(tts_text, volume=vol, repeat=rep, chime=chime, tag='muse-broadcast')
+                if not want_listen or spoken_ok is False:
+                    return
+                with contextlib.suppress(Exception):
+                    if (callable(blk_fn) and blk_fn()) or getattr(client, 'ring', None):
+                        return
+                    await asyncio.sleep(0.25)
+                    if (callable(blk_fn) and blk_fn()) or getattr(client, 'ring', None):
+                        return
+                    await mv.start()
+            bcast_task = asyncio.create_task(_run_bcast_and_optional_listen())
             say_tasks.add(bcast_task)
             bcast_task.add_done_callback(say_tasks.discard)
         else:
@@ -3060,32 +3335,15 @@ def register_hook_routes(
         scr = getattr(client, 'screen', None)
         if scr is not None and callable(getattr(scr, 'poke', None)):
             with contextlib.suppress(Exception):
-                scr.poke()
+                scr.poke('muse')
         await _log_inbox(f'大喇叭广播：{spoken_src}', 'notify', silent=False, urgent=urgent)
-        mic_on = bool(getattr(getattr(client, 'keys', None), 'mic_on', True))
         listening_queued = False
-        if listen_after and mic_on and bcast_task is not None:
+        if want_listen:
             nav_fn = getattr(client, 'navigate_screen', None)
             if callable(nav_fn) and _perm_allowed('device_display'):
                 with contextlib.suppress(Exception):
                     nav_fn(page='muse')
-            mv = getattr(client, 'muse_voice', None)
-            if mv is not None and callable(getattr(mv, 'start', None)):
-                async def _auto_start_call_after_bcast():
-                    with contextlib.suppress(Exception):
-                        spoken_ok = await asyncio.wait_for(asyncio.shield(bcast_task), timeout=18.0)
-                        if spoken_ok is False:
-                            return
-                        if (callable(blk_fn) and blk_fn()) or getattr(client, 'ring', None):
-                            return
-                        await asyncio.sleep(0.25)
-                        if (callable(blk_fn) and blk_fn()) or getattr(client, 'ring', None):
-                            return
-                        await mv.start()
-                ct = asyncio.create_task(_auto_start_call_after_bcast())
-                say_tasks.add(ct)
-                ct.add_done_callback(say_tasks.discard)
-                listening_queued = True
+            listening_queued = True
         return web.json_response({
             'ok': True,
             'spoken': True,
@@ -3147,10 +3405,14 @@ def register_hook_routes(
             if st_p != 200 or not isinstance(pj, dict):
                 return web.json_response({'ok': False, 'error': '读取电子相框状态失败'}, status=502)
             albums = [{'id': a.get('id'), 'name': a.get('name'), 'count': a.get('count')} for a in (pj.get('albums') or []) if isinstance(a, dict)]
+            active_cnt = len(pj.get('photos') or [])
+            total_vis = int(pj['total_visible']) if pj.get('total_visible') is not None else active_cnt
             return web.json_response({
                 'ok': True,
                 'action': 'status',
-                'photo_count': len(pj.get('photos') or []),
+                'photo_count': total_vis,
+                'active_album_count': active_cnt,
+                'favorite_count': int(pj.get('favorite_count') or 0),
                 'albums': albums,
                 'settings': pj.get('settings') or {},
                 'rev': pj.get('rev'),
@@ -3167,6 +3429,16 @@ def register_hook_routes(
         if act == 'settings':
             allowed_s = {'fit_mode', 'order', 'interval', 'show_clock', 'show_weather', 'show_caption', 'ken_burns', 'active_album'}
             patch = {k: b[k] for k in allowed_s if k in b and b[k] is not None}
+            if 'interval' in patch:
+                iv = patch['interval']
+                if isinstance(iv, bool) or not isinstance(iv, int) or not (5 <= iv <= 300):
+                    return web.json_response({'ok': False, 'error': 'interval 须为 5~300 的整数秒'}, status=400)
+            for bk in ('show_clock', 'show_weather', 'show_caption', 'ken_burns'):
+                if bk in patch:
+                    bv, b_err = _opt_bool_strict(b, bk)
+                    if b_err is not None:
+                        return web.json_response({'ok': False, 'error': f'{bk} 须为布尔值'}, status=400)
+                    patch[bk] = bv
             if 'fit_mode' in patch:
                 fm = str(patch['fit_mode'] or '').strip().lower()
                 fm = 'collage' if fm == 'auto' else fm
@@ -3179,22 +3451,31 @@ def register_hook_routes(
                 if od not in ('shuffle', 'newest', 'oldest'):
                     return web.json_response({'ok': False, 'error': 'order 须为 shuffle / newest / oldest'}, status=400)
                 patch['order'] = od
-            if 'active_album' not in patch and isinstance(b.get('album'), str) and b['album'].strip():
+            if 'active_album' not in patch and isinstance(b.get('album'), str) and b['album'].strip():      # left empty is not 「全部照片」
                 patch['active_album'] = b['album'].strip()[:48]
             if 'active_album' in patch and isinstance(patch['active_album'], str):
                 raw_alb = patch['active_album'].strip()
                 alb_low = raw_alb.lower()
                 if alb_low in ('', 'all', '全部', '所有'):
                     patch['active_album'] = ''
-                elif alb_low in ('__fav__', 'fav', 'favorites', '收藏', '精选', '喜欢', '我的收藏'):
-                    patch['active_album'] = '__fav__'
                 else:
                     st_al, alj = await _local_http(_home_base(), '/api/home/photos', timeout_s=5.0)
-                    albs = (alj.get('albums') or []) if (st_al == 200 and isinstance(alj, dict)) else []
-                    hit = next((a for a in albs if isinstance(a, dict) and (str(a.get('id') or '').lower() == alb_low or str(a.get('name') or '').lower() == alb_low)), None)
-                    if hit is None:
-                        hit = next((a for a in albs if isinstance(a, dict) and alb_low in str(a.get('name') or '').lower()), None)
-                    if hit is not None and hit.get('id'):
+                    if st_al != 200 or not isinstance(alj, dict):      # not knowing the albums is not the same as 「没有这个相册」
+                        return web.json_response({'ok': False, 'error': '暂时读不到相框里的相册，请稍后再试'}, status=502)
+                    albs = alj.get('albums') or []
+                    if alb_low in ('__fav__', 'fav', 'favorites', '收藏', '精选', '喜欢', '我的收藏'):
+                        if int(alj.get('favorite_count') or 0) <= 0:
+                            return web.json_response({'ok': False, 'error': '还没有收藏的照片，先不切换到精选收藏'}, status=400)
+                        patch['active_album'] = '__fav__'
+                    else:
+                        hit = next((a for a in albs if isinstance(a, dict) and (str(a.get('id') or '').lower() == alb_low or str(a.get('name') or '').lower() == alb_low)), None)
+                        if hit is None:
+                            hit = next((a for a in albs if isinstance(a, dict) and alb_low in str(a.get('name') or '').lower()), None)
+                        if hit is None or not hit.get('id'):
+                            avail = '、'.join(str(a.get('name') or '') for a in albs if isinstance(a, dict) and a.get('name')) or '家庭相册'
+                            return web.json_response({'ok': False, 'error': f'没有找到相册「{raw_alb}」，可用相册：{avail}'}, status=400)
+                        if int(hit.get('count') or 0) <= 0:
+                            return web.json_response({'ok': False, 'error': f'「{hit.get("name") or raw_alb}」里还没有照片，先不切换'}, status=400)
                         patch['active_album'] = str(hit['id'])
             if not patch:
                 return web.json_response({'ok': False, 'error': '请至少指定一项相框设置参数'}, status=400)
@@ -3213,11 +3494,16 @@ def register_hook_routes(
             if not ok_t:
                 err_txt = str(tj.get('error') or tj.get('text') or '相框控制失败')
                 return web.json_response({'ok': False, 'action': act, 'error': err_txt, 'message': err_txt}, status=400)
-            if act in ('open', 'album'):
-                scr = getattr(client, 'screen', None)
-                if scr is not None and callable(getattr(scr, 'poke', None)):
+            if act in ('open', 'album', 'next', 'prev'):
+                wake_fn = getattr(client, 'wake_screensaver', None)
+                if callable(wake_fn):
                     with contextlib.suppress(Exception):
-                        scr.poke()
+                        await wake_fn()
+                else:
+                    scr = getattr(client, 'screen', None)
+                    if scr is not None and callable(getattr(scr, 'poke', None)):
+                        with contextlib.suppress(Exception):
+                            scr.poke('muse')
             return web.json_response({'ok': True, 'action': act, 'message': str(tj.get('text') or '操作已完成')})
         return web.json_response({'ok': False, 'error': f'不支持的相框操作: {act}'}, status=400)
 
@@ -3234,19 +3520,27 @@ def register_hook_routes(
             return web.json_response({'ok': False, 'error': 'action 须为 both / weather / tide'}, status=400)
         if act == 'tide' and not _plg_on('tide'):
             return web.json_response({'ok': False, 'disabled': True, 'error': '潮汐插件未开启'}, status=409)
+        if act == 'weather' and not _plg_on('weather'):
+            return web.json_response({'ok': False, 'disabled': True, 'error': '天气插件未开启'}, status=409)
 
-        from datetime import date, timedelta
         from urllib.parse import quote
 
         out: dict[str, object] = {'ok': True, 'action': act}
-        want_weather = act in ('both', 'weather')
+        want_weather = act in ('both', 'weather') and _plg_on('weather')
         want_tide = act in ('both', 'tide') and _plg_on('tide')
+
+        weather_task: asyncio.Task | None = None
+        if want_weather:
+            q = ''
+            if isinstance(b.get('city'), str) and b['city'].strip():
+                q = '?city=' + quote(b['city'].strip()[:40])
+            weather_task = asyncio.create_task(_local_http(_home_base(), '/api/home/weather/detail' + q, timeout_s=8.0))
 
         tide_sid = ''
         tide_days = 1
         tide_station_err = ''
         if want_tide:
-            raw_st = str(b.get('station') or '').strip()[:32]
+            raw_st = b.get('station').strip()[:32] if isinstance(b.get('station'), str) else ''
             if raw_st:
                 if re.fullmatch(r'P\d{3,8}', raw_st, re.IGNORECASE):
                     tide_sid = raw_st.upper()
@@ -3257,31 +3551,40 @@ def register_hook_routes(
                         tide_sid = str(st_list[0]['id'])
                     else:
                         tide_station_err = f'未找到潮汐站点「{raw_st}」'
-            if b.get('days') is not None:
+            if b.get('days') is not None and not isinstance(b.get('days'), bool):
                 with contextlib.suppress(ValueError, TypeError):
                     tide_days = max(1, min(7, int(b['days'])))
 
         tasks = []
         keys: list[str] = []
-        if want_weather:
-            q = ''
-            if isinstance(b.get('city'), str) and b['city'].strip():
-                q = '?city=' + quote(b['city'].strip()[:32])
-            tasks.append(_local_http(_home_base(), '/api/home/weather/detail' + q, timeout_s=8.0))
+        if weather_task is not None:
+            tasks.append(weather_task)
             keys.append('weather')
         if want_tide and not tide_station_err:
-            today = _local_now_dt().date()
             for di in range(tide_days):
                 t_qs = []
                 if tide_sid:
                     t_qs.append('station=' + quote(tide_sid))
                 if di > 0:
-                    t_qs.append('date=' + (today + timedelta(days=di)).isoformat())
+                    t_qs.append(f'day={di}')   # 从站点当地的今天数：大屏切到别的时区时，自己算的日期会重一天或漏一天
                 t_url = '/api/home/tide/data' + (('?' + '&'.join(t_qs)) if t_qs else '')
                 tasks.append(_local_http(_home_base(), t_url, timeout_s=8.0))
                 keys.append(f'tide:{di}')
         elif tide_station_err:
             out['tide_error'] = tide_station_err
+
+        def _live_alerts(rj: dict) -> list[dict[str, object]]:
+            """正在生效的气象预警，最严重的在前（主页服务排好的）；解除或已过期的不带。"""
+            now_ts = time.time()
+            return [
+                {'short': str(a.get('short') or a.get('title') or '')[:30], 'color': a.get('color') or '',
+                 'title': str(a.get('title') or '')[:60], 'text': str(a.get('text') or '')[:300]}
+                for a in (rj.get('alerts') or [])
+                if isinstance(a, dict)
+                and not a.get('lifted')
+                and '解除' not in str(a.get('title') or '')
+                and not (isinstance(a.get('ends'), (int, float)) and not isinstance(a.get('ends'), bool) and a['ends'] > 0 and a['ends'] <= now_ts)
+            ][:4]
 
         def _fmt_tide_day(rj: dict) -> dict[str, object]:
             return {
@@ -3310,13 +3613,23 @@ def register_hook_routes(
         for k, (st_c, rj) in zip(keys, results):
             if k == 'weather':
                 if st_c == 200 and isinstance(rj, dict) and rj.get('ok'):
+                    now_ts = time.time()
+                    fresh_h = [
+                        h for h in (rj.get('hourly') or [])
+                        if isinstance(h, dict)
+                        and not (isinstance(h.get('ts'), (int, float)) and not isinstance(h.get('ts'), bool) and h['ts'] <= now_ts - (10800 if h.get('interval') == 10800 else 3600))
+                    ]
                     out['weather'] = {
                         'city': rj.get('city') or rj.get('location') or '',
+                        'tz': rj.get('tz') or '',
                         'source': rj.get('source') or '',
                         'now': rj.get('now') or {},
                         'air': rj.get('air') or {},
-                        'hourly': (rj.get('hourly') or [])[:12],
+                        'hourly': fresh_h[:12],
                         'daily': (rj.get('daily') or [])[:7],
+                        'indices': (rj.get('indices') or [])[:6],
+                        'alerts': _live_alerts(rj),
+                        'updated': rj.get('updated'),
                         'cities': rj.get('cities') or [],
                     }
                 else:
@@ -3467,8 +3780,8 @@ def register_hook_routes(
                 except ValueError as exc:
                     return web.json_response({'ok': False, 'error': str(exc)}, status=400)
             _toast('Muse 正在抓拍画面…')
-            st_c, cj = await ops.capture_camera_snapshot(include_base64=inc_b64, max_side=max_side, quality=quality)
-            ops.append_audit('camera', 'local', 'snap', bool(cj.get('ok')), f'bytes={cj.get("bytes", 0)}', str(cj.get('error') or ''))
+            st_c, cj = await ops.capture_camera_snapshot(intercom_ws=f'{_intercom_base()}/ws', include_base64=inc_b64, max_side=max_side, quality=quality)
+            await asyncio.to_thread(ops.append_audit, 'camera', 'local', 'snap', bool(cj.get('ok')), f'bytes={cj.get("bytes", 0)}', str(cj.get('error') or ''))
             return web.json_response(cj, status=st_c)
 
         if act == 'burst':
@@ -3497,8 +3810,8 @@ def register_hook_routes(
                 except ValueError as exc:
                     return web.json_response({'ok': False, 'error': str(exc)}, status=400)
             _toast(f'Muse 正在连拍 {cnt} 张画面…')
-            st_c, cj = await ops.capture_camera_burst(count=cnt, interval_s=itv, include_base64=inc_b64, max_side=max_side, quality=quality)
-            ops.append_audit('camera', 'local', f'burst:{cnt}', bool(cj.get('ok')), f'count={cj.get("count", 0)}', str(cj.get('error') or ''))
+            st_c, cj = await ops.capture_camera_burst(intercom_ws=f'{_intercom_base()}/ws', count=cnt, interval_s=itv, include_base64=inc_b64, max_side=max_side, quality=quality)
+            await asyncio.to_thread(ops.append_audit, 'camera', 'local', f'burst:{cnt}', bool(cj.get('ok')), f'count={cj.get("count", 0)}', str(cj.get('error') or ''))
             return web.json_response(cj, status=st_c)
 
         if act in ('record_clip', 'clip', 'video'):
@@ -3509,7 +3822,7 @@ def register_hook_routes(
             if wa_err:
                 return web.json_response({'ok': False, 'error': wa_err}, status=400)
             if with_audio and not _perm_allowed('mic_listen'):
-                return web.json_response({'ok': False, 'forbidden': True, 'permission': 'mic_listen', 'error': '录制带声短视频需要开启「麦克风全权限」开关'}, status=403)
+                return web.json_response({'ok': False, 'forbidden': True, 'permission': 'mic_listen', 'error': '录有声音的视频，要先在后台「Muse 云电脑 → 权限」里允许「听家里的声音」'}, status=403)
             if b.get('duration_s') not in (None, ''):
                 try:
                     dur = max(2.0, min(15.0, float(b['duration_s'])))
@@ -3526,8 +3839,8 @@ def register_hook_routes(
                 except ValueError as exc:
                     return web.json_response({'ok': False, 'error': str(exc)}, status=400)
             _toast(f'Muse 正在录制 {int(round(dur))} 秒短视频…')
-            st_c, cj = await ops.record_camera_clip(duration_s=dur, fps=fps, max_side=max_side, with_audio=with_audio)
-            ops.append_audit('camera', 'local', f'clip:{int(round(dur))}s', bool(cj.get('ok')), f'bytes={cj.get("bytes", 0)} audio={cj.get("has_audio", False)}', str(cj.get('error') or ''))
+            st_c, cj = await ops.record_camera_clip(intercom_ws=f'{_intercom_base()}/ws', duration_s=dur, fps=fps, max_side=max_side, with_audio=with_audio)
+            await asyncio.to_thread(ops.append_audit, 'camera', 'local', f'clip:{int(round(dur))}s', bool(cj.get('ok')), f'bytes={cj.get("bytes", 0)} audio={cj.get("has_audio", False)}', str(cj.get('error') or ''))
             return web.json_response(cj, status=st_c)
 
         return web.json_response({'ok': False, 'error': f'不支持的摄像头操作: {act}（支持 snap / burst / record_clip / status）'}, status=400)
@@ -3573,17 +3886,38 @@ def register_hook_routes(
             st_h, hj = await _intercom_http('/api/intercom/hangup', method='POST', payload={}, timeout_s=5.0)
             ok_h = (st_h == 200 and isinstance(hj, dict) and bool(hj.get('ok')))
             was_in = bool((hj or {}).get('was_in_call')) if isinstance(hj, dict) else False
-            ops.append_audit('video_call', 'intercom', 'hangup', ok_h, f'was_in_call={was_in}', '')
+            await asyncio.to_thread(ops.append_audit, 'video_call', 'intercom', 'hangup', ok_h, f'was_in_call={was_in}', '')
             if not ok_h:
                 return web.json_response({'ok': False, 'error': '远程挂断视频通话失败（对讲服务未响应）'}, status=502)
             return web.json_response({'ok': True, 'action': 'hangup', 'was_in_call': was_in, 'message': '已挂断当前视频通话' if was_in else '当前没有进行中的视频通话'})
 
         if act in ('start', 'invite', 'ring'):
-            caller = str(b.get('caller') or b.get('who') or '主人').strip()[:16] or '主人'
-            custom_msg = str(b.get('message') or '').strip()[:140]
+            raw_caller = b.get('caller') if b.get('caller') is not None else b.get('who')
+            if raw_caller is not None and not isinstance(raw_caller, str):
+                return web.json_response({'ok': False, 'error': 'caller 必须是字符串'}, status=400)
+            raw_msg = b.get('message')
+            if raw_msg is not None and not isinstance(raw_msg, str):
+                return web.json_response({'ok': False, 'error': 'message 必须是字符串'}, status=400)
+            caller = str(raw_caller or '主人').strip()[:16] or '主人'
+            custom_msg = str(raw_msg or '').strip()[:140]
             urgent, u_err = _opt_bool_strict(b, 'urgent', True)
             if u_err:
                 return web.json_response({'ok': False, 'error': u_err}, status=400)
+            if in_call:
+                await asyncio.to_thread(ops.append_audit, 'video_call', 'intercom', act, True, f'already_in_call=True shutter_closed={shutter_closed}', caller)
+                return web.json_response({
+                    'ok': True,
+                    'action': act,
+                    'intercom_online': ic_ok,
+                    'in_call': True,
+                    'already_in_call': True,
+                    'shutter_closed': shutter_closed,
+                    'hw_mic_muted': hw_mic_muted,
+                    'spoken': False,
+                    'dnd_silent': False,
+                    **urls,
+                    'message': '当前设备已在视频通话中，未重复响铃打扰；如需结束通话可执行 hangup',
+                })
             dnd = _eval_dnd(urgent=urgent)
             vol = None
             if b.get('volume') not in (None, ''):
@@ -3595,7 +3929,7 @@ def register_hook_routes(
             scr = getattr(client, 'screen', None)
             if (not dnd.get('silent') or dnd.get('urgent_override')) and scr is not None and callable(getattr(scr, 'poke', None)):
                 with contextlib.suppress(Exception):
-                    scr.poke()
+                    scr.poke('muse')
 
             if shutter_closed:
                 say_txt = custom_msg or f'{caller}想跟家里视频聊天，请先把屏幕顶部的隐私镜头盖拨开'
@@ -3620,7 +3954,11 @@ def register_hook_routes(
                 'dnd_silent': bool(dnd.get('silent')),
             }
             clean_card = pol.sanitize_card(raw_card) if (pol is not None and callable(getattr(pol, 'sanitize_card', None))) else raw_card
-            await _log_inbox(say_txt, 'card', silent=bool(dnd.get('silent')), urgent=urgent, card=clean_card)
+            saved_call_card = await _log_inbox(say_txt, 'card', silent=bool(dnd.get('silent')), urgent=urgent, card=clean_card)
+            evs_c = getattr(client, 'events', None)
+            if saved_call_card and not dnd.get('silent') and evs_c is not None and callable(getattr(evs_c, 'publish', None)):
+                with contextlib.suppress(Exception):
+                    evs_c.publish('muse_card', {'id': saved_call_card['id']})
 
             spoken = False
             if not dnd.get('silent'):
@@ -3639,7 +3977,7 @@ def register_hook_routes(
                         ok_s, _ = _queue_say(tts_call, tag='muse-videocall', urgent=urgent)
                         spoken = ok_s
 
-            ops.append_audit('video_call', 'intercom', act, True, f'shutter_closed={shutter_closed} in_call={in_call}', caller)
+            await asyncio.to_thread(ops.append_audit, 'video_call', 'intercom', act, True, f'shutter_closed={shutter_closed} in_call={in_call} ic_ok={ic_ok}', caller)
             return web.json_response({
                 'ok': True,
                 'action': act,
@@ -3651,12 +3989,16 @@ def register_hook_routes(
                 'dnd_silent': bool(dnd.get('silent')),
                 **urls,
                 'message': (
-                    '当前处于夜间静默勿扰时段，已记录视频来电卡片未唤醒大屏；请点击 call_url 发起视频通话'
-                    if dnd.get('silent')
+                    '注意：对讲服务当前未响应，视频链路可能无法接通；已在大屏留下卡片提示'
+                    if not ic_ok
                     else (
-                        '已唤醒大屏并提醒家里拨开顶部镜头盖；点下方链接即可直接进入视频通话'
-                        if shutter_closed
-                        else '已唤醒家里大屏并响铃呼唤家人，请点击 call_url 立即一键接通双向视频聊天'
+                        '当前处于夜间静默勿扰时段，已记录视频来电卡片未唤醒大屏；请点击 call_url 发起视频通话'
+                        if dnd.get('silent')
+                        else (
+                            '已唤醒大屏并提醒家里拨开顶部镜头盖；点下方链接即可直接进入视频通话'
+                            if shutter_closed
+                            else '已唤醒家里大屏并响铃呼唤家人，请点击 call_url 立即一键接通双向视频聊天'
+                        )
                     )
                 ),
             })
@@ -3703,7 +4045,7 @@ def register_hook_routes(
                     dur = max(1.0, min(5.0, float(b['duration_s'])))
                 except (TypeError, ValueError):
                     return web.json_response({'ok': False, 'error': 'duration_s 须为 1~5 秒'}, status=400)
-            st_m, mj = await ops.capture_mic_audio(duration_s=dur, save_file=False, include_base64=False)
+            st_m, mj = await ops.capture_mic_audio(intercom_ws=f'{_intercom_base()}/ws?video=0', duration_s=dur, save_file=False, include_base64=False)
             return web.json_response(mj, status=st_m)
 
         if act == 'record':
@@ -3725,8 +4067,8 @@ def register_hook_routes(
             if show_toast and evs is not None and callable(getattr(evs, 'publish', None)):
                 with contextlib.suppress(Exception):
                     evs.publish('toast', {'text': f'Muse 正在收音 {int(round(dur))} 秒…'})
-            st_m, mj = await ops.capture_mic_audio(duration_s=dur, save_file=True, include_base64=inc_b64)
-            ops.append_audit('mic', 'local', f'record:{int(round(dur))}s', bool(mj.get('ok')), f'rms={mj.get("rms", 0)} {mj.get("sound_level", "")}', str(mj.get('error') or ''))
+            st_m, mj = await ops.capture_mic_audio(intercom_ws=f'{_intercom_base()}/ws?video=0', duration_s=dur, save_file=True, include_base64=inc_b64)
+            await asyncio.to_thread(ops.append_audit, 'mic', 'local', f'record:{int(round(dur))}s', bool(mj.get('ok')), f'rms={mj.get("rms", 0)} {mj.get("sound_level", "")}', str(mj.get('error') or ''))
             return web.json_response(mj, status=st_m)
 
         if act in ('start_voice', 'stop_voice'):
@@ -3735,10 +4077,10 @@ def register_hook_routes(
                 return web.json_response({'ok': False, 'error': 'Muse 语音通道未就绪'}, status=503)
             if act == 'start_voice':
                 st_v, vj = await mv.start()
-                ops.append_audit('mic', 'muse_voice', 'start_voice', st_v == 200, str(vj.get('error') or 'started'), '')
+                await asyncio.to_thread(ops.append_audit, 'mic', 'muse_voice', 'start_voice', st_v == 200, str(vj.get('error') or 'started'), '')
                 return web.json_response(vj, status=st_v)
             await mv.stop(reason='muse_cmd')
-            ops.append_audit('mic', 'muse_voice', 'stop_voice', True, 'stopped', '')
+            await asyncio.to_thread(ops.append_audit, 'mic', 'muse_voice', 'stop_voice', True, 'stopped', '')
             return web.json_response({'ok': True, 'action': 'stop_voice', 'message': '已关闭 Muse 语音通道'})
 
         return web.json_response({'ok': False, 'error': f'不支持的麦克风操作: {act}（支持 record / level / status / start_voice / stop_voice）'}, status=400)
@@ -3761,7 +4103,7 @@ def register_hook_routes(
         if a_err:
             return web.json_response({'ok': False, 'error': a_err}, status=400)
         if auto_listen and not _perm_allowed('mic_listen'):
-            return web.json_response({'ok': False, 'forbidden': True, 'permission': 'mic_listen', 'error': '主动发起双向语音对话（auto_listen=true）需要开启「麦克风全权限」开关'}, status=403)
+            return web.json_response({'ok': False, 'forbidden': True, 'permission': 'mic_listen', 'error': '主动打开语音对话（auto_listen=true），要先在后台「Muse 云电脑 → 权限」里允许「听家里的声音」'}, status=403)
         chime, c_err = _opt_bool_strict(b, 'chime', True)
         if c_err:
             return web.json_response({'ok': False, 'error': c_err}, status=400)
@@ -3802,7 +4144,7 @@ def register_hook_routes(
         scr = getattr(client, 'screen', None)
         if scr is not None and callable(getattr(scr, 'poke', None)):
             with contextlib.suppress(Exception):
-                scr.poke()
+                scr.poke('muse')
         nav_fn = getattr(client, 'navigate_screen', None)
         if auto_listen and callable(nav_fn) and _perm_allowed('device_display'):
             with contextlib.suppress(Exception):
@@ -3869,7 +4211,7 @@ def register_hook_routes(
         if err_resp is not None:
             return err_resp
         if not _plg_on('monitor'):
-            return web.json_response({'ok': False, 'disabled': True, 'error': '哪吒监控插件未开启'}, status=409)
+            return web.json_response({'ok': False, 'disabled': True, 'error': '服务器监控插件未开启'}, status=409)
         body, err = await _req_json_dict(request, required=False)
         if err is not None:
             return err
@@ -3888,13 +4230,16 @@ def register_hook_routes(
         st_s, state_j = res_all[0]
         _st_v, vs_j = res_all[1]
         if st_s != 200 or not isinstance(state_j, dict):
-            return web.json_response({'ok': False, 'error': '无法连接本机哪吒监控服务（thinksmart-monitor）'}, status=503)
+            return web.json_response({'ok': False, 'error': '无法连接本机服务器监控服务（thinksmart-monitor）'}, status=503)
         vs_txt = str(vs_j.get('text') or '') if isinstance(vs_j, dict) else ''
+        kuma = None
+        want_kuma = state_j.get('monitor_source') in ('kuma', 'both')
         lat_map: dict[str, object] = {}
-        if act == 'detail' or bool(b.get('include_latency')):
+        want_lat = act == 'detail' or bool(b.get('include_latency'))
+        target_ids: list[int] = []
+        if want_lat:
             raw_srvs = state_j.get('servers') if isinstance(state_j.get('servers'), list) else []
             nf_l = node_f.lower()
-            target_ids: list[int] = []
             for sv in raw_srvs:
                 if not isinstance(sv, dict) or not sv.get('alive'):
                     continue
@@ -3905,25 +4250,33 @@ def register_hook_routes(
                 if nf_l and nf_l != str(sid).lower() and nf_l not in sname.lower():
                     continue
                 target_ids.append(sid)
-                if len(target_ids) >= 4:
+                if len(target_ids) >= 8:
                     break
-            if target_ids:
-                lat_res = await asyncio.gather(*[
-                    _local_http(_monitor_base(), f'/api/server_latency?id={sid}', timeout_s=4.0)
-                    for sid in target_ids
-                ])
-                for sid, (st_l, lj) in zip(target_ids, lat_res):
-                    if st_l == 200 and isinstance(lj, dict) and lj.get('ok'):
-                        lat_map[str(sid)] = {
-                            'unicom': lj.get('unicom'),
-                            'others': lj.get('others'),
-                            'carriers': lj.get('carriers'),
-                            'updated_at': lj.get('updated_at'),
-                        }
+        sub_calls = []
+        if want_kuma:
+            sub_calls.append(_local_http(_monitor_base(), '/api/kuma', timeout_s=3.0))
+        for sid in target_ids:
+            sub_calls.append(_local_http(_monitor_base(), f'/api/server_latency?id={sid}', timeout_s=4.0))
+        if sub_calls:
+            sub_res = await asyncio.gather(*sub_calls)
+            idx_s = 0
+            if want_kuma:
+                st_k, kuma_j = sub_res[0]
+                kuma = kuma_j if st_k == 200 and isinstance(kuma_j, dict) else {'rows': [], 'stale': True}
+                idx_s = 1
+            for sid, (st_l, lj) in zip(target_ids, sub_res[idx_s:]):
+                if st_l == 200 and isinstance(lj, dict) and lj.get('ok'):
+                    lat_map[str(sid)] = {
+                        'unicom': lj.get('unicom'),
+                        'others': lj.get('others'),
+                        'carriers': lj.get('carriers'),
+                        'updated_at': lj.get('updated_at'),
+                    }
         st_o, out = ops_mod.format_monitor_nodes(
             state_j,
+            kuma=kuma,
             voice_summary=vs_txt,
-            latency_data=lat_map or None,
+            latency_data=lat_map if want_lat else None,
             action=act,
             node_filter=node_f,
         )
@@ -3983,10 +4336,12 @@ def register_hook_routes(
             q = str(b.get('query') or '').strip()[:120]
             if not q:
                 return web.json_response({'ok': False, 'error': '搜索曲库需提供 query 关键词'}, status=400)
-            try:
-                lim = max(1, min(20, int(b.get('limit') or 10)))
-            except (TypeError, ValueError):
-                lim = 10
+            lim = 10
+            if b.get('limit') is not None:
+                try:
+                    lim = _int_strict(b.get('limit'), 1, 20, 'limit')
+                except ValueError as exc:
+                    return web.json_response({'ok': False, 'error': str(exc)}, status=400)
             search_src = 'all' if src == 'auto' else src
             st_s, sj = await _local_http(_music_base(), '/api/music/search', method='POST', payload={'query': q, 'source': search_src, 'limit': lim, 'page': 1}, timeout_s=10.0)
             if st_s != 200 or not isinstance(sj, dict):
@@ -4005,7 +4360,10 @@ def register_hook_routes(
                     'duration': tr.get('duration'),
                     'vip': bool(tr.get('vip')),
                 })
-            return web.json_response({'ok': True, 'action': 'search', 'query': q, 'source': search_src, 'count': len(items), 'tracks': items})
+            out_s: dict[str, object] = {'ok': True, 'action': 'search', 'query': q, 'source': search_src, 'count': len(items), 'tracks': items}
+            if sj.get('away'):
+                out_s['note'] = f"「{'」「'.join(str(x) for x in sj['away'])}」没有回应，里面的歌这次没搜到"
+            return web.json_response(out_s)
 
         if act == 'play':
             q = str(b.get('query') or '').strip()[:120]
@@ -4014,28 +4372,33 @@ def register_hook_routes(
             open_ui, o_err = _opt_bool_strict(b, 'open_ui', False)
             if o_err:
                 return web.json_response({'ok': False, 'error': o_err}, status=400)
+            has_idx = b.get('index') is not None
+            req_idx = 0
+            if has_idx:
+                try:
+                    req_idx = _int_strict(b.get('index'), 0, 29, 'index')
+                except ValueError as exc:
+                    return web.json_response({'ok': False, 'error': str(exc)}, status=400)
             open_ui_denied = False
             if open_ui and not _perm_allowed('device_display'):
                 open_ui = False
                 open_ui_denied = True
-            if src in ('local', 'subsonic', 'fnmusic', 'smb'):
-                try:
-                    req_idx = max(0, min(29, int(b.get('index') or 0)))
-                except (TypeError, ValueError):
-                    req_idx = 0
+            if src in ('local', 'subsonic', 'fnmusic', 'smb') or has_idx:
+                search_src = 'all' if src == 'auto' else src
                 search_lim = max(15, min(30, req_idx + 1))
-                st_s, sj = await _local_http(_music_base(), '/api/music/search', method='POST', payload={'query': q, 'source': src, 'limit': search_lim, 'page': 1}, timeout_s=10.0)
+                st_s, sj = await _local_http(_music_base(), '/api/music/search', method='POST', payload={'query': q, 'source': search_src, 'limit': search_lim, 'page': 1}, timeout_s=10.0)
                 if st_s != 200 or not isinstance(sj, dict):
                     return web.json_response({'ok': False, 'error': str((sj or {}).get('error') or '搜索曲库失败')}, status=st_s if 400 <= st_s < 500 else 502)
                 tracks = sj.get('tracks') if isinstance(sj.get('tracks'), list) else []
                 if not tracks:
-                    return web.json_response({'ok': False, 'error': f'在 {src} 曲库中未找到「{q}」'}, status=404)
+                    return web.json_response({'ok': False, 'error': f'在 {search_src} 曲库中未找到「{q}」'}, status=404)
                 pick = max(0, min(len(tracks) - 1, req_idx))
                 st_p, pj = await _local_http(_music_base(), '/api/music/play_tracks', method='POST', payload={'tracks': tracks, 'index': pick, 'open_ui': open_ui}, timeout_s=10.0)
                 if st_p != 200 or not isinstance(pj, dict) or not pj.get('ok', True):
-                    return web.json_response({'ok': False, 'error': str((pj or {}).get('error') or '播放失败')}, status=502)
+                    err_st = st_p if 400 <= st_p < 500 else (400 if st_p == 200 else 502)
+                    return web.json_response({'ok': False, 'error': str((pj or {}).get('error') or '播放失败')}, status=err_st)
                 chosen = tracks[pick] if isinstance(tracks[pick], dict) else {}
-                res_p: dict[str, object] = {'ok': True, 'action': 'play', 'source': src, 'title': chosen.get('title', q), 'artist': chosen.get('artist', ''), 'message': f'已开始播放 {chosen.get("title", q)}'}
+                res_p: dict[str, object] = {'ok': True, 'action': 'play', 'source': search_src, 'index': pick, 'title': chosen.get('title', q), 'artist': chosen.get('artist', ''), 'message': f'已开始播放 {chosen.get("title", q)}'}
                 if open_ui_denied:
                     res_p['open_ui_denied'] = True
                 return web.json_response(res_p)
@@ -4045,10 +4408,20 @@ def register_hook_routes(
                 return web.json_response({'ok': False, 'disabled': True, 'error': str((pj or {}).get('error') or '助眠睡眠插件未开启')}, status=409)
             if isinstance(pj, dict) and pj.get('open_ui_denied'):
                 if open_ui_denied:
-                    return web.json_response({'ok': False, 'forbidden': True, 'permission': 'device_display', 'open_ui_denied': True, 'error': str(pj.get('error') or '未开启屏幕显示权限，无法打开电台界面')}, status=403)
+                    return web.json_response({'ok': False, 'forbidden': True, 'permission': 'device_display', 'open_ui_denied': True, 'error': str(pj.get('error') or '后台「Muse 云电脑 → 权限」里还没允许「调屏幕和音量」，打不开电台页面')}, status=403)
                 return web.json_response({'ok': False, 'open_ui_denied': True, 'error': '需指定 open_ui=true 才可打开电台界面'}, status=400)
             if st_p != 200 or not isinstance(pj, dict) or not pj.get('ok'):
-                return web.json_response({'ok': False, 'error': str((pj or {}).get('error') or (pj or {}).get('text') or f'未找到可播放的「{q}」')}, status=502)
+                err_txt = str((pj or {}).get('error') or (pj or {}).get('text') or f'未找到可播放的「{q}」')
+                if st_p == 200 and isinstance(pj, dict):
+                    if pj.get('login') is False:
+                        fail_st = 401
+                    elif any(k in err_txt for k in ('未找到', '没有找到', '还没有歌', '找不到', '不在')):
+                        fail_st = 404
+                    else:
+                        fail_st = 400
+                else:
+                    fail_st = st_p if 400 <= st_p < 500 else 502
+                return web.json_response({'ok': False, 'error': err_txt}, status=fail_st)
             raw_trk = pj.get('track') if isinstance(pj.get('track'), dict) else {}
             title_p = str(pj.get('title') or raw_trk.get('title') or '')
             artist_p = str(pj.get('artist') or raw_trk.get('artist') or '')
@@ -4077,6 +4450,7 @@ def register_hook_routes(
                 return web.json_response({'ok': False, 'error': str((pj or {}).get('error') or '获取歌单列表失败')}, status=st_p if 400 <= st_p < 500 else 502)
             pls = []
             active_nas: list[str] = []
+            away: list[str] = []
             for item in (pj.get('playlists') or pj.get('items') or [])[:25]:
                 if isinstance(item, dict) and not _is_virtual_album_entry(item):
                     pls.append({'id': str(item.get('id') or item.get('dissid') or ''), 'name': str(item.get('name') or item.get('title') or ''), 'count': item.get('song_num') or item.get('count'), 'source': 'qq'})
@@ -4084,8 +4458,11 @@ def register_hook_routes(
             for nsid in ('subsonic', 'fnmusic', 'smb'):
                 nobj = nas_map.get(nsid)
                 if isinstance(nobj, dict):
-                    if nobj.get('active'):
+                    # Albums are asked for one more time each: only where the first question was answered.
+                    if nobj.get('active') and nobj.get('ok', True):
                         active_nas.append(nsid)
+                    elif nobj.get('active'):
+                        away.append(f"「{nobj.get('name') or nsid}」：{nobj.get('error') or '没有回应'}")
                     for item in (nobj.get('playlists') or [])[:20]:
                         if isinstance(item, dict) and not _is_virtual_album_entry(item):
                             pls.append({'id': str(item.get('id') or ''), 'name': str(item.get('name') or item.get('title') or ''), 'count': item.get('count') or item.get('songCount'), 'source': nsid})
@@ -4104,7 +4481,8 @@ def register_hook_routes(
                                 if not pl_id and raw_aid:
                                     pl_id = raw_aid if raw_aid.startswith(('subsonic:', 'fnmusic:', 'smb:')) else f'{nsid}:album:{raw_aid}'
                                 albs.append({'id': pl_id or raw_aid, 'album_id': raw_aid, 'name': str(item.get('name') or item.get('title') or ''), 'artist': str(item.get('artist') or ''), 'source': str(item.get('source') or nsid)})
-            return web.json_response({'ok': True, 'action': 'playlists', 'playlists': pls, 'subsonic_albums': albs})
+            return web.json_response({'ok': True, 'action': 'playlists', 'playlists': pls, 'subsonic_albums': albs,
+                                      **({'note': '没读到 ' + '；'.join(away)} if away else {})})
 
         if act == 'play_playlist':
             pid = str(b.get('id') or '').strip()[:128]
@@ -4126,7 +4504,7 @@ def register_hook_routes(
                 for nsid in ('subsonic', 'fnmusic', 'smb'):
                     nobj = nas_map.get(nsid)
                     if isinstance(nobj, dict):
-                        if nobj.get('active'):
+                        if nobj.get('active') and nobj.get('ok', True):
                             active_nas_l.append(nsid)
                         if isinstance(nobj.get('playlists'), list):
                             all_pls.extend([x for x in nobj['playlists'] if isinstance(x, dict) and not _is_virtual_album_entry(x)])
@@ -4226,6 +4604,83 @@ def register_hook_routes(
         )
         return web.json_response({'ok': True, 'data': data})
 
+    async def hook_storage(request):
+        err_resp = _require_perm('storage_read')
+        if err_resp is not None:
+            return err_resp
+        if not callable(getattr(get_policy(), 'is_allowed', None)):
+            return web.json_response({'ok': False, 'error': '存储权限未就绪'}, status=503)
+        data, err_resp = await _req_json_dict(request, required=False)
+        if err_resp is not None:
+            return err_resp
+        import thinksmart_muse_storage as storage
+        action = data.get('action', 'status')
+        if isinstance(action, str) and action in storage.WRITE:
+            err_resp = _require_perm('storage_write')
+            if err_resp is not None:
+                return err_resp
+        if action == 'card_fetch':
+            err_resp = _require_perm('notify_card')
+            if err_resp is not None:
+                return err_resp
+        try:
+            out = await asyncio.to_thread(storage.dispatch, data)
+            return web.json_response({'ok': True, **out})
+        except storage.StorageError as e:
+            return web.json_response({'ok': False, 'error': str(e)}, status=400)
+        except (OSError, ValueError):
+            return web.json_response({'ok': False, 'error': '无法读取存储配置'}, status=503)
+
+    from .muse_family import FamilyRuntime
+
+    async def family_monitor():
+        if not _plg_on('monitor') or not _perm_allowed('monitor_read'):
+            return ''
+        # An idle monitor needs up to 4 s for its first numbers.
+        status, snapshot = await _local_http(_monitor_base(), '/api/state', timeout_s=6)
+        if status != 200 or not isinstance(snapshot, dict):
+            return '服务器监控暂不可用'
+        msrc = snapshot.get('monitor_source')
+        if msrc == 'kuma':
+            if 'kuma_down' not in snapshot:
+                return '服务监控暂时连不上'
+            down = snapshot.get('kuma_down')
+            return f'服务监控 · {down} 项异常' if down else ''
+        ops_m = _muse_ops()
+        if ops_m is None:
+            return ''
+        code, result = ops_m.format_monitor_nodes(snapshot, action='offline')
+        parts_m: list[str] = []
+        if code == 200:
+            if not result.get('connected'):
+                parts_m.append('服务器监控暂时连不上面板')
+            else:
+                gap = snapshot.get('panel_gap') or {}
+                if gap.get('count'):
+                    parts_m.append(f"{gap['count']} 台服务器同时没有上报，多半是监控面板的问题")
+                else:
+                    count = result.get('matched_count', 0)
+                    if count:
+                        parts_m.append(f'服务器 · {count} 台离线或负载偏高')
+        if msrc == 'both':
+            if 'kuma_down' not in snapshot:
+                parts_m.append('服务监控暂时连不上')
+            elif snapshot.get('kuma_down'):
+                parts_m.append(f"服务监控 · {snapshot['kuma_down']} 项异常")
+        return '；'.join(parts_m)
+
+    runtime = FamilyRuntime(client, lambda: _plg_on('muse'),
+                            lambda k: callable(getattr(get_policy(),'is_allowed',None)) and _perm_allowed(k),
+                            collect_family_brief, present_card, family_monitor)
+
+    async def hook_family(request):
+        data, err = await _req_json_dict(request)
+        if err is not None:
+            return err
+        return await runtime.handle(data)
+
+    hook.router.add_post('/family', hook_family)
+    hook.router.add_post('/storage', hook_storage)
     hook.router.add_post('/say', hook_say)
     hook.router.add_post('/alarm', hook_alarm)
     hook.router.add_post('/card', hook_card)
@@ -4255,6 +4710,7 @@ def register_hook_routes(
     hook.router.add_post('/proxy/clash', hook_proxy_clash)
     hook.router.add_post('/music/library', hook_music_library)
     hook.router.add_post('/device/sensors', hook_device_sensors)
+    return runtime
 
 
 async def execute_card_action(
@@ -4282,6 +4738,8 @@ async def execute_card_action(
         if act is None:
             return 404, {'ok': False, 'card_missing': True, 'error': '未找到对应的卡片按钮'}
 
+        if re.fullmatch(r'mi_(?:task|remind|save)_[0-9a-f]{16}',aid):
+            return 409, {'ok': False, 'error': '请打开家庭助手的收件箱核对后操作'}
         label = str(act.get('label') or aid)
         ok_exec = True
         fail_status = 502
@@ -4297,7 +4755,7 @@ async def execute_card_action(
             if kind in ('ssh_restart', 'ssh_script'):
                 allow_w = bool(pol.is_allowed('ops_ssh_exec')) if (pol is not None and callable(getattr(pol, 'is_allowed', None))) else False
                 if not allow_w:
-                    ok_exec, fail_status, fail_retryable, exec_msg = False, 403, False, '未开启 SSH 白名单写动作权限（ops_ssh_exec）'
+                    ok_exec, fail_status, fail_retryable, exec_msg = False, 403, False, '后台「Muse 云电脑 → 权限」里还没允许「在服务器上操作」（ops_ssh_exec）'
                     fail_extra = {'forbidden': True, 'permission': 'ops_ssh_exec'}
                 elif ops_mod is None:
                     ok_exec, fail_status, exec_msg = False, 503, 'SSH 运维模块未就绪'
@@ -4318,33 +4776,30 @@ async def execute_card_action(
             elif kind == 'photo_sync':
                 allow_p = bool(pol.is_allowed('photo_control')) if (pol is not None and callable(getattr(pol, 'is_allowed', None))) else False
                 if not allow_p:
-                    ok_exec, fail_status, fail_retryable, exec_msg = False, 403, False, '未开启相框控制权限（photo_control）'
+                    ok_exec, fail_status, fail_retryable, exec_msg = False, 403, False, '后台「Muse 云电脑 → 权限」里还没允许「控制电子相框」（photo_control）'
                     fail_extra = {'forbidden': True, 'permission': 'photo_control'}
                 else:
                     try:
-                        home_u = (os.environ.get('THINKSMART_HOME_URL') or DEFAULT_HOME_URL).strip().rstrip('/')
-                        async with aiohttp.ClientSession(trust_env=False, timeout=aiohttp.ClientTimeout(total=25.0)) as sess:
-                            async with sess.post(home_u + '/api/home/photos/sync', json={}, headers={'X-TS-Internal': '1'}) as r:
-                                rj = await r.json(content_type=None)
-                                ok_exec = (r.status == 200 and bool(isinstance(rj, dict) and rj.get('ok', True)))
-                                if not ok_exec:
-                                    fail_status = r.status if 400 <= r.status < 600 else 502
-                                    fail_retryable = fail_status not in (400, 403, 409)
-                                    if fail_status == 409:
-                                        err_s = str((rj or {}).get('error') or '')
-                                        if isinstance(rj, dict) and (rj.get('plugin_disabled') or '插件未开启' in err_s):
-                                            fail_retryable = False
-                                            fail_extra = {'feature_disabled': str(rj.get('plugin_disabled') or 'photos')}
-                                        elif isinstance(rj, dict) and (rj.get('busy') or '正在同步' in err_s):
-                                            fail_retryable = True
-                                            fail_extra = {'busy': True}
-                                exec_msg = str((rj or {}).get('message') or (rj or {}).get('error') or ('已同步 NAS 照片' if ok_exec else 'NAS 同步失败'))[:160]
+                        st_s, rj = await _standalone_local_http(_home_base(), '/api/home/photos/sync', method='POST', payload={}, timeout_s=25.0)
+                        ok_exec = (st_s == 200 and bool(isinstance(rj, dict) and rj.get('ok', True)))
+                        if not ok_exec:
+                            fail_status = st_s if 400 <= st_s < 600 else 502
+                            fail_retryable = fail_status not in (400, 403, 409, 507)
+                            if fail_status == 409:
+                                err_s = str((rj or {}).get('error') or '') if isinstance(rj, dict) else ''
+                                if isinstance(rj, dict) and (rj.get('plugin_disabled') or '插件未开启' in err_s):
+                                    fail_retryable = False
+                                    fail_extra = {'feature_disabled': str(rj.get('plugin_disabled') or 'photos')}
+                                elif isinstance(rj, dict) and (rj.get('busy') or '正在同步' in err_s):
+                                    fail_retryable = True
+                                    fail_extra = {'busy': True}
+                        exec_msg = str((rj or {}).get('message') or (rj or {}).get('error') or ('已同步 NAS 照片' if ok_exec else 'NAS 同步失败'))[:160] if isinstance(rj, dict) else '相框没有回应，可能还在同步，过几分钟再看一下'
                     except Exception as exc:
                         ok_exec, fail_status, exec_msg = False, 502, f'相框同步失败: {type(exc).__name__}'
             elif kind == 'sys_remediate':
                 allow_d = bool(pol.is_allowed('sys_diag')) if (pol is not None and callable(getattr(pol, 'is_allowed', None))) else False
                 if not allow_d:
-                    ok_exec, fail_status, fail_retryable, exec_msg = False, 403, False, '未开启本机体检自愈权限（sys_diag）'
+                    ok_exec, fail_status, fail_retryable, exec_msg = False, 403, False, '后台「Muse 云电脑 → 权限」里还没允许「检查和修复大屏」（sys_diag）'
                     fail_extra = {'forbidden': True, 'permission': 'sys_diag'}
                 elif ops_mod is None:
                     ok_exec, fail_status, exec_msg = False, 503, '本机体检模块未就绪'
@@ -4356,9 +4811,9 @@ async def execute_card_action(
                         fail_retryable = fail_status not in (400, 403, 409)
                         if fail_status == 409 and isinstance(rj, dict):
                             err_r = str(rj.get('error') or '')
-                            if rj.get('disabled') or '插件未开启' in err_r:
+                            if rj.get('feature_disabled') or rj.get('disabled') or '未开启' in err_r:
                                 fail_retryable = False
-                                fail_extra = {'feature_disabled': str(rj.get('plugin_disabled') or 'service')}
+                                fail_extra = {'feature_disabled': str(rj.get('feature_disabled') or rj.get('plugin_disabled') or 'service')}
                             elif rj.get('busy'):
                                 fail_retryable = True
                                 fail_extra = {'busy': True}
@@ -4386,8 +4841,12 @@ async def execute_card_action(
                 reply_txt = f'{reply_txt}（本机已执行：{exec_msg}）'
 
             async def _relay_to_muse():
+                reporter = getattr(client, '_muse_proactive', None)
                 with contextlib.suppress(Exception):
-                    await muse_api.push_report(client, reply_txt[:360], category='card_action', source='screen')
+                    if isinstance(reporter, muse_proactive.MuseProactiveReporter):
+                        await reporter.push_or_keep(reply_txt[:360], category='card_action', source='screen')
+                    else:
+                        await muse_api.push_report(client, reply_txt[:360], category='card_action', source='screen')
 
             with contextlib.suppress(RuntimeError):
                 muse_api.track_bg_task(_relay_to_muse())

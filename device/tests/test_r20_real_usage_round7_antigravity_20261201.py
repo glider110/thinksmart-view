@@ -394,7 +394,7 @@ class Round7RealUsageTests(unittest.TestCase):
 
         parent_p = _resolve_file("/usr/local/share/thinksmart-study/parent.html", "study/web/parent.html")
         parent_html = parent_p.read_text(encoding="utf-8")
-        self.assertIn("state = fresh; today = state.today;\n    syncPollTimer();", parent_html)
+        self.assertIn("state = fresh; today = state.today; useTz(state.tz);\n    syncPollTimer();", parent_html)
         self.assertIn("if (cw > 0 && wasZero) { refresh(false); syncPollTimer(); }", parent_html)
 
     def test_05_mac_companion_tts_inflight_background_and_stream_httperror(self):
@@ -576,7 +576,7 @@ class Round7RealUsageTests(unittest.TestCase):
 
             hm_src = home_p.read_text(encoding="utf-8")
             self.assertIn("and (now_m - _ACCEL_CACHE.get('sample_at', 0.0)) < 0.10):", hm_src)
-            self.assertIn("_poke_home_display()\n            if send_preview is not None:", hm_src)
+            self.assertIn("_poke_home_display('message')\n            if send_preview is not None:", hm_src)
             self.assertIn("if alarm_cancel_ev.is_set() or _alarm_stale(alarm_seq) or _media_busy():", hm_src)
             self.assertIn("alarm_cancel_ev.set()\n            clip_player.stop()\n            await _cancel_timer_voice_say()", hm_src)
         finally:

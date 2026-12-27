@@ -190,7 +190,8 @@ class TestQqMusicR83(unittest.TestCase):
         eng.play_query('播放三国演义评书第十二回')
         self.assertEqual(seen_radio[0][0], 'cnr_zgzs')
         self.assertEqual(seen_radio[1][0], 'ct_sanguo')
-        self.assertEqual(seen_radio[1][1]['track_index'], 11)
+        # 2026-12-22 Claude r107: 第十二回 is the number in the title, not the 12th place in the list
+        self.assertEqual(seen_radio[1][1]['episode'], 12)
         self.assertFalse(self.qq._is_allowed_local_audio('pipe:0.mp3'))
 
         # resolve_hires_fallback decodes HTML entities, penalizes karaoke, uses dash.duration
@@ -226,6 +227,7 @@ class TestQqMusicR83(unittest.TestCase):
             open = staticmethod(fake_bili_open)
 
         with mock.patch.object(self.qq.urllib.request, 'build_opener', return_value=_Opener()), \
+             mock.patch.object(self.qq, '_has_only_global_ips', return_value=True), \
              mock.patch.object(self.qq, '_is_safe_stream_url', return_value=True):
             fb = self.qq.resolve_hires_fallback("晴天's", title_hint="晴天's", artist_hint='周杰伦')
         self.assertIsNotNone(fb)
@@ -233,7 +235,7 @@ class TestQqMusicR83(unittest.TestCase):
 
     def test_qq_html_r83_guards(self):
         html = _p('/usr/local/share/thinksmart-qqmusic/index.html').read_text('utf-8')
-        self.assertIn('const seekHold = seekDragging || seekPumping || pendingSeekSec !== null || monoNow() < seekOptimisticUntil;', html)
+        self.assertIn('const seekHold = seekDragging || seekPumping || seekInFlight || pendingSeekSec !== null || monoNow() < seekOptimisticUntil;', html)
         self.assertIn('window.tsStopPortraitScroll()', html)
         self.assertIn('const qrStartedAt = monoNow();', html)
         self.assertIn('TAB_TITLES[st.open_ui_tab]', html)
@@ -360,7 +362,7 @@ class TestTutorAndAdminR83(unittest.TestCase):
         adm_html = _p('/usr/local/share/thinksmart-admin/index.html').read_text('utf-8')
         self.assertIn('}, true);\n})();', adm_html)
         self.assertIn('URL.revokeObjectURL(cfgUi.pvUrl)', adm_html)
-        self.assertIn("cur === 'cfg' && cfgUi.tab === 'llm' && !document.hidden", adm_html)
+        self.assertIn("cur === 'cfg' && cfgUi.page === 'model' && !document.hidden", adm_html)
         tut_html = _p('/usr/local/share/thinksmart-tutor/index.html').read_text('utf-8')
         self.assertIn("const expectBase = session ? ('sid=' + encodeURIComponent(session.id) + '&idx=' + curStepIdx) : '';", tut_html)
         self.assertIn('voiceRecBusy', tut_html)
@@ -412,6 +414,8 @@ class TestHomeMonitorStudyIntercomSystemdR83(unittest.TestCase):
             ev = threading.Event()
 
             class FakeProc:
+                pid = 4321
+
                 def poll(self):
                     return None
 

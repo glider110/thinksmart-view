@@ -749,7 +749,10 @@ class MuseDualWakeTests(unittest.TestCase):
                     input=json.dumps({'text': '测试禁用拦截'}),
                     capture_output=True, text=True, env=env, timeout=10,
                 )
-                self.assertNotEqual(r_off.returncode, 0)
+                # r104: a refusal is an answer too. With another exit code the SDK drops this text.
+                self.assertEqual(r_off.returncode, 0, r_off.stderr)
+                off = json.loads(r_off.stdout)
+                self.assertEqual((off['ok'], off['disabled']), (False, True))
 
                 self.assertEqual(len(received), 3)
                 self.assertEqual(received[0]['path'], '/api/voice/say')
@@ -904,6 +907,7 @@ class MuseDualWakeTests(unittest.TestCase):
             'thinksmart.device.sensors.json',
             'thinksmart.device.status.json',
             'thinksmart.env.weather.json',
+            'thinksmart.family.json',
             'thinksmart.home.brief.json',
             'thinksmart.home.checkin.json',
             'thinksmart.home.countdown.json',
@@ -917,6 +921,7 @@ class MuseDualWakeTests(unittest.TestCase):
             'thinksmart.ops.ssh.json',
             'thinksmart.photo.control.json',
             'thinksmart.proxy.clash.json',
+            'thinksmart.storage.json',
             'thinksmart.sys.diag.json',
             'thinksmart.time.json',
             'thinksmart.tutor.history.json',
@@ -1196,7 +1201,7 @@ class MuseDualWakeTests(unittest.TestCase):
             'id="museQrModal"',
             '/qrcode.js',
             'dock-9',
-            "DEFAULT_OFF_PLUGINS = new Set(['muse', 'tide'])",
+            "DEFAULT_OFF_PLUGINS = new Set(['muse', 'tide', 'market'])",
             'openMusePage',
             'closeMusePage',
             "if (a.id === 'muse' && !pluginOn('muse')) return;",
@@ -1208,7 +1213,7 @@ class MuseDualWakeTests(unittest.TestCase):
 
         adm_html = ADMIN_HTML.read_text(encoding='utf-8')
         self.assertIn("muse: 'muse'", adm_html)
-        self.assertIn('wkMuseNote.hidden = !museOn', adm_html)
+        self.assertIn('wkMuseNote.hidden = adminPluginFlags.muse !== true', adm_html)
 
         v2_set = V2_SET_JS.read_text(encoding='utf-8')
         self.assertIn('musePlgOn', v2_set)
@@ -1951,7 +1956,8 @@ class MuseDualWakeTests(unittest.TestCase):
                 self.assertEqual(len(rows), 2)
                 self.assertEqual(rows[1]['status'], 'done')
                 self.assertEqual(rows[1]['text'], '全部完成了')
-                self.assertEqual(stat.S_IMODE(os.stat(td_p / '.inbox.lock').st_mode), 0o660)
+                # Hardened r112: hook inbox writes moved server-side (ubuntu), so lock & inbox are 0600 owner-only.
+                self.assertEqual(stat.S_IMODE(os.stat(td_p / '.inbox.lock').st_mode), 0o600)
 
                 fake_cli = types.SimpleNamespace(ptt_held=False, _active_route='default')
                 st_off = asyncio.run(muse_api.build_status(fake_cli, force_probe=False))

@@ -73,18 +73,19 @@ def collect_module_files(selected_modules=None, hardware_model: str = "cd-18781y
     by_remote: dict[str, int] = {}
     _lib_files_644 = frozenset({
         "thinksmart_http.py", "thinksmart_plugins.py", "thinksmart_themes.py", "thinksmart_photos.py",
-        "thinksmart_ota.py", "thinksmart_deps.py", "thinksmart_tz.py", "thinksmart_muse_policy.py", "thinksmart_muse_ops.py",
+        "thinksmart_ota.py", "thinksmart_deps.py", "thinksmart_tz.py", "thinksmart_muse_policy.py", "thinksmart_muse_ops.py", "thinksmart_muse_storage.py",
         "thinksmart_subsonic.py", "thinksmart_fnmusic.py", "thinksmart_smb_music.py",
+        "thinksmart_muse_family.py", "thinksmart_muse_library.py", "thinksmart_muse_inbox.py", "thinksmart_pdf_vendor.zip",
         "thinksmart_smb_vendor.zip", "thinksmart_wakeword.py", "thinksmart_wakeword_pinyin.txt",
-        "thinksmart_study_local.py",
+        "thinksmart_study_local.py", "thinksmart_chat.py", "thinksmart_kuma.py", "thinksmart_market.py",
     })
 
     def _is_junk(p: Path) -> bool:
         """Finder files, and the copies Syncthing keeps when two computers changed the same file."""
         return p.name == ".DS_Store" or p.name.startswith("._") or ".sync-conflict-" in p.name
 
-    def add_file(mod: str, lp: Path, rp: str, owner: str = "root", mode: int = 0o644):
-        if selected_modules and mod not in selected_modules:
+    def add_file(mod: str, lp: Path, rp: str, owner: str = "root", mode: int = 0o644, *, required_by=()):
+        if selected_modules and mod not in selected_modules and not any(m in selected_modules for m in required_by):
             return
         if _is_junk(lp):
             return
@@ -182,6 +183,7 @@ def collect_module_files(selected_modules=None, hardware_model: str = "cd-18781y
     add_tree("admin", DEV_DIR / "admin/web", "/usr/local/share/thinksmart-admin", "root")
 
     # 10. kiosk
+    consumers = {"thinksmart_display.py": ("client", "admin"), "idle-blanker.py": ("client",)}
     for fn, mode in (
         ("thinksmart-kiosk.py", 0o755),
         ("thinksmart-kiosk-app", 0o755),
@@ -189,15 +191,25 @@ def collect_module_files(selected_modules=None, hardware_model: str = "cd-18781y
         ("kiosk-mode", 0o755),
         ("idle-blanker.py", 0o755),
         ("thinksmart_display.py", 0o644),
+        ("thinksmart_spectrum.py", 0o644),
         ("diagnose-wake.sh", 0o755),
     ):
-        add_file("kiosk", DEV_DIR / "kiosk" / fn, f"/usr/local/bin/{fn}", "root", mode)
+        add_file("kiosk", DEV_DIR / "kiosk" / fn, f"/usr/local/bin/{fn}", "root", mode, required_by=consumers.get(fn, ()))
     add_tree("kiosk", DEV_DIR / "kiosk/web", "/usr/local/share/thinksmart-kiosk", "root")
+    # preloaded into Weston by thinksmart-kiosk-session
+    add_file("kiosk", DEV_DIR / "prebuilt/arm64/libweston_frametime.so", "/usr/local/lib/libweston_frametime.so", "root", 0o755)
+    add_file("kiosk", DEV_DIR / "prebuilt/arm64/libthinksmart_spectrum.so", "/usr/local/lib/libthinksmart_spectrum.so", "root", 0o755)
 
     # 11. system
     for p in sorted((DEV_DIR / "system/bin").glob("*")):
         mode = 0o644 if p.name in _lib_files_644 else 0o755
-        add_file("system", p, f"/usr/local/bin/{p.name}", "root", mode)
+        # A partial update must also work on devices predating the shared chat helper.
+        consumers = ("admin", "hub", "study", "tutor") if p.name == "thinksmart_chat.py" else ()
+        if p.name == "thinksmart_market.py":
+            consumers = ("home",)
+        if p.name == "thinksmart_kuma.py":
+            consumers = ("admin", "monitor")
+        add_file("system", p, f"/usr/local/bin/{p.name}", "root", mode, required_by=consumers)
     for p in sorted((DEV_DIR / "system/sbin").glob("*")):
         add_file("system", p, f"/usr/local/sbin/{p.name}", "root", 0o755)
     for vpkg in ("lunar_python", "smbprotocol", "smbclient", "spnego"):
@@ -226,12 +238,13 @@ def collect_module_files(selected_modules=None, hardware_model: str = "cd-18781y
         elif rel.startswith("user-pipewire/"):
             add_file("configs", p, f"/home/ubuntu/.config/pipewire/{rel[len('user-pipewire/'):]}", "ubuntu", 0o644)
 
-    # 13. tests
-    for p in sorted((DEV_DIR / "tests").glob("test_*.py")):
-        add_file("tests", p, f"/opt/thinksmart-addons/{p.name}", "root", 0o755)
+    # 13. tests (a 10-inch screen has a 4 GB chip: it gets them only with --modules tests)
+    hw_norm = str(hardware_model or "cd-18781y").strip().lower()
+    if hw_norm != "sd-x501f" or "tests" in (selected_modules or ()):
+        for p in sorted((DEV_DIR / "tests").glob("test_*.py")):
+            add_file("tests", p, f"/opt/thinksmart-addons/{p.name}", "root", 0o755)
 
     # 14. hardware model overlay (e.g. device/hardware/sd-x501f/)
-    hw_norm = str(hardware_model or "cd-18781y").strip().lower()
     if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", hw_norm):
         hw_dir = DEV_DIR / "hardware" / hw_norm
         if hw_dir.is_dir():
@@ -1366,8 +1379,16 @@ _SHARED_LIB_MODS = {{
     '/usr/local/bin/thinksmart_plugins.py': {{'home', 'client', 'intercom', 'admin', 'tutor', 'hub'}},
     '/usr/local/bin/thinksmart_muse_policy.py': {{'client', 'admin'}},
     '/usr/local/bin/thinksmart_muse_ops.py': {{'client', 'admin'}},
-    '/usr/local/bin/thinksmart_display.py': {{'client', 'home', 'study', 'monitor'}},
+    '/usr/local/bin/thinksmart_muse_storage.py': {{'client', 'admin'}},
+    '/usr/local/bin/thinksmart_muse_inbox.py': {{'client'}},
+    '/usr/local/bin/thinksmart_muse_family.py': {{'client', 'admin'}},
+    '/usr/local/bin/thinksmart_muse_library.py': {{'client', 'admin'}},
+    '/usr/local/bin/thinksmart_pdf_vendor.zip': {{'client'}},
+    '/usr/local/bin/thinksmart_display.py': {{'client', 'home', 'study', 'monitor', 'admin'}},
     '/usr/local/bin/thinksmart_study_local.py': {{'study'}},
+    '/usr/local/bin/thinksmart_market.py': {{'home'}},
+    '/usr/local/bin/thinksmart_kuma.py': {{'admin', 'monitor'}},
+    '/usr/local/bin/thinksmart_chat.py': {{'admin', 'hub', 'study', 'tutor'}},
     '/usr/local/bin/thinksmart_study_worker.py': {{'study'}},
     '/usr/local/bin/thinksmart_wakeword.py': {{'client', 'admin'}},
     '/usr/local/bin/thinksmart_wakeword_pinyin.txt': {{'client', 'admin'}},
@@ -1636,6 +1657,9 @@ if MANIFEST or STALE:
                 run(['systemctl', 'enable', '--now', 'thinksmart-oom-protect.service'], check=False)
             if os.path.isfile('/etc/systemd/system/thinksmart-oom-protect.timer'):
                 run(['systemctl', 'enable', '--now', 'thinksmart-oom-protect.timer'], check=False)
+            # 10.1" SD-X501F only (hardware overlay): speaker route + TAS5805M amp guard
+            if os.path.isfile('/etc/systemd/system/tas5805m-guard.timer'):
+                run(['systemctl', 'enable', '--now', 'tas5805m-guard.timer'], check=False)
         if any(m['remote_path'].startswith(('/home/ubuntu/.config/systemd/user/', '/etc/systemd/user/')) for m in MANIFEST):
             run_u(['systemctl', '--user', 'daemon-reload'], check=False)
     if need_udev_reload:

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
+import datetime
 import email.message
 import http.client
 import io
@@ -558,11 +560,12 @@ MUSIC_TOOLS = [
     },
     {
         'name': 'self.music.control',
-        'description': '控制播放：pause/resume/stop/next/prev/single/loop/shuffle/fav/unfav/status/open_ui/open_radio（回主页用 self.screen.navigate page="home"）。',
+        'description': '控制播放：pause/resume/stop/next/prev/single/loop/shuffle/fav/unfav/status/open_ui/open_radio；restart 正在放的从头放；forward 快进、rewind 快退、seek 跳到某处，都用 seconds（回主页用 self.screen.navigate page="home"）。',
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'action': {'type': 'string', 'enum': ['pause', 'resume', 'stop', 'next', 'prev', 'single', 'loop', 'shuffle', 'fav', 'unfav', 'status', 'open_ui', 'open_radio']},
+                'action': {'type': 'string', 'enum': ['pause', 'resume', 'stop', 'next', 'prev', 'single', 'loop', 'shuffle', 'fav', 'unfav', 'status', 'open_ui', 'open_radio', 'restart', 'forward', 'rewind', 'seek']},
+                'seconds': {'type': 'integer', 'description': '快进、快退多少秒（没说就不填），或 seek 到第几秒'},
             },
             'required': ['action'],
         },
@@ -660,26 +663,27 @@ MUSIC_TOOLS = [
             'properties': {
                 'action': {'type': 'string', 'enum': ['send', 'read']},
                 'text': {'type': 'string', 'description': '留言内容（<=200字）'},
-                'from': {'type': 'string', 'enum': ['爸爸', '妈妈', '萌萌', '朵朵'], 'description': '留言人'},
+                'from': {'type': 'string', 'maxLength': 8, 'description': '留言人，填写留言板上的称呼，不确定时留空'},
             },
             'required': ['action'],
         },
     },
     {
         'name': 'self.home.reminder',
-        'description': '主页日常定时提醒（弹出并朗读）：add 新增、list 查询、cancel 按 keyword 取消。时间传 day+time 或 in_minutes；重复传 repeat（daily/workdays按法定调休/weekly+weekdays）；起床大响铃用闹钟。',
+        'description': '主页日常定时提醒（弹出并朗读，一年内都能设）：add 新增、list 查询、cancel 按 keyword 取消。时间传 day+time 或 in_minutes；重复传 repeat（daily/workdays按法定调休/weekly+weekdays/monthly+month_day）；起床大响铃用闹钟。',
         'inputSchema': {
             'type': 'object',
             'properties': {
                 'action': {'type': 'string', 'enum': ['add', 'list', 'cancel']},
                 'text': {'type': 'string', 'description': '提醒内容'},
-                'who': {'type': 'string', 'enum': ['爸爸', '妈妈', '萌萌', '朵朵'], 'description': '提醒对象'},
+                'who': {'type': 'string', 'maxLength': 8, 'description': '提醒对象，填写留言板上的称呼，不确定时留空'},
                 'day': {'type': 'string', 'description': 'today/tomorrow/后天 或 YYYY-MM-DD'},
                 'time': {'type': 'string', 'description': '24小时制 HH:MM'},
                 'in_minutes': {'type': 'integer', 'description': '几分钟后'},
-                'keyword': {'type': 'string', 'description': '取消关键词'},
-                'repeat': {'type': 'string', 'enum': ['once', 'daily', 'workdays', 'weekly'], 'description': 'once/daily/workdays(按调休)/weekly'},
+                'keyword': {'type': 'string', 'description': '取消哪个：内容、对象或时间（如 8点）；全部取消填 全部'},
+                'repeat': {'type': 'string', 'enum': ['once', 'daily', 'workdays', 'weekly', 'monthly'], 'description': 'once/daily/workdays(按调休)/weekly/monthly'},
                 'weekdays': {'type': 'string', 'description': 'weekly 时填星期几如 一三五'},
+                'month_day': {'type': 'integer', 'description': 'monthly 时填几号'},
             },
             'required': ['action'],
         },
@@ -687,7 +691,7 @@ MUSIC_TOOLS = [
     # 2026-11-12 (Antigravity): server health, US-optimized traffic quota, 3-carrier latency, cross-server compare, local tunnels, offline events, and voice screen open
     {
         'name': 'self.server.status',
-        'description': '查询或打开哪吒服务器监控：集群概览/跨机对比/美国优化流量/单机三网延迟波形(绿云/越南/法国/香港/德国/美日小鸡)/隧道Clash/掉线记录/到期年费；要大屏展示时 open_ui=true。',
+        'description': '查询或打开服务器与服务监控（哪吒 / Uptime Kuma）：集群概览/服务状态/跨机对比/月流量/单机三网延迟波形/隧道Clash/掉线记录/到期年费；要大屏展示时 open_ui=true。',
         'inputSchema': {
             'type': 'object',
             'properties': {
@@ -698,7 +702,7 @@ MUSIC_TOOLS = [
                 },
                 'query': {
                     'type': 'string',
-                    'description': '关键词或机器+运营商名（如 香港小鸡电信、日本绿云、美国优化）',
+                    'description': '关键词，或机器名、国家加运营商（如 日本电信、主力流量）',
                 },
                 'open_ui': {
                     'type': 'boolean',
@@ -780,7 +784,7 @@ MUSIC_TOOLS = [
                 'pedagogy': {
                     'type': 'string',
                     'enum': ['auto', 'elem', 'junior'],
-                    'description': 'auto/elem小学画图(朵朵,禁用x)/junior初中方程(萌萌)',
+                    'description': 'auto/elem小学画图(禁用x)/junior初中方程',
                 },
                 'page': {
                     'type': 'integer',
@@ -850,12 +854,40 @@ MUSIC_TOOLS = [
             'required': ['action'],
         },
     },
+    # 2026-12-22 (Claude r106)：课程表和吃药提醒以前只能“打开页面”，问“明天有什么课”“药吃了没有”答不上来
+    {
+        'name': 'self.home.schedule',
+        'description': '查孩子的课程表：某天有什么课、第几节是什么、哪天有某门课。只能查，改课表在屏幕的课程表页面点「编辑排课」。',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'day': {'type': 'string', 'description': 'today/tomorrow/后天/周三 或 YYYY-MM-DD；all 整周（问“哪天有体育课”时用）；默认 today'},
+                'who': {'type': 'string', 'description': '哪个孩子，没说就不填（两个都查）'},
+            },
+        },
+    },
+    {
+        'name': 'self.home.checkin',
+        'description': '吃药提醒：status 查今天谁的药吃了、谁的没吃、下一次几点；done 用户说药吃过了时打勾；undo 撤销打错的勾；pause 某种药先不提醒了，resume 接着提醒。没有真的打勾不要说记下了。新增、改时间在屏幕的吃药提醒里弄。',
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'action': {'type': 'string', 'enum': ['status', 'done', 'undo', 'pause', 'resume']},
+                'keyword': {'type': 'string', 'description': '药名，如 钙片'},
+                'who': {'type': 'string', 'description': '谁的药'},
+                'time': {'type': 'string', 'description': '哪一次，如 08:00、早上、睡前'},
+                'all': {'type': 'boolean', 'description': '到点的几项都吃了才传 true'},
+            },
+            'required': ['action'],
+        },
+    },
 ]
 _MY_TOOLS = (
     'self.music.play', 'self.music.control', 'self.music.sleep_timer', 'self.study.focus',
     'self.music.ambient', 'self.home.timer', 'self.home.message', 'self.home.reminder',
     'self.home.countdown', 'self.home.photos', 'self.server.status', 'self.tutor.explain',
     'self.tutor.dictation', 'self.study.summary', 'self.podcast.play', 'self.podcast.control',
+    'self.home.schedule', 'self.home.checkin',
 )
 
 
@@ -990,6 +1022,23 @@ def get_home_desk_timer(include_done: bool = False) -> dict | None:
     return None
 
 
+def _timer_length(args_: dict, default: float) -> float:
+    """Seconds asked for (negative: take time off a running timer). Minutes and seconds together are one
+    length ("1 分 30 秒"), except when the seconds alone already are the whole length: models like to
+    say the same thing twice (minutes=5, seconds=300)."""
+    def number(key):
+        try:
+            v = float(args_.get(key)) if not isinstance(args_.get(key), bool) else 0.0
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        return v if math.isfinite(v) else 0.0
+
+    m, s = number('minutes') * 60.0, number('seconds')
+    if not s or not m:
+        return s or m or default
+    return s if abs(s) >= 60.0 or s == m else m + s
+
+
 def _call_home_timer(args_: dict) -> str:
     raw_act = str(args_.get('action') or 'start').strip().lower()
     act = _TIMER_ACT_ALIASES.get(raw_act, raw_act)
@@ -1002,51 +1051,15 @@ def _call_home_timer(args_: dict) -> str:
         if mode == 'stopwatch' or (mode != 'countdown' and any(k in lbl for k in ('正向', '秒表', '测速'))):
             body['mode'] = 'stopwatch'
         else:
-            raw_s = args_.get('seconds')
-            sec = None
-            if raw_s is not None and not isinstance(raw_s, bool):
-                try:
-                    sf = float(raw_s)
-                    if math.isfinite(sf) and sf > 0:
-                        sec = int(round(max(5.0, min(10800.0, sf))))
-                except (TypeError, ValueError, OverflowError):
-                    sec = None
-            if sec is None:
-                raw_m = args_.get('minutes', 15)
-                try:
-                    mf = float(raw_m) if not isinstance(raw_m, bool) else 15.0
-                except (TypeError, ValueError, OverflowError):
-                    mf = 15.0
-                if not math.isfinite(mf) or mf <= 0:
-                    mf = 15.0
-                sec = int(round(max(5.0, min(10800.0, mf * 60.0))))
-            body['seconds'] = sec
+            sec = _timer_length(args_, 900.0)
+            body['seconds'] = int(round(max(5.0, min(10800.0, sec if sec > 0 else 900.0))))
         if lbl:
             body['label'] = lbl
         amb = _norm_ambient_arg(args_.get('ambient'), default='', allow_recipes=True)
         if amb in _AMBIENT_ALL_IDS:
             body['ambient'] = amb
     elif act == 'add':
-        raw_s = args_.get('seconds')
-        delta = None
-        if raw_s is not None and not isinstance(raw_s, bool):
-            try:
-                sf = float(raw_s)
-                if math.isfinite(sf):
-                    delta = int(round(sf))
-            except (TypeError, ValueError, OverflowError):
-                delta = None
-        if delta is None:
-            raw_m = args_.get('minutes', 1)
-            try:
-                mf = float(raw_m) if not isinstance(raw_m, bool) else 1.0
-            except (TypeError, ValueError, OverflowError):
-                mf = 1.0
-            if not math.isfinite(mf):
-                mf = 1.0
-            delta = int(round(mf * 60.0))
-        delta = max(-3600, min(3600, delta))
-        body['seconds'] = delta if delta != 0 else 60
+        body['seconds'] = max(-3600, min(3600, int(round(_timer_length(args_, 60.0))))) or 60
     req = urllib.request.Request(
         f'{_HOME_BASE}/api/home/timer',
         data=json.dumps(body).encode('utf-8'),
@@ -1064,7 +1077,7 @@ def _call_home_timer(args_: dict) -> str:
         raise RuntimeError(detail or str(e)) from None
 
 
-_FAMILY = ('爸爸', '妈妈', '萌萌', '朵朵')
+_FAMILY = ('爸爸', '妈妈', '姐姐', '弟弟')   # 主页服务读不到时的默认名单，和 thinksmart-home.py 的 FAMILY 一样
 
 
 def _post_home_tool(body: dict) -> str:
@@ -1089,6 +1102,12 @@ def _post_home_tool(body: dict) -> str:
     return str(data.get('text') or ('好的' if data.get('ok') else '没有办成'))
 
 
+def _board_name(value) -> str:
+    # Home validates membership against its current list when storing the message.
+    name = value.strip() if isinstance(value, str) else ''
+    return name if len(name) <= 8 else ''
+
+
 def _call_home_message(args_: dict) -> str:
     act = str(args_.get('action') or 'send').strip().lower()
     if act in ('read', 'list', 'check', '读', '读留言', '查看'):
@@ -1096,7 +1115,7 @@ def _call_home_message(args_: dict) -> str:
     text = str(args_.get('text') or '').strip()
     if not text:
         raise ValueError('留言内容是空的')
-    who = args_.get('from') if args_.get('from') in _FAMILY else ''
+    who = _board_name(args_.get('from'))
     return _post_home_tool({'action': 'send', 'text': text[:200], 'from': who})
 
 
@@ -1107,15 +1126,22 @@ def _call_home_reminder(args_: dict) -> str:
     if act in ('cancel', 'delete', 'remove', '取消', '删除'):
         return _post_home_tool({'action': 'cancel', 'keyword': str(args_.get('keyword') or args_.get('text') or '').strip()[:20]})
     body = {'action': 'remind', 'text': str(args_.get('text') or '').strip()[:200],
-            'who': args_.get('who') if args_.get('who') in _FAMILY else ''}
+            'who': _board_name(args_.get('who'))}
     for k in ('day', 'time', 'at'):
         if isinstance(args_.get(k), str) and args_[k].strip():
             body[k] = args_[k].strip()[:20]
     if args_.get('in_minutes') is not None and not isinstance(args_.get('in_minutes'), bool):
         body['in_minutes'] = args_['in_minutes']
-    if args_.get('repeat') in ('daily', 'workdays', 'weekly'):
+    if args_.get('repeat') in ('daily', 'workdays', 'weekly', 'monthly'):
         body['repeat'] = args_['repeat']
-        if isinstance(args_.get('weekdays'), str) and args_['weekdays'].strip():
+        if body['repeat'] == 'monthly':
+            try:
+                md = int(args_.get('month_day'))
+            except (TypeError, ValueError, OverflowError):
+                md = 0
+            if 1 <= md <= 31 and args_.get('month_day') is not True:
+                body['weekdays'] = [md]
+        elif isinstance(args_.get('weekdays'), str) and args_['weekdays'].strip():
             body['weekdays'] = args_['weekdays'].strip()[:20]
     if not body['text']:
         raise ValueError('要提醒什么事没听清')
@@ -1173,23 +1199,245 @@ def _call_home_countdown(args_: dict) -> str:
 
 
 
+def _home_json(path: str, body: dict | None = None) -> dict:
+    """主页服务的一个接口：不带 body 是 GET，带了是 POST。出错时抛出它自己说的原因。"""
+    req = urllib.request.Request(
+        f'{_HOME_BASE}{path}',
+        data=None if body is None else json.dumps(body).encode('utf-8'),
+        headers={'Content-Type': 'application/json', 'X-TS-Internal': '1'},
+        method='GET' if body is None else 'POST',
+    )
+    try:
+        with _NO_PROXY_OPENER.open(req, timeout=6) as r:
+            data = json.loads(r.read(262144).decode('utf-8', errors='replace'))
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read(4096).decode('utf-8', errors='replace')
+        finally:
+            e.close()
+        try:
+            reason = str(json.loads(raw).get('error') or '')
+        except (ValueError, AttributeError):
+            reason = ''
+        raise RuntimeError(reason or f'主页服务没有办成（{e.code}）') from None
+    if not isinstance(data, dict):
+        raise RuntimeError('主页服务暂时没有回应')
+    return data
+
+
+def _family_names() -> list[str]:
+    """这台屏幕的家庭成员名单（留言板上能改）。主页服务正好在重启、读不到时用默认的。"""
+    try:
+        names = _home_json('/api/home/messages?limit=1').get('family')
+    except Exception:
+        names = None
+    names = [n for n in names if isinstance(n, str) and n] if isinstance(names, list) else []
+    return names or list(_FAMILY)
+
+
+def _local_day(offset: int = 0):
+    from . import muse_hook_handlers as mh
+    return (mh._local_now_dt() + datetime.timedelta(days=offset)).date()
+
+
+def _call_home_schedule(args_: dict) -> str:
+    """[Claude r106] 某天有什么课。放假、调休按节假日表提醒一句：课表只写了周几，不知道哪天放假。"""
+    from . import muse_hook_handlers as mh
+    from .alarms import _is_china_tz
+    from .workdays import is_workday
+    sched_resp = _home_json('/api/home/schedules')
+    kids = [k for k in (sched_resp.get('kids') or []) if isinstance(k, dict)]
+    off_map = sched_resp.get('off') if isinstance(sched_resp.get('off'), dict) else {}
+    work_set = set(sched_resp.get('work') or []) if isinstance(sched_resp.get('work'), list) else set()
+    who = str(args_.get('who') or '').strip()[:12]
+    if who and who not in ('都', '全部', '两个', '两个孩子', '孩子', '孩子们', 'all', 'both'):
+        _, kid, err = mh._resolve_kid(kids, who)
+        if kid is None:
+            return err or f'没有找到{who}的课程表'
+        kids = [kid]
+    how = '在屏幕的课程表页面点「编辑排课」就能填'
+    # [r108] 一格都没改过的是出厂示例，不能当真课表报给家里人；清空了没填的也说「还没填」，不说「没有课」
+    kids = [mh._compact_kid_schedule(k) for k in kids]
+    blank = [k for k in kids if k.get('sample') == 'all' or not any(any(row) for row in k['grid'].values())]
+    kids = [k for k in kids if k not in blank]
+    whose = '、'.join(k['name'] for k in blank)
+    if not kids:
+        demo = any(k.get('sample') == 'all' for k in blank)
+        return f"{whose or '孩子'}的课程表还没有填，{'屏幕上现在显示的是示例，不是真的课。' if demo else ''}{how}"
+    tail = f'\n{whose}的课程表还没有填。' if blank else ''
+    most = [k['name'] for k in kids if k.get('sample') == 'most']
+    if most:
+        tail += f"\n（{'、'.join(most)}的课表多数格子还是出厂示例，可能不准，{how}。）"
+
+    def line(row):
+        got = [f'第{i}节{s}' for i, s in enumerate(row, 1) if s]
+        return '、'.join(got) or '没有课'
+
+    raw = str(args_.get('day') or 'today').strip().lower()[:20]
+    if raw in ('all', 'week', '整周', '一周', '全部', '这周', '本周'):
+        return '\n'.join(
+            f"{k['name']}：" + '；'.join(f'{mh._WEEKDAY_CN[d]} {line(k["grid"][d])}' for d in sorted(k['grid']))
+            for k in kids) + tail
+    date, said = None, ''
+    offset = {'today': 0, '今天': 0, '今日': 0, 'tomorrow': 1, '明天': 1, '明日': 1, '后天': 2, 'day after tomorrow': 2}.get(raw)
+    if offset is not None:
+        date, said = _local_day(offset), ('今天', '明天', '后天')[offset]
+    else:
+        try:
+            date = datetime.date.fromisoformat(raw)
+            said = f'{date.month}月{date.day}日'
+        except ValueError:
+            pass
+    if date is not None:
+        num, head = str(date.isoweekday()), f'{said}{mh._WEEKDAY_CN[str(date.isoweekday())]}'
+    else:
+        num = mh._parse_sched_day(raw.removeprefix('下').removeprefix('这').removeprefix('本'), mh._local_now_dt())
+        if num is None:
+            return '没听懂是哪一天，说今天、明天或者周几就行'
+        head = mh._WEEKDAY_CN[num]
+    note = ''
+    if date is not None:
+        iso_d = date.isoformat()
+        if iso_d in off_map:
+            h_nm = str(off_map.get(iso_d) or '').strip()
+            note = f'{head}{h_nm}放假，不上课。按平时的{mh._WEEKDAY_CN[num]}，本来是：'
+        elif iso_d in work_set:
+            note = f'{head}是调休上班的日子，学校上哪天的课以通知为准。'
+        elif _is_china_tz(None):
+            worked = is_workday(date)
+            if int(num) <= 5 and not worked:
+                note = f'{head}放假，不上课。按平时的{mh._WEEKDAY_CN[num]}，本来是：'
+            elif int(num) >= 6 and worked:
+                note = f'{head}是调休上班的日子，学校上哪天的课以通知为准。'
+    rows = [f"{k['name']}{line(k['grid'].get(num) or [])}" for k in kids]
+    if note.endswith('。') or not note:
+        return f"{note}{head}，{'；'.join(rows)}{tail}"
+    return note + '；'.join(rows) + tail
+
+
+def _call_home_checkin(args_: dict) -> str:
+    """[Claude r106] 吃药提醒：查、打勾、撤销。拿不准是哪一项就回去问，绝不替人多打一个勾：打了勾就不再响铃催了。"""
+    from . import muse_hook_handlers as mh
+    act = str(args_.get('action') or 'status').strip().lower()
+    act = {'punch': 'done', 'unpunch': 'undo', 'list': 'status', 'query': 'status', '查': 'status',
+           '吃了': 'done', '打勾': 'done', '打卡': 'done', '撤销': 'undo', '暂停': 'pause', '停': 'pause', '恢复': 'resume', '继续': 'resume'}.get(act, act)
+    if act not in ('status', 'done', 'undo', 'pause', 'resume'):
+        raise ValueError(f'不支持的操作: {act}')
+    data = _home_json('/api/home/checkins')
+    kw, who = str(args_.get('keyword') or '').strip().lower()[:20], str(args_.get('who') or '').strip()[:12]
+    log = data.get('today_log') if isinstance(data.get('today_log'), dict) else {}
+    due = data.get('due_map') if isinstance(data.get('due_map'), dict) else {}
+    today = [it for it in (data.get('items') or []) if isinstance(it, dict) and it.get('enabled', True) and it.get('active_today', True)]
+    fam = _family_names() if kw or who else None
+
+    def name(it):
+        return f"{it.get('who') or ''}的{it.get('title') or '药'}"
+
+    def matches(it):
+        return (not kw or kw in str(it.get('title') or '').lower() or mh._is_for(it, kw, fam)) and (not who or mh._is_for(it, who, fam))
+
+    if act in ('pause', 'resume'):
+        pool = [it for it in (data.get('items') or []) if isinstance(it, dict) and bool(it.get('enabled', True)) == (act == 'pause') and matches(it)]
+        if not pool:
+            same = [it for it in (data.get('items') or []) if isinstance(it, dict) and matches(it)] if (kw or who) else []
+            if same:
+                return f"{'、'.join(name(it) for it in same[:4])}本来就{'没在提醒' if act == 'pause' else '在提醒'}"
+            return '没有找到正在提醒的这一项' if act == 'pause' else '没有找到停着的这一项'
+        if len(pool) > 1:
+            return f"有 {len(pool)} 项：{'、'.join(name(it) for it in pool)}。问一下是哪一项"
+        it = pool[0]
+        _home_json('/api/home/checkins', {'action': 'toggle', 'id': it.get('id'), 'enabled': act == 'resume'})
+        if act == 'pause':
+            return f'{name(it)}先不提醒了，说「接着提醒」就恢复'
+        return f"{name(it)}接着提醒，时间是 {'、'.join(str(t) for t in it.get('times') or ())}"
+
+    picked = [it for it in today if matches(it)]
+    if not picked and kw:   # 几天吃一次的药，今天没轮到：说清楚下一次；提前吃了也能打勾，周期从今天重新算
+        others = [it for it in (data.get('items') or [])
+                  if isinstance(it, dict) and it.get('enabled', True) and not it.get('active_today', True) and matches(it)]
+        if len(others) == 1:
+            it = others[0]
+            if act == 'done' and it.get('cyc') == 'every' and len(it.get('times') or ()) == 1:
+                _home_json('/api/home/checkins', {'action': 'punch', 'id': it.get('id'), 'slot': it['times'][0]})
+                return f"已经提前打勾：{name(it)}。从今天重新算，{it.get('days')} 天以后再提醒"
+            nxt = re.sub(r'^(\d\d)-(\d\d).*$', lambda m: f'{int(m[1])}月{int(m[2])}日', str(it.get('next_short') or '')).replace('日响铃', '天')
+            return f"{name(it)}今天不用吃，下一次是{nxt or '以后'} {'、'.join(str(t) for t in it.get('times') or ())}".strip()
+    if not today:
+        return '今天没有要吃的药' if data.get('items') else '还没有设吃药提醒，可以在屏幕的吃药提醒页面里添加'
+    if not picked:
+        return f"今天没有找到这一项，今天要吃的有：{'、'.join(name(it) for it in today)}"
+    # (时间, 这一项, 今天的记录)
+    slots = sorted(((str(hm), it, log.get(f"{it.get('id')}|{hm}")) for it in picked for hm in (it.get('times') or ())),
+                   key=lambda s: (s[0] < '04', s[0]))   # 半夜那一顿算前一天的，排在最后
+
+    def says(found):
+        return '、'.join(f'{name(it)}（{hm}）' for hm, it, _ in found)
+
+    want = str(args_.get('time') or '').strip()[:12]
+    if want:
+        at_that_time = [s for s in slots
+                        if mh._resolve_checkin_slot(want, [str(t) for t in (s[1].get('times') or ())]) == s[0]]
+        if not at_that_time:
+            return f'没有这个时间的，今天要吃的是：{says(slots)}'
+        slots = at_that_time
+    waiting = [s for s in slots if not s[2]]
+    late = [s for s in waiting if due.get(f"{s[1].get('id')}|{s[0]}")]
+
+    if act == 'status':
+        parts = []
+        taken = [s for s in slots if s[2]]
+        if taken:
+            parts.append('已经吃了：' + '、'.join(f'{name(it)}（{hm} 那次，{at} 打的勾）' for hm, it, at in taken))
+        if late:
+            parts.append('到点了还没打勾：' + says(late))
+        off = data.get('off_today') or ()   # 今天刚设、设的时候已经过点的，今天不响
+        ahead = [s for s in waiting if s not in late and f"{s[1].get('id')}|{s[0]}" not in off]
+        if ahead:
+            parts.append('还没到时间：' + says(ahead))
+        elif not late and data.get('next_label') and not (kw or who or want):
+            parts.append(f"{'今天的都吃完了，' if taken else ''}下一次是 {data['next_label']}")
+        return '；'.join(parts) or '今天没有要吃的药'
+
+    pool = waiting if act == 'done' else [s for s in slots if s[2]]
+    if act == 'undo':
+        if not pool:
+            return '今天没有可以撤销的打勾'
+        chosen = [max(pool, key=lambda s: str(s[2]))]
+    else:
+        if not pool:
+            return '这一次已经打过勾了' if want else '今天这几次都已经打过勾了'
+        ready = [s for s in pool if s in late]
+        if ready:
+            # 一种药有两次都到点了：说的是刚响的那次，更早的留着，告诉他一声
+            newest = {}
+            for s in ready:
+                newest[s[1].get('id')] = s
+            chosen = list(newest.values())
+            if len(chosen) > 1 and _opt_bool(args_.get('all')) is not True:
+                return f'到点没打勾的有 {len(chosen)} 项：{says(chosen)}。问一下是哪一项，还是都吃了（都吃了再传 all=true）'
+        elif kw or who or want:
+            if len({s[1].get('id') for s in pool}) > 1:
+                return f'有好几项都对得上：{says(pool)}。问一下是哪一项'
+            chosen = [pool[0]]
+        else:
+            return f'现在没有到点没吃的药，下一次是{says(pool[:1])}。要提前打勾的话，问一下是不是这一项'
+    for hm, it, _ in chosen:
+        data = _home_json('/api/home/checkins', {'action': 'punch' if act == 'done' else 'unpunch', 'id': it.get('id'), 'slot': hm})
+    out = ('已经打勾：' if act == 'done' else '已经撤销打勾：') + says(chosen)
+    if act == 'done':
+        rest = [s for s in late if s not in chosen]
+        out += f"。今天 {data.get('total')} 次，吃了 {data.get('done')} 次"
+        if rest:
+            out += f'；到点没打勾的还有{says(rest)}'
+    return out
+
+
 def _call_home_photos(args_: dict) -> str:
     act = str(args_.get('action') or 'open').strip().lower()
     body = {'action': act}
     alb = str(args_.get('album') or '').strip()[:32]
     if alb:
         body['album'] = alb
-    if act in ('open', 'album', 'next', 'prev', '打开', '开始', '播放', '看照片', '电子相框', '相框', '切换相册', '相册', '下一张', '上一张'):
-        try:
-            wreq = urllib.request.Request(
-                'http://127.0.0.1:8090/api/screensaver/wake',
-                headers={'Host': '127.0.0.1:8090'},
-                method='POST',
-            )
-            with _NO_PROXY_OPENER.open(wreq, timeout=2):
-                pass
-        except Exception:
-            pass
     req = urllib.request.Request(
         'http://127.0.0.1:8095/api/home/photos/tool',
         data=json.dumps(body).encode('utf-8'),
@@ -1204,10 +1452,58 @@ def _call_home_photos(args_: dict) -> str:
             detail = e.read(4096).decode('utf-8', errors='replace').strip()
         finally:
             e.close()
-        raise RuntimeError(detail or str(e)) from None
+        msg = detail
+        with contextlib.suppress(Exception):
+            parsed = json.loads(detail)
+            if isinstance(parsed, dict):
+                msg = str(parsed.get('text') or parsed.get('error') or detail).strip()
+        raise RuntimeError(msg or str(e)) from None
     if not isinstance(data, dict):
         raise RuntimeError('电子相框服务没有回应')
+    if data.get('ok') and act in (
+        'open', 'album', 'next', 'prev',
+        '打开', '开始', '播放', '看照片', '电子相框', '相框',
+        '切换相册', '相册', '下一张', '换一张', '切换', '下张',
+        '上一张', '上张', '前一张',
+    ):
+        try:
+            wreq = urllib.request.Request(
+                'http://127.0.0.1:8090/api/screensaver/wake',
+                headers={'Host': '127.0.0.1:8090'},
+                method='POST',
+            )
+            with _NO_PROXY_OPENER.open(wreq, timeout=2):
+                pass
+        except Exception:
+            pass
     return str(data.get('text') or ('好的' if data.get('ok') else '没有办成'))
+
+
+_SERVER_LISTS = ('/var/lib/thinksmart-monitor/servers_cache.json', '/usr/local/share/thinksmart-monitor/servers.json')
+_MONITOR_CFG_PATH = '/var/lib/thinksmart-monitor/config.json'
+
+
+def with_server_names(tool: dict) -> dict:
+    """「绿云怎么样」 only reaches the monitor when the assistant knows that 绿云 is a server."""
+    if tool.get('name') != 'self.server.status':
+        return tool
+    try:
+        with open(_MONITOR_CFG_PATH, encoding='utf-8') as cfh:
+            mcfg = json.loads(cfh.read(16384))
+        if isinstance(mcfg, dict) and mcfg.get('monitor_source') == 'kuma':
+            return tool
+    except (OSError, ValueError, TypeError):
+        pass
+    for path in _SERVER_LISTS:
+        try:
+            with open(path, encoding='utf-8') as fh:
+                rows = json.loads(fh.read(262144))
+            names = [str(s['name']).strip()[:16] for s in rows if isinstance(s, dict) and str(s.get('name') or '').strip()]
+        except (OSError, ValueError, TypeError):
+            continue
+        if names:
+            return {**tool, 'description': f"{tool['description']}机器有：{'、'.join(names[:16])}。"}
+    return tool
 
 
 _SERVER_OPEN_KW = ('打开', '看面板', '看看面板', '看波形', '波形图', '看详情', '切到', '切屏', '调出', '大盘', '显示面板', '展开面板', '弹出来', '点开')
@@ -1599,7 +1895,7 @@ def _extract_inline_sleep_timer(args_: dict) -> dict:
     raw_until = args_.get('sleep_until') or args_.get('until')
     if isinstance(raw_until, str) and 0 < len(raw_until.strip()) <= 8:
         return {'until': raw_until.strip()[:8]}
-    raw_min = args_.get('sleep_minutes') if 'sleep_minutes' in args_ else args_.get('minutes')
+    raw_min = args_.get('sleep_minutes') if args_.get('sleep_minutes') is not None else args_.get('minutes')
     if raw_min is not None and not isinstance(raw_min, bool):
         try:
             m = int(float(raw_min))
@@ -1629,20 +1925,27 @@ def _call_music_fav_or_status(act: str) -> str:
             return json.dumps({'ok': True, 'playing': False, 'message': '当前没有正在播放的歌曲'}, ensure_ascii=False)
         state_lbl = '正在播放' if st.get('playing') else ('已暂停' if st.get('paused') else '当前曲目')
         who = f'{singer}的《{title}》' if singer else f'《{title}》'
-        return json.dumps({'ok': True, 'playing': bool(st.get('playing')), 'paused': bool(st.get('paused')), 'track': trk, 'message': f'{state_lbl}：{who}'}, ensure_ascii=False)
-    if not mid or not re.fullmatch(r'(?:[0-9A-Za-z]{6,24}|(?:sub|fn|smb):[A-Za-z0-9_.:@-]{1,180})', mid):
+        why = str(trk.get('problem') or '').strip()[:60]
+        return json.dumps({'ok': True, 'playing': bool(st.get('playing')), 'paused': bool(st.get('paused')), 'track': trk,
+                           'message': f'{state_lbl}：{who}' + (f'。{why}' if why else '')}, ensure_ascii=False)
+    if mid.startswith('smb:'):
+        return json.dumps({'ok': False, 'error': '共享文件夹里的歌不能收藏'}, ensure_ascii=False)
+    if not mid or not re.fullmatch(r'(?:[0-9A-Za-z]{6,24}|(?:sub|fn):[A-Za-z0-9_.:@-]{1,180})', mid):
         return json.dumps({'ok': False, 'error': '当前没有正在播放可收藏的 QQ 音乐或 NAS 歌曲'}, ensure_ascii=False)
     on_flag = (act != 'unfav')
     res_raw = _call_qqmusic_api('/api/music/fav', {'mid': mid, 'on': on_flag})
     try:
         res_obj = json.loads(res_raw)
-    except Exception:
-        res_obj = {'ok': True}
-    if isinstance(res_obj, dict) and res_obj.get('ok'):
-        who = f'{singer}的《{title}》' if singer else f'《{title}》'
-        res_obj.setdefault('message', f"已把{who}{'加入我喜欢' if on_flag else '从我喜欢移除'}")
-        return json.dumps(res_obj, ensure_ascii=False)
-    return res_raw
+    except (ValueError, TypeError):
+        res_obj = None
+    if isinstance(res_obj, dict) and res_obj.get('ok') is False:
+        return res_raw
+    if (not isinstance(res_obj, dict) or res_obj.get('ok') is not True
+            or res_obj.get('liked') is not on_flag):
+        return json.dumps({'ok': False, 'error': '未能确认收藏状态，请稍后查看「我喜欢」'}, ensure_ascii=False)
+    who = f'{singer}的《{title}》' if singer else f'《{title}》'
+    res_obj.setdefault('message', f"已把{who}{'加入我喜欢' if on_flag else '从我喜欢移除'}")
+    return json.dumps(res_obj, ensure_ascii=False)
 
 
 def register_client(client) -> None:
@@ -1687,7 +1990,7 @@ def _call_music_play_unified(args_: dict) -> str:
     if q_clean in _SLEEP_START_WORDS or q_clean in _SLEEP_SOUND_WORDS or q_clean in _SLEEP_COMBO_WORDS:
         if not sleep_on:
             return sleep_off_json
-        sound = 'last' if q_clean in _SLEEP_START_WORDS else q_arg
+        sound = 'last' if q_clean in _SLEEP_START_WORDS else q_clean
         body = {'action': 'start', 'sound': sound, **timer}
         if isinstance(args_.get('volume'), int) and not isinstance(args_.get('volume'), bool) and 0 <= args_['volume'] <= 100:
             body['volume'] = args_['volume']
@@ -1699,7 +2002,7 @@ def _call_music_play_unified(args_: dict) -> str:
         if not sleep_on:
             return sleep_off_json
         try:
-            body = {'action': 'start', 'sound': q_arg, **timer}
+            body = {'action': 'start', 'sound': q_clean or q_arg, **timer}
             if isinstance(args_.get('volume'), int) and not isinstance(args_.get('volume'), bool) and 0 <= args_['volume'] <= 100:
                 body['volume'] = args_['volume']
             s_raw = _call_qqmusic_api('/api/music/sleep_session', body)
@@ -1714,14 +2017,15 @@ def _call_music_play_unified(args_: dict) -> str:
         except Exception:
             p_obj = {}
         if isinstance(p_obj, dict) and p_obj.get('ok'):
-            t_raw = _call_qqmusic_api('/api/music/sleep', {**timer, 'fade': 300})
             try:
+                t_raw = _call_qqmusic_api('/api/music/sleep', {**timer, 'fade': 300})
                 t_obj = json.loads(t_raw)
                 if isinstance(t_obj, dict) and t_obj.get('message'):
                     p_obj['sleep_message'] = t_obj['message']
                     return json.dumps(p_obj, ensure_ascii=False)
-            except Exception:
-                pass
+            except Exception as exc:
+                p_obj['sleep_error'] = str(exc) or '定时设置失败'
+                return json.dumps(p_obj, ensure_ascii=False)
         return p_raw
     return _call_qqmusic_api('/api/music/play', play_req)
 
@@ -1731,6 +2035,8 @@ def _call_music_sleep_unified(args_: dict) -> str:
         return _call_qqmusic_api('/api/music/sleep_session', {'action': 'stop'})
     if _opt_bool(args_.get('extend')) is True:
         timer = _extract_inline_sleep_timer(args_)
+        if 'night' in timer or 'until' in timer:
+            return _call_qqmusic_api('/api/music/sleep', {**timer, 'fade': 300} if 'until' in timer else timer)
         return _call_qqmusic_api('/api/music/sleep_session', {'action': 'extend', 'minutes': timer.get('minutes', 30)})
     return _call_qqmusic_api('/api/music/sleep', _sleep_body(args_))
 
@@ -1769,7 +2075,7 @@ async def dispatch_ecosystem_tool(name: str, args_: dict) -> str:
         return await loop.run_in_executor(None, _call_music_sleep_unified, args_)
     if name == 'self.study.focus':
         f_body = _focus_body(args_)
-        if _plugins is not None and not _plugins.is_plugin_enabled('qqmusic'):
+        if _plugins is not None and (not _plugins.is_plugin_enabled('qqmusic') or not _plugins.is_plugin_enabled('sleep')):
             f_body.pop('ambient', None)
         if _plugins is not None and not _plugins.is_plugin_enabled('study'):
             f_body['with_study'] = False
@@ -1789,18 +2095,29 @@ async def dispatch_ecosystem_tool(name: str, args_: dict) -> str:
     if name == 'self.music.ambient':
         return await loop.run_in_executor(None, _call_music_ambient, args_)
     if name == 'self.home.timer':
-        return await loop.run_in_executor(None, _call_home_timer, args_)
+        t_in = args_
+        if _plugins is not None and isinstance(args_, dict) and args_.get('ambient') and (
+            not _plugins.is_plugin_enabled('qqmusic') or not _plugins.is_plugin_enabled('sleep')
+        ):
+            t_in = {k: v for k, v in args_.items() if k != 'ambient'}
+        return await loop.run_in_executor(None, _call_home_timer, t_in)
     if name == 'self.home.message':
         return await loop.run_in_executor(None, _call_home_message, args_)
     if name == 'self.home.reminder':
         return await loop.run_in_executor(None, _call_home_reminder, args_)
     if name == 'self.home.countdown':
         return await loop.run_in_executor(None, _call_home_countdown, args_)
+    if name == 'self.home.schedule':
+        return await loop.run_in_executor(None, _call_home_schedule, args_)
+    if name == 'self.home.checkin':
+        return await loop.run_in_executor(None, _call_home_checkin, args_)
     if name == 'self.home.photos':
         if _plugins is not None and not _plugins.is_plugin_enabled('photos'):
             return '电子相框插件已在「设置 → 插件中心」关闭，如需使用请先在设置或管理后台重新开启。'
         return await loop.run_in_executor(None, _call_home_photos, args_)
     if name == 'self.server.status':
+        if _plugins is not None and not _plugins.is_plugin_enabled('monitor'):
+            return '服务器监控插件已在「设置 → 插件中心」关闭，如需使用请先在设置或管理后台重新开启。'
         return await loop.run_in_executor(None, _call_server_status, args_)
     if name == 'self.tutor.explain':
         return await loop.run_in_executor(None, _call_tutor_tool, args_)
@@ -1822,7 +2139,10 @@ async def dispatch_ecosystem_tool(name: str, args_: dict) -> str:
         return await loop.run_in_executor(None, _call_music_fav_or_status, 'unfav')
     if act_arg in ('status', 'now_playing', 'current'):
         return await loop.run_in_executor(None, _call_music_fav_or_status, 'status')
-    return await loop.run_in_executor(None, _call_qqmusic_api, '/api/music/control', {'action': act_arg})
+    body = {'action': act_arg}
+    if act_arg in ('forward', 'rewind', 'seek') and args_.get('seconds') is not None:
+        body['seconds'] = args_['seconds']
+    return await loop.run_in_executor(None, _call_qqmusic_api, '/api/music/control', body)
 
 
 def _install_mcp_hook(mcp_mod) -> None:

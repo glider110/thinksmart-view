@@ -38,14 +38,18 @@ SEGMENT_MIN_BYTES = 16000 * 2  # [xiaozhi-hub] 边说边识别：不到 1 秒的
 SEGMENT_CUT_BYTES = 16000 * 2 * 15 // 100
 
 
-async def send_vad_event(conn: "ConnectionHandler", state: str):
+async def send_vad_event(conn: "ConnectionHandler", state: str, reason: str = ""):
     """[xiaozhi-hub] 给 hello 里声明了 features.vad_end 的客户端发 {"type": "vad", "state": ...}：
     end = 判定说完、开始识别（界面显示"正在识别"）；empty = 这句什么也没识别出来（咳嗽、太短、只有回声、
-    识别出错），客户端不用再等文字，马上提示"没听清"。"""
+    识别出错），客户端不用再等文字，马上提示"没听清"。
+    [ThinkSmart r106] reason="asr_failed"：不是没听清，是识别服务（连同备用）都没连上，客户端照实说。"""
     if not (conn.features or {}).get("vad_end"):
         return
+    msg = {"type": "vad", "state": state, "session_id": conn.session_id}
+    if reason:
+        msg["reason"] = reason
     try:
-        await conn.websocket.send(json.dumps({"type": "vad", "state": state, "session_id": conn.session_id}))
+        await conn.websocket.send(json.dumps(msg))
     except Exception:
         pass
 
@@ -86,6 +90,11 @@ class ASRProviderBase(ABC):
             target=self.asr_text_priority_thread, args=(conn,), daemon=True
         )
         conn.asr_priority_thread.start()
+        # A manual press can arrive immediately after hello, while the
+        # connection worker is still creating its own recognition provider.
+        ready = getattr(conn, "_remote_asr_ready", None)
+        if ready is not None and not ready.done() and self is conn.asr:
+            ready.set_result(self)
 
     # 有序处理ASR音频
     def asr_text_priority_thread(self, conn: "ConnectionHandler"):
@@ -255,7 +264,7 @@ class ASRProviderBase(ABC):
 
     # 处理语音停止
     async def handle_voice_stop(self, conn: "ConnectionHandler", asr_audio_task: List[bytes],
-                                segments=None, segmented_bytes: int = 0, *, last_voice_ms=None):
+                                segments=None, segmented_bytes: int = 0, *, last_voice_ms=None, remote_mic=False):
         """并行处理ASR和声纹识别
 
         [xiaozhi-hub] segments：说话期间已经送去识别的前几段（future），asr_audio_task 的前 segmented_bytes
@@ -284,87 +293,102 @@ class ASRProviderBase(ABC):
                 async def nothing():
                     return "", None
                 asr_task = nothing()
+            elif remote_mic:
+                asr_task = self.speech_to_text_wrapper(asr_audio_task, conn.session_id, remote_mic=True)
             else:
-                asr_task = self.speech_to_text_wrapper(
-                    asr_audio_task, conn.session_id
-                )
+                asr_task = self.speech_to_text_wrapper(asr_audio_task, conn.session_id)
 
-            asr_result = await asr_task
+            from contextlib import nullcontext
+            muse_warm = nullcontext()
+            if wake_route == "muse":
+                try:
+                    from core.agent import muse_bridge
+                    if muse_bridge._voice_ticket.get() is None:
+                        muse_warm = muse_bridge.prepare_voice_turn(conn)
+                except (ImportError, AttributeError):
+                    pass
 
-            # 记录识别结果 - 检查是否为异常
-            if isinstance(asr_result, Exception):
-                logger.bind(tag=TAG).error(f"ASR识别失败: {asr_result}")
-                raw_text = ""
-            else:
-                raw_text, _ = asr_result
-            if segments:
-                earlier = await asyncio.gather(*segments, return_exceptions=True)
-                texts = ["" if isinstance(t, Exception) else t for t in earlier]
-                raw_text = join_segments(texts + [raw_text or ""])
-                logger.bind(tag=TAG).info(
-                    f"边说边识别：{len(segments)} 段说话时已识别，说完只识别最后 "
-                    f"{len(asr_audio_task[0]) / 32000:.1f} 秒，用时 {time.monotonic() - total_start_time:.2f} 秒")
-            # [xiaozhi-hub] 识别后纠错替换（如 cloud code → Claude Code），并记一条最近识别记录供管理后台查看
-            raw_text = correct_and_record(conn, raw_text)
+            with muse_warm:
+                asr_result = await asr_task
 
-            speaker_name = ""
+                # 记录识别结果 - 检查是否为异常
+                if isinstance(asr_result, Exception):
+                    logger.bind(tag=TAG).error(f"ASR识别失败: {asr_result}")
+                    raw_text = ""
+                else:
+                    raw_text, _ = asr_result
+                asr_failed = isinstance(asr_result, Exception) or raw_text is None
+                if segments:
+                    earlier = await asyncio.gather(*segments, return_exceptions=True)
+                    texts = ["" if isinstance(t, Exception) else t for t in earlier]
+                    raw_text = join_segments(texts + [raw_text or ""])
+                    logger.bind(tag=TAG).info(
+                        f"边说边识别：{len(segments)} 段说话时已识别，说完只识别最后 "
+                        f"{len(asr_audio_task[0]) / 32000:.1f} 秒，用时 {time.monotonic() - total_start_time:.2f} 秒")
+                # [xiaozhi-hub] 识别后纠错替换（如 cloud code → Claude Code），并记一条最近识别记录供管理后台查看
+                raw_text = correct_and_record(conn, raw_text)
 
-            # 判断 ASR 结果类型
-            if isinstance(raw_text, dict):
-                # FunASR 返回的 dict 格式
-                if speaker_name:
-                    raw_text["speaker"] = speaker_name
+                speaker_name = ""
 
-                # 记录识别结果
-                if raw_text.get("language"):
-                    logger.bind(tag=TAG).info(f"识别语言: {raw_text['language']}")
-                if raw_text.get("emotion"):
-                    logger.bind(tag=TAG).info(f"识别情绪: {raw_text['emotion']}")
-                if raw_text.get("content"):
-                    logger.bind(tag=TAG).info(f"识别文本: {raw_text['content']}")
-                if speaker_name:
-                    logger.bind(tag=TAG).info(f"识别说话人: {speaker_name}")
+                # 判断 ASR 结果类型
+                if isinstance(raw_text, dict):
+                    # FunASR 返回的 dict 格式
+                    if speaker_name:
+                        raw_text["speaker"] = speaker_name
 
-                # 转换为 JSON 字符串用于下游
-                enhanced_text = json.dumps(raw_text, ensure_ascii=False)
-                content_for_length_check = str(raw_text.get("content") or "")
-            else:
-                # 其他 ASR 返回的纯文本
-                if raw_text:
-                    logger.bind(tag=TAG).info(f"识别文本: {raw_text}")
-                if speaker_name:
-                    logger.bind(tag=TAG).info(f"识别说话人: {speaker_name}")
+                    # 记录识别结果
+                    if raw_text.get("language"):
+                        logger.bind(tag=TAG).info(f"识别语言: {raw_text['language']}")
+                    if raw_text.get("emotion"):
+                        logger.bind(tag=TAG).info(f"识别情绪: {raw_text['emotion']}")
+                    if raw_text.get("content"):
+                        logger.bind(tag=TAG).info(f"识别文本: {raw_text['content']}")
+                    if speaker_name:
+                        logger.bind(tag=TAG).info(f"识别说话人: {speaker_name}")
 
-                # 构建包含说话人信息的JSON字符串
-                enhanced_text = self._build_enhanced_text(raw_text, speaker_name)
-                content_for_length_check = raw_text or ""
+                    # 转换为 JSON 字符串用于下游
+                    enhanced_text = json.dumps(raw_text, ensure_ascii=False)
+                    content_for_length_check = str(raw_text.get("content") or "")
+                else:
+                    # 其他 ASR 返回的纯文本
+                    if raw_text:
+                        logger.bind(tag=TAG).info(f"识别文本: {raw_text}")
+                    if speaker_name:
+                        logger.bind(tag=TAG).info(f"识别说话人: {speaker_name}")
 
-            # 性能监控
-            total_time = time.monotonic() - total_start_time
-            logger.bind(tag=TAG).debug(f"总处理耗时: {total_time:.3f}s")
+                    # 构建包含说话人信息的JSON字符串
+                    enhanced_text = self._build_enhanced_text(raw_text, speaker_name)
+                    content_for_length_check = raw_text or ""
 
-            # 检查文本长度
-            text_len, _ = remove_punctuation_and_length(content_for_length_check)
-            self.stop_ws_connection()
+                # 性能监控
+                total_time = time.monotonic() - total_start_time
+                logger.bind(tag=TAG).debug(f"总处理耗时: {total_time:.3f}s")
 
-            # [xiaozhi-hub] 回复期间识别出的是回复自己的回声（开着回声消除时麦克风不关）就丢掉
-            if text_len > 0 and reply_echo.during_reply(conn):
-                logger.bind(tag=TAG).info(
-                    f"回复期间识别: {content_for_length_check} | 峰值 {reply_echo.level_db(pcm_data):.1f} dBFS")
-                if reply_echo.is_echo(conn, content_for_length_check, last_voice_ms=last_voice_ms):
-                    logger.bind(tag=TAG).info(f"忽略回声识别: {content_for_length_check}")
+                # 检查文本长度
+                text_len, _ = remove_punctuation_and_length(content_for_length_check)
+                self.stop_ws_connection()
+
+                # [xiaozhi-hub] 回复期间识别出的是回复自己的回声（开着回声消除时麦克风不关）就丢掉
+                if text_len > 0 and reply_echo.during_reply(conn):
+                    logger.bind(tag=TAG).info(
+                        f"回复期间识别: {content_for_length_check} | 峰值 {reply_echo.level_db(pcm_data):.1f} dBFS")
+                    if reply_echo.is_echo(conn, content_for_length_check, last_voice_ms=last_voice_ms):
+                        logger.bind(tag=TAG).info(f"忽略回声识别: {content_for_length_check}")
+                        text_len = 0
+
+                if text_len > 0 and turn_gen.stale(conn, gen):
+                    logger.bind(tag=TAG).info(f"识别中被打断，丢掉这句: {content_for_length_check}")
                     text_len = 0
 
-            if text_len > 0 and turn_gen.stale(conn, gen):
-                logger.bind(tag=TAG).info(f"识别中被打断，丢掉这句: {content_for_length_check}")
-                text_len = 0
-
-            if text_len > 0:
-                conn._wake_route = wake_route
-                await startToChat(conn, enhanced_text, gen=gen, route=wake_route)
-            elif not turn_gen.stale(conn, gen):
-                # 被打断丢掉的不用说：设备已经在听下一句了
-                await send_vad_event(conn, "empty")  # [xiaozhi-hub] 没识别出字，或只是回复的回声
+                if text_len > 0:
+                    conn._wake_route = wake_route
+                    await startToChat(conn, enhanced_text, gen=gen, route=wake_route)
+                elif turn_gen.stale(conn, gen):
+                    pass  # 被打断丢掉的不用说：设备已经在听下一句了
+                elif asr_failed:
+                    await send_vad_event(conn, "empty", "asr_failed")  # [ThinkSmart r106]
+                else:
+                    await send_vad_event(conn, "empty")  # [xiaozhi-hub] 没识别出字，或只是回复的回声
         except Exception as e:
             logger.bind(tag=TAG).error(f"处理语音停止失败: {e}")
             await send_vad_event(conn, "empty")  # [xiaozhi-hub]
@@ -425,6 +449,7 @@ class ASRProviderBase(ABC):
         """WAV文件路径"""
         temp_path: Optional[str]
         """临时WAV文件路径"""
+        remote_mic: bool = False
 
     def get_current_artifacts(self) -> Optional["ASRProviderBase.AudioArtifacts"]:
         return self._current_artifacts
@@ -467,7 +492,7 @@ class ASRProviderBase(ABC):
         return file_path
 
     async def speech_to_text_wrapper(
-        self, pcm_data: List[bytes], session_id: str
+        self, pcm_data: List[bytes], session_id: str, *, remote_mic: bool = False
     ) -> Tuple[Optional[str], Optional[str]]:
         file_path = None
         temp_path = None
@@ -497,6 +522,7 @@ class ASRProviderBase(ABC):
                     pcm_bytes=combined_pcm_data,
                     file_path=file_path,
                     temp_path=temp_path,
+                    remote_mic=remote_mic,
                 )
 
             text, _ = await self.speech_to_text(

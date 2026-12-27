@@ -1,5 +1,5 @@
 #!/opt/thinksmart-addons/venv/bin/python
-"""Regression tests for ThinkSmart View Plugin Switch Center (19 plugins / 5 groups, 2026-12-07)."""
+"""Regression tests for ThinkSmart View Plugin Switch Center (20 plugins / 5 groups, 2026-12-07)."""
 from __future__ import annotations
 
 import ast
@@ -83,8 +83,8 @@ class PluginCenterTests(unittest.TestCase):
 
     def test_01_catalog_presets_and_fail_open_defaults(self):
         cfg = self._with_tmp_cfg()
-        self.assertEqual(len(self.tp.PLUGIN_SPECS), 18)
-        self.assertEqual([g['id'] for g in self.tp.PLUGIN_GROUPS], ['services', 'toolbox', 'focus_sleep', 'family'])
+        self.assertEqual(len(self.tp.PLUGIN_SPECS), 20)
+        self.assertEqual([g['id'] for g in self.tp.PLUGIN_GROUPS], ['services', 'toolbox', 'focus_sleep', 'family', 'accessories'])
         self.assertEqual(self.tp.PLUGIN_PRESETS, ())
         self.assertEqual(self.tp.PRESET_BY_ID, {})
         self.assertGreaterEqual(len(self.tp.CORE_LOCKED), 8)
@@ -101,21 +101,25 @@ class PluginCenterTests(unittest.TestCase):
             self.assertNotIn(locked, all_ids)
             self.assertTrue(self.tp.is_plugin_enabled(locked))
 
-        # Fail-open for core plugins (muse & tide default OFF until explicitly enabled)
+        # Fail-open for core plugins (muse, tide & remote_mic default OFF until explicitly enabled)
         flags = self.tp.effective_flags()
         self.assertEqual(set(flags.keys()), all_ids | set(self.tp.GROUP_ALIASES.keys()))
+        self.assertFalse(flags['remote_mic'])
         self.assertFalse(flags['muse'])
         self.assertFalse(flags['tide'])
-        self.assertTrue(all(v for k, v in flags.items() if k not in ('muse', 'tide')))
+        self.assertFalse(flags['market'])
+        self.assertTrue(all(v for k, v in flags.items() if k not in ('muse', 'tide', 'remote_mic', 'market')))
         self.assertEqual(self.tp.disabled_mcp_tools(), set())
 
         # Corrupt JSON preserves default flags cleanly
         cfg.write_text('{broken json', encoding='utf-8')
         self.tp._CACHE.update({'path': '', 'sig': None, 'flags': None})
         bad_flags = self.tp.effective_flags()
+        self.assertFalse(bad_flags['remote_mic'])
         self.assertFalse(bad_flags['muse'])
         self.assertFalse(bad_flags['tide'])
-        self.assertTrue(all(v for k, v in bad_flags.items() if k not in ('muse', 'tide')))
+        self.assertFalse(bad_flags['market'])
+        self.assertTrue(all(v for k, v in bad_flags.items() if k not in ('muse', 'tide', 'remote_mic', 'market')))
 
     def test_02_parent_cascade_group_aliases_and_redline_guard(self):
         cfg = self._with_tmp_cfg()
@@ -194,7 +198,7 @@ class PluginCenterTests(unittest.TestCase):
         })
         self.assertTrue(res['ok'])
         self.assertTrue(cfg.is_file())
-        self.assertEqual([g['id'] for g in res['groups']], ['services', 'toolbox', 'focus_sleep', 'family'])
+        self.assertEqual([g['id'] for g in res['groups']], ['services', 'toolbox', 'focus_sleep', 'family', 'accessories'])
         self.assertEqual(res['presets'], [])
         self.assertTrue(all('group' in it for it in res['plugins']))
         for on_id in ('mihomo', 'sleep', 'alarms', 'focus_sleep'):
@@ -230,7 +234,9 @@ class PluginCenterTests(unittest.TestCase):
         # Direct async client wrapper
         st = asyncio.run(self.tp.call_plugin_ctl_async({'action': 'set', 'plugins': {'tutor': False, 'monitor': False, 'study': False, 'mihomo': False, 'sleep': False, 'focus': False}}))
         self.assertTrue(st['ok'])
-        self.assertGreater(st['saved_est_mb'], 170)
+        off = [s for s in self.tp.PLUGIN_SPECS if s['kind'] == 'service' and not st['raw_flags'][s['id']]]      # r109: 讲题不用时本来就不占，不算进省下的
+        self.assertEqual(st['saved_est_mb'], sum(s['est_mb'] for s in off))
+        self.assertGreater(st['saved_est_mb'], 90)
         self.assertFalse(self.tp.is_plugin_enabled('sleep'))
         self.assertFalse(self.tp.is_plugin_enabled('focus'))
         self.assertTrue(self.tp.is_plugin_enabled('alarms'))
@@ -396,7 +402,7 @@ class PluginCenterTests(unittest.TestCase):
             ast.parse(p.read_text(encoding='utf-8'), filename=str(p))
 
         apps = json.loads(_resolve('/usr/local/share/thinksmart-home/apps.json', 'home/web/apps.json').read_text(encoding='utf-8'))
-        self.assertEqual(len(apps['apps']), 12)
+        self.assertEqual(len(apps['apps']), 13)
 
         v2_html = _resolve('/opt/thinksmart/client/current/web/v2/index.html', 'xiaozhi-client/web/v2/index.html').read_text(encoding='utf-8')
         expected_secs = ['display', 'sound', 'net', 'voice', 'chat', 'weather', 'music', 'study', 'plugins', 'sys']
@@ -411,7 +417,7 @@ class PluginCenterTests(unittest.TestCase):
         self.assertEqual(re.findall(r'\d+\.\d+px', v2_css), [])
 
         adm_html = _resolve('/usr/local/share/thinksmart-admin/index.html', 'admin/web/index.html').read_text(encoding='utf-8')
-        self.assertIn('id="cfgPane-plugins"', adm_html)
+        self.assertIn('id="cfgPage-features"', adm_html)
         self.assertIn('data-plg-grp', adm_html)
         self.assertIn('applyAdminPluginViews', adm_html)
         self.assertNotIn('plgPresetGrid', adm_html)
@@ -424,7 +430,7 @@ class PluginCenterTests(unittest.TestCase):
 
         if IS_REPO and DEV_DIR is not None:
             adm_svc = (DEV_DIR / 'configs/systemd-system/thinksmart-admin.service').read_text(encoding='utf-8')
-            self.assertIn('ADMIN_IDLE_EXIT_SEC=600', adm_svc)
+            self.assertIn('ADMIN_IDLE_EXIT_SEC=300', adm_svc)      # r109
             sock_txt = (DEV_DIR / 'configs/systemd-system/thinksmart-plugin-ctl.socket').read_text(encoding='utf-8')
             self.assertIn('/run/thinksmart-plugin-ctl.sock', sock_txt)
             self.assertTrue((DEV_DIR / 'configs/etc/sudoers.d/thinksmart-plugin-ctl').is_file())

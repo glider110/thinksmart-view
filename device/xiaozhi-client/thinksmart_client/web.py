@@ -172,14 +172,17 @@ _muse_policy = muse_api._muse_policy()
 
 
 def make_muse_hook_app(client) -> web.Application:
-    hook = web.Application(client_max_size=64 * 1024)
-    muse_hook_handlers.register_hook_routes(
+    hook = web.Application(client_max_size=64 * 1024, middlewares=[muse_hook_handlers.log_command])
+    runtime = muse_hook_handlers.register_hook_routes(
         hook,
         client,
         get_plugins=lambda: _plugins,
         get_policy=lambda: _muse_policy if _muse_policy is not None else muse_api._muse_policy(),
         create_alarm_fn=_create_alarm_from_body,
     )
+    client._muse_family = runtime
+    hook.on_startup.append(runtime.start)
+    hook.on_shutdown.append(runtime.stop)
     return hook
 
 
@@ -645,7 +648,7 @@ def make_app(client: Client, display_ctl=None):
         kind = str(request.query.get('kind') or 'all').strip().lower()
         city = str(request.query.get('city') or '').strip()[:40]
         need_bright = kind in ('device', 'brightness', 'all')
-        alarm_v = client.alarm_view() if kind in ('device', 'schedule', 'all') else {'items': []}
+        alarm_v = client.alarm_view() if kind in ('device', 'schedule', 'timer', 'all') else {'items': []}
         b_snap = None
         if need_bright:
             b_snap = dict(display.snapshot()) if display is not None else dict(client.brightness())
@@ -687,7 +690,7 @@ def make_app(client: Client, display_ctl=None):
             if need_sb:
                 slots.append('sb'); coros.append(_fetch_local_json('http://127.0.0.1:8092/api/badge', '127.0.0.1:8092', timeout_s=2.5))
             if need_srv:
-                slots.append('sj'); coros.append(_fetch_local_json('http://127.0.0.1:8092/api/state', '127.0.0.1:8092', timeout_s=4.0))
+                slots.append('sj'); coros.append(_fetch_local_json('http://127.0.0.1:8092/api/state', '127.0.0.1:8092', timeout_s=6.0))
             if need_tut:
                 slots.append('tb'); coros.append(_fetch_local_json('http://127.0.0.1:8096/api/tutor/badge', '127.0.0.1:8096', timeout_s=2.2))
             fetched = dict(zip(slots, await asyncio.gather(*coros)))
@@ -712,27 +715,59 @@ def make_app(client: Client, display_ctl=None):
             if isinstance(wj, dict) and wj.get('ok'):
                 now_w = wj.get('now') or {}
                 air = wj.get('air') if isinstance(wj.get('air'), dict) else {}
-                alert = next((a for a in (wj.get('alerts') or []) if isinstance(a, dict)), None)
+                now_ts = time.time()
+                # 主页服务已经把最严重的排在最前；「解除」或已过期的不算预警
+                alert = next((
+                    a for a in (wj.get('alerts') or [])
+                    if isinstance(a, dict)
+                    and not a.get('lifted')
+                    and '解除' not in str(a.get('title') or '')
+                    and not (isinstance(a.get('ends'), (int, float)) and not isinstance(a.get('ends'), bool) and a['ends'] > 0 and a['ends'] <= now_ts)
+                ), None)
+                fresh_h = [
+                    h for h in (wj.get('hourly') or [])
+                    if isinstance(h, dict)
+                    and not (isinstance(h.get('ts'), (int, float)) and not isinstance(h.get('ts'), bool) and h['ts'] <= now_ts - (10800 if h.get('interval') == 10800 else 3600))
+                ]
                 out['weather'] = {
                     'city': wj.get('city') or city or '本地',
+                    'tz': wj.get('tz') or '',
+                    'source': wj.get('source') or '',
                     'now': {k: now_w.get(k) for k in ('temp', 'text', 'icon', 'wind_dir', 'wind_scale', 'humidity', 'feels')},
                     'daily': [{k: d.get(k) for k in ('date', 'max', 'min', 'text', 'icon')} for d in (wj.get('daily') or [])[:5] if isinstance(d, dict)],
-                    'hourly': [{k: h.get(k) for k in ('time', 'temp', 'icon', 'pop')} for h in (wj.get('hourly') or [])[:8] if isinstance(h, dict)],
+                    'hourly': [{k: h.get(k) for k in ('time', 'temp', 'icon', 'pop', 'interval')} for h in fresh_h[:8]],
                     'air': {k: air.get(k) for k in ('aqi', 'category')} if air else None,
-                    'alert': str(alert.get('title') or alert.get('type_name') or '')[:40] if alert else '',
+                    'alert': str(alert.get('short') or alert.get('title') or '')[:40] if alert else '',
                 }
         if need_sb and isinstance(sb, dict):
             out['server'] = {'text': sb.get('text') or '', 'amber': bool(sb.get('amber')), 'bad': bool(sb.get('bad'))}
         if need_srv and isinstance(sj, dict):
             tr = sj.get('traffic') if isinstance(sj.get('traffic'), dict) else {}
+            age, gap = sj.get('age'), sj.get('panel_gap')
             out['servers'] = {
-                'nodes': [{'name': str(v.get('name') or '')[:16], 'alive': bool(v.get('alive')), 'cpu': v.get('cpu'),
+                # null = the panel has not said yet; minutes_old is only there when the panel cannot be reached
+                'minutes_old': round(age / 60) if not sj.get('connected') and isinstance(age, (int, float)) and age >= 60 else None,
+                'silent': gap.get('count') if isinstance(gap, dict) else None,
+                'nodes': [{'name': str(v.get('name') or '')[:16], 'alive': v.get('alive') if isinstance(v.get('alive'), bool) else None, 'cpu': v.get('cpu'),
                            'up': v.get('net_out_speed'), 'down': v.get('net_in_speed')}
                           for v in (sj.get('servers') or [])[:16] if isinstance(v, dict)],
                 'carriers': [{'name': c.get('name'), 'ms': c.get('latest_ms'), 'status': c.get('status')}
                              for c in (sj.get('carriers') or [])[:3] if isinstance(c, dict)],
                 'traffic': {'used': tr.get('used_bytes'), 'limit': tr.get('limit_bytes')} if tr.get('available') else None,
             }
+            if sj.get('monitor_source') in ('kuma', 'both'):
+                kj = await _fetch_local_json('http://127.0.0.1:8092/api/kuma', '127.0.0.1:8092', timeout_s=2.5)
+                if isinstance(kj, dict):
+                    k_rows = [r for r in (kj.get('rows') or []) if isinstance(r, dict)]
+                    k_rows.sort(key=lambda r: r.get('status') == 1)
+                    out['kuma'] = {
+                        'stale': bool(kj.get('stale')),
+                        'error': str(kj.get('error') or '')[:60],
+                        'total': len(k_rows),
+                        'up': sum(1 for r in k_rows if r.get('status') == 1),
+                        'down': sum(1 for r in k_rows if r.get('status') == 0),
+                        'rows': [{'name': str(r.get('name') or '')[:20], 'status': r.get('status')} for r in k_rows[:8]],
+                    }
         raw = json.dumps(out, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         etag = f'"rc-{hashlib.blake2b(raw, digest_size=8).hexdigest()}"'
         hdrs = {'Cache-Control': 'no-store', 'ETag': etag}
@@ -755,14 +790,24 @@ def make_app(client: Client, display_ctl=None):
         return web.json_response({'ok': bool(res and res.get('ok', True)), 'music': ms}, headers={'Cache-Control': 'no-store'})
 
     async def screen_off(request):
+        if not _local_origin_ok(request):
+            return web.json_response({'ok': False, 'error': '仅限本机界面操作'}, status=403)
         body, err = await _json_dict(request)
         if err is not None:
             return err
         try:
-            value = await client.set_screen_off(**{k: body.get(k) for k in ('enabled', 'minutes')})
+            changes = {k: body[k] for k in ('enabled', 'minutes', 'scheduled', 'start', 'end', 'wake_at_end') if k in body}
+            if not changes:
+                raise ValueError('缺少息屏参数')
+            value = await client.set_screen_off(**changes)
         except (TypeError, ValueError, OverflowError) as e:
             return web.json_response({'ok': False, 'error': str(e)}, status=400)
-        return web.json_response({'ok': True, 'screen_off': value})
+        except OSError:
+            return web.json_response({'ok': False, 'error': '设置未保存，请检查设备存储后重试'}, status=503)
+        result = {'ok': True, 'screen_off': value}
+        if getattr(getattr(client, 'screen', None), 'sync_pending', False) is True:
+            result['pending'] = True
+        return web.json_response(result)
 
     async def screensaver_get(request):
         sv = dict(getattr(client, 'screensaver', None) or {})
@@ -779,14 +824,20 @@ def make_app(client: Client, display_ctl=None):
         body, err = await _json_dict(request)
         if err is not None:
             return err
-        changes = {k: body[k] for k in ('enabled', 'minutes', 'style', 'night_skip') if k in body}
+        changes = {k: body[k] for k in ('enabled', 'minutes', 'style', 'night_skip', 'scheduled', 'start', 'end',
+                                                   'brightness_mode', 'brightness') if k in body}
         if not changes:
             return web.json_response({'ok': False, 'error': '缺少屏保参数'}, status=400)
         try:
             value = await client.set_screensaver(**changes)
         except (TypeError, ValueError, OverflowError) as e:
             return web.json_response({'ok': False, 'error': str(e)}, status=400)
-        return web.json_response({'ok': True, 'screensaver': value})
+        except OSError:
+            return web.json_response({'ok': False, 'error': '设置未保存，请检查设备存储后重试'}, status=503)
+        result = {'ok': True, 'screensaver': value}
+        if getattr(getattr(client, 'screen', None), 'sync_pending', False) is True:
+            result['pending'] = True
+        return web.json_response(result)
 
     async def screensaver_preview(request):
         if not _local_origin_ok(request):
@@ -812,13 +863,19 @@ def make_app(client: Client, display_ctl=None):
     async def screensaver_wake(request):
         if not _local_origin_ok(request):
             return web.json_response({'ok': False, 'error': '仅限本机界面操作'}, status=403)
-        res = await client.wake_screensaver()
+        try:
+            res = await client.wake_screensaver()
+        except OSError as e:
+            return web.json_response({'ok': False, 'error': str(e)}, status=503)
         return web.json_response({'ok': True, **res})
 
     async def screensaver_keep(request):
         if not _local_origin_ok(request):
             return web.json_response({'ok': False, 'error': '仅限本机界面操作'}, status=403)
-        res = await client.keep_screensaver()
+        try:
+            res = await client.keep_screensaver()
+        except OSError as e:
+            return web.json_response({'ok': False, 'error': str(e)}, status=503)
         return web.json_response({'ok': True, **res})
 
     async def screensaver_hold(request):
@@ -831,7 +888,7 @@ def make_app(client: Client, display_ctl=None):
         if not isinstance(raw_hold, bool):
             return web.json_response({'ok': False, 'error': 'hold must be a bool'}, status=400)
         try:
-            res = await client.set_screensaver_hold(raw_hold)
+            res = await client.set_screensaver_hold(raw_hold, str(body.get('why') or '')[:24])
         except ValueError as e:
             return web.json_response({'ok': False, 'error': str(e)}, status=400)
         except OSError as e:
@@ -885,6 +942,61 @@ def make_app(client: Client, display_ctl=None):
         except (TypeError, ValueError, OverflowError):
             return web.json_response({'ok': False, 'error': 'id must be a number'}, status=400)
         return web.json_response({'ok': bool(item), **({} if item else {'error': '这一条已经没有了'})})
+
+    async def alarm_update(request):
+        """改一条闹钟：传了什么改什么，repeat 传空字符串是改成只响一次。"""
+        if not _local_origin_ok(request):
+            return web.json_response({'ok': False, 'error': '仅限本机界面操作'}, status=403)
+        body, err = await _json_dict(request)
+        if err is not None:
+            return err
+        if type(body.get('id')) is not int:
+            return web.json_response({'ok': False, 'error': '参数不对'}, status=400)
+        change = {k: body[k] for k in ('hours', 'minutes', 'seconds', 'time', 'date', 'days_from_today') if body.get(k) not in (None, '')}
+        if 'repeat' in body:
+            rule = str(body.get('repeat') or '').strip()
+            change['repeat'] = {'type': rule, 'days': body.get('weekdays'), 'day': body.get('month_day')} if rule else None
+        change.update({k: str(body[k]) for k in ('label', 'say') if isinstance(body.get(k), str)})
+        if not change:
+            return web.json_response({'ok': False, 'error': '没有说要改什么'}, status=400)
+        try:
+            return web.json_response({'ok': True, 'item': await client.update_alarm(body['id'], **change)})
+        except (ValueError, TypeError, OverflowError) as e:
+            return web.json_response({'ok': False, 'error': str(e)}, status=400)
+
+    async def alarm_skip(request):
+        """主页的吃药提醒：打了勾，这一次不再响（until 之前）；不传 until 是撤销打勾。"""
+        if not _local_origin_ok(request):
+            return web.json_response({'ok': False, 'error': '仅限本机服务操作'}, status=403)
+        body, err = await _json_dict(request)
+        if err is not None:
+            return err
+        raw_id, until = body.get('id'), body.get('until')
+        if type(raw_id) is not int or not (until is None or type(until) in (int, float)):
+            return web.json_response({'ok': False, 'error': '参数不对'}, status=400)
+        try:
+            item = await client.skip_alarm(raw_id, until)
+        except (TypeError, ValueError, OverflowError) as e:
+            return web.json_response({'ok': False, 'error': str(e)}, status=400)
+        return web.json_response({'ok': bool(item), **({} if item else {'error': '这一条已经没有了'})})
+
+    async def alarm_taken(request):
+        """响铃画面上的「已吃」：停下来，并在吃药提醒里打勾。"""
+        if not _local_origin_ok(request):
+            return web.json_response({'ok': False, 'error': '仅限本机界面操作'}, status=403)
+        ids = [i['id'] for i in ((client.ring or {}).get('items') or []) if str(i.get('label') or '').startswith(alarms.MED_PREFIX)]
+        await client.stop_alarm()
+        if not ids:
+            return web.json_response({'ok': False, 'error': '没有正在响的吃药提醒'})
+        from . import bridge
+        try:
+            r = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: bridge._home_json('/api/home/checkins', {'action': 'punch_alarms', 'alarm_ids': ids}))
+        except Exception as e:
+            log.warning('吃药打勾没有记上: %s', type(e).__name__)
+            return web.json_response({'ok': False, 'error': '铃停了，勾没有打上，到吃药提醒里点一下'})
+        done = [str(x)[:40] for x in (r.get('punched') or []) if x][:6] if isinstance(r, dict) else []
+        return web.json_response({'ok': bool(done), 'punched': done, **({} if done else {'error': '没有找到对应的药，到吃药提醒里点一下'})})
 
     async def alarm_snooze(_request):
         found = await client.snooze_alarm()
@@ -958,13 +1070,13 @@ def make_app(client: Client, display_ctl=None):
                 return web.Response(body=_alarms_memo['raw'], content_type='application/json', charset='utf-8', headers=hdrs)
         view = client.alarm_view()
         items = [
-            {k: i[k] for k in ('id', 'kind', 'type', 'label', 'at', 'when', 'in', 'repeat', 'snoozed')
+            {k: i[k] for k in ('id', 'kind', 'type', 'label', 'at', 'when', 'in', 'repeat', 'snoozed', 'time', 'rule')
              if i.get(k) not in (None, '', False)}
-            for i in (view.get('items') or [])[:48]
+            for i in (view.get('items') or [])[:alarms.MAX_ITEMS]   # 一条都不能少：主页拿它核对吃药提醒，少了会重复添加
         ]
         missed = [
             {k: m[k] for k in ('kind', 'label', 'at', 'why', 'noted') if m.get(k) not in (None, '')}
-            for m in (view.get('missed') or [])[:6]
+            for m in (view.get('missed') or [])[:alarms.MAX_MISSED]
         ]
         payload = {
             'ok': True,
@@ -1033,10 +1145,46 @@ def make_app(client: Client, display_ctl=None):
         body, err = await _json_dict(request)
         if err is not None:
             return err
+        if body.get('reconnect') is True:   # [Claude r141] from the mirroring service: it had to cut a Mac off once
+            client.screen.poke('airplay')
+            client.events.publish('toast', {'kind': 'info', 'text': '已换成适合 Mac 的画面，请在 Mac 上再选一次这块屏幕'})
+            return web.json_response({'ok': True}, headers={'Cache-Control': 'no-store'})
         if 'enabled' not in body or not isinstance(body.get('enabled'), bool):
             return web.json_response({'ok': False, 'error': '参数需要布尔值 enabled'}, status=400)
         st = await client.set_airplay(body['enabled'])
         return web.json_response(st, status=200 if st.get('ok') else 502, headers={'Cache-Control': 'no-store'})
+
+    async def remote_input(request):
+        # Only the kiosk's same-origin page can claim a pending physical press.
+        if (request.headers.get('Origin') not in ('http://127.0.0.1:8090', 'http://localhost:8090')
+                or request.headers.get('X-Remote-Input') != '1'):
+            return web.json_response({'ok': False}, status=403)
+        body, err = await _json_dict(request)
+        if err is not None:
+            return err
+        result = await client.remote_mic.screen_reply(body.get('token'), body.get('mode'))
+        return web.json_response(result or {'ok': False}, status=200 if result else 409,
+                                 headers={'Cache-Control': 'no-store'})
+
+    async def remote_mic(request):
+        # Server-to-server only, in addition to the loopback/Host guard.
+        if request.headers.get('X-ThinkSmart-Admin') != 'remote-mic' or any(
+                k in request.headers for k in ('Origin', 'Referer', 'Sec-Fetch-Site')):
+            return web.json_response({'ok': False, 'error': '请从管理后台访问'}, status=403)
+        plugin = client.remote_mic
+        plugin.sync(_plugins.is_plugin_enabled('remote_mic'))
+        if request.method == 'POST':
+            body, err = await _json_dict(request)
+            if err is not None:
+                return err
+            try:
+                result = await plugin.control(body)
+            except (TypeError, ValueError, OSError) as exc:
+                msg = str(exc) if isinstance(exc, ValueError) else '无线麦设置未保存'
+                return web.json_response({'ok': False, 'error': msg}, status=400)
+        else:
+            result = plugin.view()
+        return web.json_response(result, headers={'Cache-Control': 'no-store'})
 
     async def plugins_get(request):
         if request.query.get('lite') == '1':
@@ -1248,6 +1396,9 @@ def make_app(client: Client, display_ctl=None):
     app.router.add_get('/events', events)
     app.router.add_get('/api/alarms', alarms_list)
     app.router.add_post('/api/alarms/create', alarm_create)
+    app.router.add_post('/api/alarms/update', alarm_update)
+    app.router.add_post('/api/alarms/skip', alarm_skip)
+    app.router.add_post('/api/alarms/taken', alarm_taken)
     app.router.add_post('/api/wake', action(lambda: client.wake('button')))
     app.router.add_post('/api/end', action(client.end))
     app.router.add_post('/api/listening/finish', listening_finish)
@@ -1284,6 +1435,9 @@ def make_app(client: Client, display_ctl=None):
     app.router.add_get('/api/airplay', airplay_get)
     app.router.add_post('/api/airplay', airplay_post)
     app.router.add_get('/api/plugins', plugins_get)
+    app.router.add_get('/api/remote-mic', remote_mic)
+    app.router.add_post('/api/remote-input', remote_input)
+    app.router.add_post('/api/remote-mic', remote_mic)
     app.router.add_post('/api/plugins', plugins_post)
     async def muse_status(request):
         data = await muse_api.build_status(client, force_probe=(request.query.get('fresh') == '1'))
@@ -1325,7 +1479,7 @@ def make_app(client: Client, display_ctl=None):
         if not bool(getattr(getattr(client, 'keys', None), 'mic_on', True)):
             if callable(getattr(client, 'mic_off_toast', None)):
                 client.mic_off_toast()
-            return web.json_response({'ok': False, 'error': '麦克风已关，请拨开机身侧面开关后再说话', 'mic_on': False}, status=200, headers={'Cache-Control': 'no-store'})
+            return web.json_response({'ok': False, 'error': '麦克风已关，拨回机身上的麦克风开关再说话', 'mic_on': False}, status=200, headers={'Cache-Control': 'no-store'})
         seq, press_id = (None, None)
         if request.body_exists:
             body, err = await _optional_json_dict(request)
@@ -1434,6 +1588,16 @@ def make_app(client: Client, display_ctl=None):
         )
         return web.json_response(data, status=status, headers={'Cache-Control': 'no-store'})
 
+    async def family_api(request):
+        body, err = await _json_dict(request)
+        if err is not None:
+            return err
+        runtime = getattr(client, '_muse_family', None)
+        if runtime is None:
+            return web.json_response({'ok': False,'error':'家庭助手尚未就绪'},status=503)
+        return await runtime.handle(body, screen=True)
+
+    app.router.add_post('/api/muse/family', family_api)
     app.router.add_get('/api/muse/status', muse_status)
     app.router.add_post('/api/muse/send', muse_send)
     app.router.add_post('/api/muse/replay', muse_replay)

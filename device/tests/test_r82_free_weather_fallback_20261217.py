@@ -14,6 +14,7 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import importlib.util
 import json
 import os
@@ -25,6 +26,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 sys.dont_write_bytecode = True
 
@@ -94,26 +96,22 @@ class _FakeOpenMeteoSession:
                     'location': [{'id': '101010100', 'name': '北京', 'adm1': '北京市', 'adm2': '北京',
                                   'country': '中国', 'tz': 'Asia/Shanghai', 'lat': '39.90', 'lon': '116.40'}],
                 })
-            if '/v7/weather/now' in url:
-                return _FakeResp({
-                    'code': '200',
-                    'now': {'temp': '6', 'feelsLike': '4', 'text': '晴', 'icon': '100', 'humidity': '35',
-                            'windDir': '北风', 'windScale': '2', 'obsTime': '2026-12-17T13:00+08:00'},
-                })
-            if '/v7/weather/3d' in url or '/v7/weather/7d' in url:
-                return _FakeResp({
-                    'code': '200',
-                    'daily': [{'fxDate': f'2026-12-{17 + i:02d}', 'tempMax': '8', 'tempMin': '-2',
-                               'textDay': '晴', 'iconDay': '100', 'textNight': '晴', 'iconNight': '150',
-                               'sunrise': '07:31', 'sunset': '16:52'} for i in range(7)],
-                })
-            if '/v7/weather/24h' in url:
-                return _FakeResp({
-                    'code': '200',
-                    'hourly': [{'fxTime': f'2026-12-17T{(13 + i) % 24:02d}:00+08:00', 'temp': '5',
-                                'icon': '100', 'text': '晴', 'pop': '0', 'windDir': '北风', 'windScale': '2'}
-                               for i in range(24)],
-                })
+            point = {'temperature': {'value': 6}, 'feelsLike': {'value': 4}, 'humidity': 0.35,
+                     'condition': {'text': '晴', 'code': '100'}, 'wind': {'direction': {'degree': 0}, 'scale': 2}}
+            hour = dt.datetime.now(ZoneInfo('Asia/Shanghai')).replace(minute=0, second=0, microsecond=0)
+            start = hour.replace(hour=0)
+            if '/weather/v1/current/' in url:
+                return _FakeResp(dict(point, validTime=hour.isoformat()))
+            if '/weather/v1/daily/' in url:
+                return _FakeResp({'days': [
+                    {'forecastStartTime': (start + dt.timedelta(days=i)).isoformat(), 'temperatureMax': {'value': 8},
+                     'temperatureMin': {'value': -2}, 'daytime': point, 'nighttime': point,
+                     'astro': {'sunrise': (start + dt.timedelta(days=i, hours=7, minutes=31)).isoformat(),
+                               'sunset': (start + dt.timedelta(days=i, hours=16, minutes=52)).isoformat()}}
+                    for i in range(7)]})
+            if '/weather/v1/hourly/' in url:
+                return _FakeResp({'hours': [dict(point, forecastTime=(hour + dt.timedelta(hours=i)).isoformat())
+                                            for i in range(24)]})
             return _FakeResp({'code': '200', 'daily': [], 'alerts': []})
 
         if 'geocoding-api.open-meteo.com/v1/get' in url:
@@ -161,7 +159,7 @@ class _FakeOpenMeteoSession:
             return _FakeResp({
                 'timezone': 'Asia/Shanghai',
                 'current': {
-                    'time': '2026-12-17T13:00',
+                    'time': dt.datetime.now(ZoneInfo('Asia/Shanghai')).isoformat(),
                     'pm2_5': 27.8, 'pm10': 31.1, 'nitrogen_dioxide': 22.0,
                     'ozone': 52.0, 'sulphur_dioxide': 8.6, 'carbon_monoxide': 689.0,
                 },
@@ -170,10 +168,13 @@ class _FakeOpenMeteoSession:
         if 'api.open-meteo.com' in url:
             lat = float(p.get('latitude') or 39.9)
             tz_name = 'America/Toronto' if lat > 42.5 else 'Asia/Shanghai'
+            now = dt.datetime.now(ZoneInfo(tz_name))
+            start = now.replace(minute=0, second=0, microsecond=0)
+            dates = [(now.date() + dt.timedelta(days=i)).isoformat() for i in range(7)]
             return _FakeResp({
                 'timezone': tz_name,
                 'current': {
-                    'time': '2026-12-17T13:15',
+                    'time': now.isoformat(),
                     'temperature_2m': 1.2,
                     'relative_humidity_2m': 34,
                     'apparent_temperature': -4.7,
@@ -188,7 +189,7 @@ class _FakeOpenMeteoSession:
                     'visibility': 18680.0,
                 },
                 'hourly': {
-                    'time': [f'2026-12-{17 + (13 + i) // 24:02d}T{(13 + i) % 24:02d}:00' for i in range(24)],
+                    'time': [(start + dt.timedelta(hours=i)).isoformat() for i in range(24)],
                     'temperature_2m': [1.0 + (i % 5) for i in range(24)],
                     'weather_code': [0 if i < 12 else 2 for i in range(24)],
                     'precipitation_probability': [5 if i < 18 else 35 for i in range(24)],
@@ -197,12 +198,12 @@ class _FakeOpenMeteoSession:
                     'is_day': [1 if 7 <= (13 + i) % 24 < 17 else 0 for i in range(24)],
                 },
                 'daily': {
-                    'time': [f'2026-12-{17 + i:02d}' for i in range(7)],
+                    'time': dates,
                     'weather_code': [0, 51, 61, 3, 71, 2, 0],
                     'temperature_2m_max': [4.2, 5.1, 3.0, 2.5, -1.0, 1.5, 4.0],
                     'temperature_2m_min': [-6.4, -5.2, -4.0, -7.0, -9.2, -6.0, -5.5],
-                    'sunrise': [f'2026-12-{17 + i:02d}T07:31' for i in range(7)],
-                    'sunset': [f'2026-12-{17 + i:02d}T16:52' for i in range(7)],
+                    'sunrise': [d + 'T07:31' for d in dates],
+                    'sunset': [d + 'T16:52' for d in dates],
                     'uv_index_max': [2.4, 2.0, 1.2, 1.5, 1.0, 2.2, 2.8],
                     'precipitation_sum': [0.0, 0.1, 4.5, 0.0, 3.2, 0.0, 0.0],
                     'wind_speed_10m_max': [18.0 for _ in range(7)],
@@ -226,7 +227,8 @@ class FreeWeatherFallbackTests(unittest.TestCase):
         self.assertIn("d.source === 'open_meteo_fallback'", home_html)
         self.assertIn('免 Key 天气 · Open-Meteo', home_html)
         self.assertIn('max-width: 600px; overflow-x: auto', home_html)
-        self.assertIn('if (wpOpen()) loadWeatherDetail(true, wpCurCity);', home_html)
+        self.assertIn('if (wpOpen()) loadWeatherDetail(false, wpCurCity);', home_html)
+        self.assertIn("$('wpRef').onclick = () => loadWeatherDetail(true, wpCurCity);", home_html)
         self.assertIn('空气质量数据暂不可用，稍后自动重试', home_html)
 
         v2_js = V2_JS.read_text(encoding='utf-8')
@@ -239,19 +241,19 @@ class FreeWeatherFallbackTests(unittest.TestCase):
 
         adm_py = ADMIN_PY.read_text(encoding='utf-8')
         self.assertIn("'free_fallback': True", adm_py)
-        self.assertIn('免 Key 天气可用（大屏与语音通用', adm_py)
+        self.assertIn('免 Key 天气可用', adm_py)
         self.assertIn('/api/home/weather/invalidate', adm_py)
 
         adm_html = ADMIN_HTML.read_text(encoding='utf-8')
-        self.assertIn('大屏与语音免 Key 就绪', adm_html)
-        self.assertIn('和风主用 · 免 Key 兜底', adm_html)
+        self.assertIn('正在用免费天气', adm_html)
+        self.assertIn('正在用和风', adm_html)
         rm_blk = adm_html[adm_html.index("$('qwExtraChips').addEventListener('click'"):adm_html.index('function addExtraCity()')]
-        self.assertIn("setCfgDirty('apis', true)", rm_blk)
+        self.assertIn("touchCfg($('qwExtraChips'))", rm_blk)
 
         if GET_WEATHER_PY.is_file():
             gw_src = GET_WEATHER_PY.read_text(encoding='utf-8')
             self.assertIn('if w_sc == "0" or w_dir == "无风":', gw_src)
-            self.assertIn('hts <= now_ts - 3600', gw_src)
+            self.assertIn('hts <= now_ts - step * 3600', gw_src)
 
         node_bin = shutil.which('node')
         if node_bin:
@@ -437,7 +439,9 @@ class FreeWeatherFallbackTests(unittest.TestCase):
                     mock.patch.object(hm, 'qweather_jwt_fast', return_value=False),
                 ):
                     hm._HOME_CFG_MEMO['checked_mono'] = 0.0
-                    app = hm.make_app(inbox=hm.Inbox(td_p / 'messages.json'))
+                    test_weather = hm.Weather()
+                    with mock.patch.object(hm, 'Weather', return_value=test_weather):
+                        app = hm.make_app(inbox=hm.Inbox(td_p / 'messages.json'))
                     sess_cfg = _FakeOpenMeteoSession()
                     orig_box = {}
 
@@ -453,6 +457,21 @@ class FreeWeatherFallbackTests(unittest.TestCase):
                     app.on_cleanup.insert(0, _restore_sess)
                     hdrs = {'Host': '127.0.0.1:8095'}
                     async with TestClient(TestServer(app)) as cli:
+                        endpoint = '/api/home/weather/free-test'
+                        probe = {'city': '杭州'}
+                        self.assertEqual((await cli.post(endpoint, json=probe, headers=hdrs)).status, 403)
+                        internal = {**hdrs, 'X-TS-Internal': '1'}
+                        web_origin = {**internal, 'Origin': 'http://127.0.0.1:8095'}
+                        self.assertEqual((await cli.post(endpoint, json=probe, headers=web_origin)).status, 403)
+                        self.assertEqual((await cli.post(endpoint, json={'city': ''}, headers=internal)).status, 400)
+                        previous = cfg_p.read_bytes()
+                        first = await (await cli.post(endpoint, json=probe, headers=internal)).json()
+                        self.assertEqual(first['source'], 'open_meteo')
+                        self.assertFalse(first['cached'])
+                        again = await (await cli.post(endpoint, json=probe, headers=internal)).json()
+                        self.assertTrue(again['cached'])
+                        self.assertEqual(cfg_p.read_bytes(), previous)
+                        self.assertFalse(any('qweather' in u for u, _ in sess_cfg.calls))
                         r1 = await cli.post('/api/home/config', json={'city': '杭州'}, headers=hdrs)
                         self.assertEqual(r1.status, 200, await r1.text())
                         j1 = await r1.json()
@@ -467,6 +486,23 @@ class FreeWeatherFallbackTests(unittest.TestCase):
                         # Unknown city still cleanly rejected with 400
                         r3 = await cli.post('/api/home/config', json={'city': '火星不存在城'}, headers=hdrs)
                         self.assertEqual(r3.status, 400)
+                        # Admin changing just the tabs must not evict the current weather.
+                        detail = '/api/home/weather/detail'
+                        before = await (await cli.get(detail, headers=hdrs)).json()
+                        self.assertTrue(before['ok'])
+                        n_calls = len(sess_cfg.calls)
+                        seq = test_weather.detail_seq
+                        current_cfg = json.loads(cfg_p.read_text())
+                        current_cfg['extra_cities'] = ['上海', '北京']
+                        cfg_p.write_text(json.dumps(current_cfg))
+                        changed = await cli.post('/api/home/weather/invalidate', json={},
+                                                 headers={**hdrs, 'X-TS-Weather-Change': 'cities'})
+                        self.assertEqual(changed.status, 200)
+                        after = await (await cli.get(detail, headers=hdrs)).json()
+                        self.assertEqual(after['cities'], ['多伦多', '上海', '北京'])
+                        self.assertEqual(before['updated'], after['updated'])
+                        self.assertEqual(len(sess_cfg.calls), n_calls)
+                        self.assertEqual(test_weather.detail_seq, seq)
                         # Invalidate endpoint + weather_sig in /api/home/state
                         ri = await cli.post('/api/home/weather/invalidate', json={}, headers=hdrs)
                         self.assertEqual(ri.status, 200)

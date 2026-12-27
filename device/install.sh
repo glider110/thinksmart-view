@@ -90,6 +90,7 @@ py_files = [
     root / "system/sbin/thinksmart-ota-ctl",
     root / "system/sbin/thinksmart-net-ctl",
     root / "system/sbin/thinksmart-oom-protect",
+    root / "system/sbin/thinksmart-ssh-guard",
     root / "system/sbin/thinksmart-update",
     root / "system/sbin/thinksmart-muse-ctl",
     root / "system/sbin/thinksmart-muse-run",
@@ -154,8 +155,8 @@ install -d -m 0755 \
 RUNTIME_DIR="$SCRIPT_DIR/runtime"
 if [ -d "$RUNTIME_DIR" ]; then
   MISSING_APT=()
-  for pkg in python3-venv nftables python3-dbus python3-gi python3-cryptography uxplay gstreamer1.0-gl gstreamer1.0-plugins-bad python3-qrcode qrencode libheif1 libheif-plugin-libde265; do
-    if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+  for pkg in python3-venv nftables python3-dbus python3-gi python3-cryptography avahi-daemon uxplay gstreamer1.0-gl gstreamer1.0-plugins-bad python3-qrcode qrencode libheif1 libheif-plugin-libde265; do
+    if [ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null || true)" != installed ]; then
       MISSING_APT+=("$pkg")
     fi
   done
@@ -243,7 +244,7 @@ else
   )
   MISSING_ONLINE=()
   for pkg in "${ONLINE_APT[@]}"; do
-    if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+    if [ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null || true)" != installed ]; then
       MISSING_ONLINE+=("$pkg")
     fi
   done
@@ -284,6 +285,8 @@ if [ "$(uname -m)" = "aarch64" ] && [ -f "$PREBUILT_DIR/SHA256SUMS" ]; then
     install -D -m 0755 "$PREBUILT_DIR/s5kc505a_cam_helper" /usr/local/bin/s5kc505a_cam_helper
     install -D -m 0755 "$PREBUILT_DIR/uxplay" /usr/local/bin/uxplay
     install -D -m 0755 "$PREBUILT_DIR/libuxplay_autorotate.so" /usr/local/lib/libuxplay_autorotate.so
+    install -D -m 0755 "$PREBUILT_DIR/libweston_frametime.so" /usr/local/lib/libweston_frametime.so
+    install -D -m 0755 "$PREBUILT_DIR/libthinksmart_spectrum.so" /usr/local/lib/libthinksmart_spectrum.so
     if [ -d /usr/lib/aarch64-linux-gnu/spa-0.2/bluez5 ]; then
       install -D -m 0644 "$PREBUILT_DIR/libspa-codec-bluez5-aac.so" \
         /usr/lib/aarch64-linux-gnu/spa-0.2/bluez5/libspa-codec-bluez5-aac.so
@@ -422,13 +425,14 @@ for fn in thinksmart-kiosk.py thinksmart-kiosk-app thinksmart-kiosk-session kios
   install -m 0755 "$SCRIPT_DIR/kiosk/$fn" "/usr/local/bin/$fn"
 done
 install -m 0644 "$SCRIPT_DIR/kiosk/thinksmart_display.py" /usr/local/bin/thinksmart_display.py
+install -m 0644 "$SCRIPT_DIR/kiosk/thinksmart_spectrum.py" /usr/local/bin/thinksmart_spectrum.py
 cp -a "$SCRIPT_DIR/kiosk/web/." /usr/local/share/thinksmart-kiosk/
 
 for f in "$SCRIPT_DIR"/system/bin/*; do
   [ -f "$f" ] || continue
   bn="$(basename "$f")"
   case "$bn" in
-    thinksmart_http.py|thinksmart_plugins.py|thinksmart_themes.py|thinksmart_photos.py|thinksmart_ota.py|thinksmart_deps.py|thinksmart_tz.py|thinksmart_muse_policy.py|thinksmart_muse_ops.py|thinksmart_subsonic.py|thinksmart_fnmusic.py|thinksmart_smb_music.py|thinksmart_smb_vendor.zip|thinksmart_wakeword.py|thinksmart_wakeword_pinyin.txt|thinksmart_study_local.py)
+    thinksmart_http.py|thinksmart_plugins.py|thinksmart_themes.py|thinksmart_photos.py|thinksmart_ota.py|thinksmart_deps.py|thinksmart_tz.py|thinksmart_muse_policy.py|thinksmart_muse_ops.py|thinksmart_muse_storage.py|thinksmart_muse_family.py|thinksmart_muse_library.py|thinksmart_muse_inbox.py|thinksmart_pdf_vendor.zip|thinksmart_subsonic.py|thinksmart_fnmusic.py|thinksmart_smb_music.py|thinksmart_smb_vendor.zip|thinksmart_wakeword.py|thinksmart_wakeword_pinyin.txt|thinksmart_study_local.py|thinksmart_chat.py|thinksmart_kuma.py|thinksmart_market.py)
       install -m 0644 "$f" "/usr/local/bin/$bn"
       ;;
     *)
@@ -519,6 +523,8 @@ if [ -f /home/ubuntu/.config/systemd/user/tas5782m-preinit.service ]; then
 fi
 for u in idle-blanker.service vcnl4200-proximity-daemon.service; do
   if [ -f "/etc/systemd/user/$u" ]; then
+    # The stock image brings an old copy in the user's own folder, and that one would win over ours
+    rm -f "/home/ubuntu/.config/systemd/user/$u"
     ln -sfn "/etc/systemd/user/$u" "/home/ubuntu/.config/systemd/user/default.target.wants/$u"
   fi
 done
@@ -546,6 +552,8 @@ if [ -z "$HW_MODEL" ]; then
     HW_MODEL="cd-18781y"
   fi
 fi
+# 10 寸屏的存储芯片只有 4 GB，测试文件不留在设备上
+[ "$HW_MODEL" = "sd-x501f" ] && rm -f /opt/thinksmart-addons/test_*.py
 HW_DIR="$SCRIPT_DIR/hardware/$HW_MODEL"
 if [ -d "$HW_DIR" ]; then
   echo "[INFO] 应用机型硬件覆盖层: $HW_MODEL ($HW_DIR)"
@@ -594,7 +602,7 @@ if [ -d "$HW_DIR" ]; then
       [ -f "$f" ] || continue
       bn="$(basename "$f")"
       case "$bn" in
-        thinksmart_http.py|thinksmart_plugins.py|thinksmart_themes.py|thinksmart_photos.py|thinksmart_ota.py|thinksmart_deps.py|thinksmart_tz.py|thinksmart_muse_policy.py|thinksmart_muse_ops.py|thinksmart_subsonic.py|thinksmart_fnmusic.py|thinksmart_smb_music.py|thinksmart_smb_vendor.zip|thinksmart_wakeword.py|thinksmart_wakeword_pinyin.txt|thinksmart_study_local.py)
+        thinksmart_http.py|thinksmart_plugins.py|thinksmart_themes.py|thinksmart_photos.py|thinksmart_ota.py|thinksmart_deps.py|thinksmart_tz.py|thinksmart_muse_policy.py|thinksmart_muse_ops.py|thinksmart_muse_storage.py|thinksmart_muse_family.py|thinksmart_muse_library.py|thinksmart_muse_inbox.py|thinksmart_pdf_vendor.zip|thinksmart_subsonic.py|thinksmart_fnmusic.py|thinksmart_smb_music.py|thinksmart_smb_vendor.zip|thinksmart_wakeword.py|thinksmart_wakeword_pinyin.txt|thinksmart_study_local.py|thinksmart_chat.py|thinksmart_kuma.py|thinksmart_market.py)
           install -m 0644 "$f" "/usr/local/bin/$bn"
           ;;
         *)
@@ -663,7 +671,8 @@ if [ -n "$RESTORE_ARCHIVE" ]; then
     /home/ubuntu/xiaozhi-hub-server/main/xiaozhi-server/data
 fi
 if [ -f /home/ubuntu/.config/thinksmart-client/config.json ] && [ -f /home/ubuntu/.config/systemd/user/thinksmart-airplay.service ]; then
-  AP_PREF="$(python3 -B -c 'import json; d=json.load(open("/home/ubuntu/.config/thinksmart-client/config.json")); v=d.get("airplay") if isinstance(d,dict) else None; print("true" if v is True else ("false" if v is False else ""))' 2>/dev/null || true)"
+  # 2026-12-19 Claude：只有新开关写下的关闭（带 airplay_pref_v=2）才在装机时关掉 AirPlay；旧版本留下的 false 不作数，交给客户端启动时迁移
+  AP_PREF="$(python3 -B -c 'import json; d=json.load(open("/home/ubuntu/.config/thinksmart-client/config.json")); d=d if isinstance(d,dict) else {}; v=d.get("airplay"); print("true" if v is True else ("false" if (v is False and d.get("airplay_pref_v")==2) else ""))' 2>/dev/null || true)"
   if [ "$AP_PREF" = "false" ]; then
     rm -f /home/ubuntu/.config/systemd/user/default.target.wants/thinksmart-airplay.service
   elif [ "$AP_PREF" = "true" ]; then
@@ -730,6 +739,10 @@ systemctl enable \
   thinksmart-muse-storage.service thinksmart-client.service thinksmart-admin.socket thinksmart-tutor.socket \
   thinksmart-admin-secret.service thinksmart-storage-maint.socket thinksmart-plugin-ctl.socket thinksmart-ota-ctl.socket thinksmart-muse-ctl.socket \
   thinksmart-storage-maint.timer thinksmart-oom-protect.service thinksmart-oom-protect.timer 2>/dev/null || true
+# 10.1 寸 SD-X501F 专属（硬件覆盖层）：喇叭路由 QUAT_MI2S + TAS5805M 功放守护；8 寸没有这个文件，自动跳过
+if [ -f /etc/systemd/system/tas5805m-guard.timer ]; then
+  systemctl enable --now tas5805m-guard.timer 2>/dev/null || true
+fi
 systemctl disable thinksmart-admin.service thinksmart-tutor.service 2>/dev/null || true
 systemctl start thinksmart-muse-storage.service thinksmart-admin.socket thinksmart-tutor.socket thinksmart-admin-secret.service thinksmart-storage-maint.socket thinksmart-plugin-ctl.socket thinksmart-ota-ctl.socket thinksmart-muse-ctl.socket thinksmart-storage-maint.timer thinksmart-oom-protect.service thinksmart-oom-protect.timer 2>/dev/null || true
 
@@ -796,5 +809,5 @@ if [ -f /etc/thinksmart-plugins.json ] && [ -x /usr/local/sbin/thinksmart-plugin
 fi
 
 echo "[DONE] ThinkSmart View 安装完成。如首次部署底层音频/摄像头配置，请重启一次设备 (sudo reboot)。"
-echo "[INFO] 如需启用 Meta Muse 联动：请在管理后台「设置 → 功能插件」启用后，在「Muse 云电脑」点击「一键安装 Muse SDK」（或执行 sudo /usr/local/sbin/thinksmart-muse-ctl install-sdk）。"
+echo "[INFO] 如需启用 Meta Muse 联动：请在网页后台「设置 → 功能开关」里打开「Muse 云电脑」，再到「设置 → 系统更新」的「组件」里点「安装」（或执行 sudo /usr/local/sbin/thinksmart-muse-ctl install-sdk）。"
 /usr/local/bin/diagnose-wake.sh || true

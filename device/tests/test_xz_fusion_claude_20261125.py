@@ -82,8 +82,9 @@ class BasePageTests(unittest.TestCase):
                   'displaySleepLinkCard', 'alarmShortcutCard', 'netMonitorCard', 'sleepVolRange', 'sleepShortcutCard'):
             self.assertNotIn(f'id="{i}"', self.html)
         self.assertIn('window.__tsOpenHomeAlarms()', self.js)
-        for k in ('wake_words', 'kws_threshold', 'kws_gain_db', 'kws_score', 'kws_paths', 'wake_verify', 'wake_sound', 'follow_up_seconds', 'asr_engine', 'silence_ms',
-                  'vad_threshold', 'no_voice_close_sec', 'tts_engine', 'edge_voice', 'edge_rate', 'edge_pitch', 'edge_volume', 'openai_speed', 'history', 'max_messages',
+        # r106: no_voice_close_sec is gone from the page, it changed nothing (the talk is kept anyway)
+        for k in ('wake_words', 'kws_threshold', 'kws_gain_db', 'kws_score', 'kws_paths', 'wake_local_verify', 'wake_verify', 'wake_sound', 'follow_up_seconds', 'asr_engine', 'silence_ms',
+                  'vad_threshold', 'tts_engine', 'edge_voice', 'edge_rate', 'edge_pitch', 'edge_volume', 'openai_speed', 'history', 'max_messages',
                   'summary', 'call_names', 'quality_level', 'play_mode', 'radio_audio_mode', 'max_cache_mb', 'extra_cities', 'interval',
                   'burst_frames', 'burst_gap', 'cooldown', 'min_gap', 'auto_off_hours'):
             self.assertIn(f"'{k}'" if f"'{k}'" in self.set else k, self.set, k)
@@ -138,7 +139,9 @@ class CapsuleTests(unittest.TestCase):
         self.assertEqual(fn.count('.test(q'), 1)
 
     def test_opaque_surfaces_and_class_names(self):
-        css = self.js[self.js.index('2026-11-25 Claude：灵动胶囊'):self.js.index('  `;\n  document.head.appendChild(style);')]
+        a = self.js.index('2026-11-25 Claude：灵动胶囊')
+        css = self.js[a:self.js.index('\n  `;\n', a)]
+        self.assertIn('  document.head.appendChild(style);', self.js[a + len(css):][:400])
         self.assertNotIn('backdrop', css)
         self.assertEqual(re.findall(r'\d+\.\d+px', css), [])
         self.assertLessEqual(set(re.findall(r'font-weight:(\w+)', css)), {'400', '700'})
@@ -163,17 +166,18 @@ class CapsuleTests(unittest.TestCase):
 
 
 class HomeDockTests(unittest.TestCase):
-    def test_dock_is_one_row_of_seven(self):
+    def test_dock_is_one_row_with_photo_frame(self):
         d = json.loads(APPS.read_text('utf-8'))
-        self.assertEqual(len(d['apps']), 11)
+        self.assertEqual(len(d['apps']), 13)      # 12-23 多了「金融行情」
         by = {a['id']: a for a in d['apps']}
         self.assertTrue(by['brightness'].get('hidden'))
         self.assertFalse(by['settings'].get('hidden', False))
         shown = [a['id'] for a in sorted(d['apps'], key=lambda a: a.get('order', 0)) if not a.get('hidden')]
         self.assertGreater(shown.index('settings'), shown.index('tutor'))
         h = HOME_HTML.read_text('utf-8')
-        self.assertEqual(shown, ['xiaozhi', 'muse', 'music', 'focus', 'tools', 'messages', 'server', 'tutor', 'settings'])
-        self.assertIn("main.length >= 6 && main.length <= 9", h)
+        self.assertEqual(shown, ['xiaozhi', 'muse', 'music', 'photos', 'focus', 'tools', 'messages', 'server', 'market', 'tutor', 'settings'])
+        self.assertIn("const oneRow = !quick.length && main.length >= 1;", h)
+        self.assertIn("const dock10 = !quick.length && main.length >= 10;", h)
         self.assertIn('#dock.dock-row { grid-template-columns: none; grid-auto-flow: column;', h)
         self.assertIn('<body class="dock-one">', h)
 

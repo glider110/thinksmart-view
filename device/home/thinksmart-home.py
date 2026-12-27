@@ -33,10 +33,12 @@ import base64
 import collections
 import concurrent.futures
 import contextlib
+import contextvars
 import datetime as dt
 import fcntl
 import functools
 import gzip
+from email.utils import parsedate_to_datetime
 import hashlib
 import html
 import json
@@ -204,11 +206,13 @@ MAX_VOICE_MP3 = 384 * 1024
 MAX_VOICE_SEC = 60.0
 # 2026-11-12 (Claude): who a message is from (or, for a reminder, who it is for), the screen's quick replies,
 # voice transcripts, timed reminders
-FAMILY = ('爸爸', '妈妈', '萌萌', '朵朵')
+# 没有自己改过名单时的默认称呼。每台屏幕自己的名单在「家庭成员」里改，存在 message_family.json（r114：
+# 真实的名字只放在那里，不写进代码）；顺序是爸爸、妈妈、老大、老二，小麦和 Muse 听到「大宝」「二宝」时照这个顺序认人
+FAMILY = ('爸爸', '妈妈', '姐姐', '弟弟')
 QUICK_DEFAULT = ('👌 收到啦', '📚 正在学习', '🍚 马上来', '📞 有空打给我', '🍽️ 吃过饭了', '✍️ 作业写完了', '😴 准备睡觉了')
 MAX_QUICK, MAX_QUICK_CHARS = 8, 14
 MAX_TRANSCRIPT = 400
-REMIND_AHEAD_MAX = 8 * 86400
+REMIND_AHEAD_MAX = 366 * 86400   # 2026-12-23: was 8 days; 「下个月 3 号提醒我」 was refused
 CALL_FLAG = Path('/run/user/1000/intercom-call-active')
 MIRROR_FLAG = Path('/run/user/1000/uxplay-mirroring-active')
 AUDIO_MIRROR_FLAG = Path('/run/user/1000/uxplay-audio-active')
@@ -224,14 +228,36 @@ def _read_boot_id() -> str:
         return Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()[:64]
     return ''
 WEATHER_TTL = 900
+# Each device owns its local request ledger, including retries and city searches.
+QW_DAILY_LIMIT = 700
+QW_RAIN_TTL = 600
+QW_PREVIEW_TTL = 3600
+QW_GEO_REUSE = 7 * 86400  # confirmed locations on restart only
+_QW_HOME = contextvars.ContextVar('qw_home', default=False)
+_QW_MANUAL = contextvars.ContextVar('qw_manual', default=False)
+_QW_COMPONENTS = {
+    'forecast:current': (WEATHER_TTL, 'now'),
+    'forecast:daily3': (10800, 'daily'),
+    'forecast:daily7': (10800, 'daily'),
+    'forecast:hourly': (3600, 'hourly'),
+    '/v7/indices/1d': (21600, 'daily'),
+    '/geo/v2/city/lookup': (0, 'location'),  # successes already live in locs / locs_by_id
+}
 WEATHER_RETRY = 30             # a failed refresh (e.g. network still settling after boot) retries soon
 WEATHER_H24_RETRY = 300        # 2026-12-03 Claude: a detail saved without the 24h list is refreshed after 5 min, not 15
-WEATHER_FALLBACK_TTL = 300     # when QWeather is configured but transiently fell back to Open-Meteo, retry QWeather sooner
+WEATHER_FALLBACK_TTL = 300     # try the configured source again sooner after a fallback
 QW_HOST_RE = re.compile(r'^(?:[a-z0-9-]+\.)*(?:qweatherapi\.com|qweather\.com)$')
 OM_GEO_URL = os.environ.get('HOME_OPEN_METEO_GEO_URL', 'https://geocoding-api.open-meteo.com/v1/search')
 OM_GEO_GET_URL = os.environ.get('HOME_OPEN_METEO_GEO_GET_URL', 'https://geocoding-api.open-meteo.com/v1/get')
 OM_FORECAST_URL = os.environ.get('HOME_OPEN_METEO_FORECAST_URL', 'https://api.open-meteo.com/v1/forecast')
 OM_AIR_URL = os.environ.get('HOME_OPEN_METEO_AIR_URL', 'https://air-quality-api.open-meteo.com/v1/air-quality')
+MET_FORECAST_URL = 'https://api.met.no/weatherapi/locationforecast/2.0/compact'
+CIVIL_FORECAST_URL = 'https://www.7timer.info/bin/api.pl'
+WEATHER_AGENT = 'ThinkSmart-View/1.0 (+https://github.com/fubin0478/thinksmart-view)'
+QW_PRIMARY_TIMEOUT = 4.0
+QW_OPTIONAL_TIMEOUT = 2.5
+FREE_FORECAST_TIMEOUT = 4.0
+FREE_AIR_TIMEOUT = 3.0
 _OM_CLASH_PROXY = os.environ.get('HOME_CLASH_PROXY', 'http://127.0.0.1:7890').strip()
 _OM_PROXY_CACHE = {'at': -1e9, 'url': None}
 
@@ -261,6 +287,22 @@ def _om_local_proxy(target_url: str) -> str | None:
     _OM_PROXY_CACHE['at'] = now_m
     _OM_PROXY_CACHE['url'] = found
     return found
+
+
+async def _om_local_proxy_async(target_url: str) -> str | None:
+    """Non-blocking wrapper for _om_local_proxy so event loop is never stalled by Clash socket probe."""
+    if not _OM_CLASH_PROXY:
+        return None
+    now_m = time.monotonic()
+    if now_m - _OM_PROXY_CACHE['at'] < 5.0:
+        try:
+            host = (urllib.parse.urlsplit(target_url).hostname or '').lower()
+        except ValueError:
+            return None
+        if not host or host in ('127.0.0.1', 'localhost', '::1') or host.startswith('127.'):
+            return None
+        return _OM_PROXY_CACHE['url']
+    return await asyncio.get_running_loop().run_in_executor(_IO_POOL, _om_local_proxy, target_url)
 
 
 def _qw_jwt_configured() -> bool:
@@ -352,6 +394,35 @@ def _state_file_lock(path: Path):
             finally:
                 os.close(fd)
     return _cm()
+
+
+def _set_aside_bad(path):
+    """读不懂的数据文件改名成 .bad 留着：不然下一次保存就把家里的留言、提醒、课程表换成空的了。"""
+    path = Path(path)
+    with contextlib.suppress(OSError):
+        if path.is_file() and not path.is_symlink():
+            os.replace(path, path.with_name(path.name + '.bad'))
+            LOG.error('%s is unreadable, starting empty (kept as %s.bad)', path.name, path.name)
+
+
+def _stored_json(path, max_bytes, kind):
+    """One of our own data files, its JSON being a `kind` (dict or list); None when there is none (yet),
+    or when it is damaged: then it is kept as .bad. A read error is tried again first."""
+    for attempt in range(3):
+        try:
+            raw = json.loads(_read_regular_bytes(path, max_bytes, private=True).decode('utf-8'))
+            if isinstance(raw, kind):
+                return raw
+            break
+        except FileNotFoundError:
+            return None
+        except OSError:
+            if attempt < 2:
+                time.sleep(0.05)
+        except (ValueError, RecursionError):
+            break
+    _set_aside_bad(path)
+    return None
 
 
 def _write_private_json(path, obj):
@@ -462,7 +533,7 @@ def load_config():
                     for item in raw['extra_cities'][:8]:
                         if isinstance(item, str):
                             s = item.strip()
-                            if 0 < len(s) <= _CITY_NAME_MAX and s not in extras:
+                            if 0 < len(s) <= _CITY_NAME_MAX and s != cfg['city'] and s not in extras:
                                 extras.append(s)
                     cfg['extra_cities'] = extras
                 cfg['city_ids'] = _clean_city_ids(raw.get('city_ids'), [cfg['city']] + cfg['extra_cities'])
@@ -605,6 +676,11 @@ def _wav_pieces(wav16k: bytes, max_sec=20.0):
     return pieces
 
 
+def _series(m):
+    """What makes two reminders the same one: words, who for, and how it repeats."""
+    return (m.get('text'), m.get('who') or '', m.get('repeat') or '', tuple(m.get('days') or ()))
+
+
 def _trim_items(items):
     """The latest MAX_MSGS messages, plus the reminders still to come (up to MAX_PENDING), in their order."""
     pend = [m for m in items if m.get('due') and not m.get('fired')]
@@ -638,8 +714,19 @@ def parse_days(v):
     return sorted(out)
 
 
+def _month_day(v):
+    """[15] from 15 / [15] / '15' / '15号' / '每月15号': the day of a monthly reminder ([] if there is none)."""
+    if isinstance(v, (list, tuple)):
+        v = v[0] if len(v) == 1 else None
+    if isinstance(v, str):
+        m = re.fullmatch(r'(?:每个?月)?\s*(\d{1,2}|[一二三四五六七八九十廿卅初]{1,3})\s*[号日]?', v.strip())
+        v = _parse_cn_num(m.group(1)) if m else None
+    return [v] if type(v) is int and 1 <= v <= 31 else []
+
+
 def parse_repeat(repeat, days=None):
-    """('daily' | 'workdays' | 'weekly', [weekdays]) or (None, None) for a one-off reminder."""
+    """('daily' | 'workdays' | 'weekly', [weekdays] | 'monthly', [day of the month]) or (None, None) for a
+    one-off reminder."""
     r = str(repeat or '').strip().lower().replace('至', '到')
     norm = r[2:].strip() if r.startswith('每个') else (r[1:].strip() if r.startswith('每') else r)
     if r in ('daily', 'everyday', 'every_day', '每天', '天天', '每日'):
@@ -648,6 +735,8 @@ def parse_repeat(repeat, days=None):
         return 'workdays', None
     if r in ('weekly', 'every_week', '每周', '每星期', '每礼拜'):
         return 'weekly', parse_days(days)
+    if r in ('monthly', 'every_month', '每月', '每个月'):
+        return 'monthly', _month_day(days)
     return None, None
 
 
@@ -672,6 +761,8 @@ def _is_workday(d):
 
 def _repeat_hits(d, repeat, days):
     wd = d.isoweekday()
+    if repeat == 'monthly':   # a month without that day (the 31st, 29 February): its last day
+        return bool(days) and d.day == min(days[0], _pycal.monthrange(d.year, d.month)[1])
     return repeat == 'daily' or (repeat == 'workdays' and _is_workday(d)) or (repeat == 'weekly' and wd in (days or ()))
 
 
@@ -681,7 +772,7 @@ def remind_next(due, repeat, days=None):
     tz = _local_tz()
     d0 = dt.datetime.fromtimestamp(due, tz)
     base_date = d0.date()
-    for i in range(1, 32):
+    for i in range(1, 35):
         nd = base_date + dt.timedelta(days=i)
         n = _make_local_dt(nd, d0.hour, d0.minute, tz, d0.second, d0.microsecond)
         if _repeat_hits(n, repeat, days):
@@ -731,15 +822,18 @@ def reminder_due_after_switch(m, now, tz):
 
 def due_from_clock(day, clock, repeating, now=None):
     """The phone's 「今天/明天/后天 + 几点」 on the device's clock (the phone may be in another time zone):
-    epoch seconds, or None. A repeating one whose time has passed today starts tomorrow (as the page did)."""
+    epoch seconds, or None. A repeating one whose time has passed today starts tomorrow (as the page did);
+    a monthly one starts on the picked date, or a month later if that has passed."""
     m = re.fullmatch(r'([01]?\d|2[0-3]):([0-5]\d)', clock) if isinstance(clock, str) else None
-    if not m or type(day) is not int or not 0 <= day <= 7:
+    if not m or type(day) is not int or not 0 <= day <= 366:
         return None
     now = time.time() if now is None else now
     tz = _local_tz()
-    base = dt.datetime.fromtimestamp(now, tz).date() + dt.timedelta(days=0 if repeating else day)
+    base = dt.datetime.fromtimestamp(now, tz).date() + dt.timedelta(days=0 if repeating and repeating != 'monthly' else day)
     t = _make_local_dt(base, int(m.group(1)), int(m.group(2)), tz).timestamp()
     if repeating and t < now + 60:
+        if repeating == 'monthly':
+            return remind_next(t, 'monthly', [base.day])
         t = _make_local_dt(base + dt.timedelta(days=1), int(m.group(1)), int(m.group(2)), tz).timestamp()
     return t
 
@@ -752,6 +846,8 @@ def repeat_label(m):
         return '工作日'
     if r == 'weekly':
         return '每周' + ''.join(WEEKDAY_CN[d - 1] for d in (m.get('days') or []) if type(d) is int and 1 <= d <= 7)
+    if r == 'monthly' and m.get('days'):
+        return f"每月{m['days'][0]}号"
     return ''
 
 
@@ -790,8 +886,8 @@ def remind_due(at=None, day=None, time_s=None, in_minutes=None, now=None, repeat
             target = _make_local_dt(tdate + dt.timedelta(days=1), h, mi, tz)
     elif d in ('tomorrow', '明天', '明早', '明晚'):
         target = _make_local_dt(base.date() + dt.timedelta(days=1), h, mi, tz)
-    elif d in ('后天',):
-        target = _make_local_dt(base.date() + dt.timedelta(days=2), h, mi, tz)
+    elif d in ('后天', '大后天'):
+        target = _make_local_dt(base.date() + dt.timedelta(days=2 if d == '后天' else 3), h, mi, tz)
     else:
         try:
             y, mo, dd = (int(x) for x in d.split('-'))
@@ -1032,14 +1128,130 @@ def _carry_hourly(old, now_ts):
     if now_i < old_ts:
         return [], 0
     has_ts = all(isinstance(h, dict) and isinstance(h.get('ts'), (int, float)) and not isinstance(h.get('ts'), bool) for h in hourly)
-    if has_ts and hourly[-1]['ts'] >= src_ts:
+    if has_ts:
         rest = [h for h in hourly if h['ts'] > now_i - 3600]
         return (rest, src_ts) if len(rest) >= 12 else ([], 0)
+    # Positional fallback is for legacy data with no timestamps only.
+    if any(not isinstance(h, dict) or 'ts' in h for h in hourly):
+        return [], 0
     drop = now_i // 3600 - old_ts // 3600   # 中国时区整点和 UTC 整点对齐
     if drop < 0:
         return [], 0
     rest = hourly[drop:]
     return (rest, src_ts) if len(rest) >= 12 else ([], 0)
+
+
+# 2026-12-23 Claude r108：气象预警。原来预警接口只要有一次没通，屏幕上的预警就消失 15 分钟；走免 Key 兜底时一直没有。
+_ALERT_RANK = {'red': 4, 'orange': 3, 'yellow': 2, 'blue': 1, 'extreme': 4, 'severe': 3, 'moderate': 2, 'minor': 1}
+_ALERT_CN = {'red': '红色', 'orange': '橙色', 'yellow': '黄色', 'blue': '蓝色'}
+ALERT_KEEP = 6 * 3600          # 预警接口连不上时，上次取到的最多沿用这么久（到期的马上去掉）
+ALERT_MAX = 6
+
+
+def _clean_alerts(raw, *, as_of=None) -> list[dict]:
+    """和风的预警列表 → 页面、语音、Muse 都用的这一份：解除的标出来放最后，最严重的排前面，再截断
+    （原来先截前 4 条再排，预警多的时候红色的可能正好被截掉）。short 是「暴雪红色预警」这种短写法。"""
+    s = lambda v, lim: str(v).strip()[:lim] if v is not None else ''
+    # An update or cancellation can precede the original record in the
+    # same response. Resolve the references before ranking or limiting.
+    replaced, seen = set(), set()
+    rows = [a for a in raw if isinstance(a, dict)] if isinstance(raw, list) else []
+    for al in rows:
+        mt = al.get('messageType')
+        if isinstance(mt, dict) and s(mt.get('code'), 12).lower() in ('update', 'cancel'):
+            refs = mt.get('supersedes')
+            if isinstance(refs, list) and (al.get('headline') or al.get('title') or al.get('eventType')):
+                replaced.update(str(r) for r in refs if isinstance(r, (str, int)) and r)
+    out = []
+    for al in rows:
+        uid = str(al.get('id') or '')
+        if uid and (uid in replaced or uid in seen):
+            continue
+        ev, col, mt = al.get('eventType'), al.get('color'), al.get('messageType')
+        name = s(ev.get('name') if isinstance(ev, dict) else ev, 20)
+        code = s(col.get('code') if isinstance(col, dict) else col, 12).lower()
+        if code not in _ALERT_RANK:
+            code = s(al.get('severity'), 12).lower()
+        title = s(al.get('headline') or al.get('title') or name, 60)
+        if not title:
+            continue
+        lifted = s(mt.get('code') if isinstance(mt, dict) else mt, 12).lower() == 'cancel' or '解除' in title
+        ends = 0
+        with contextlib.suppress(ValueError, TypeError, OverflowError, OSError):
+            exp_raw = s(al.get('expireTime'), 40)
+            if exp_raw:
+                ends = int(dt.datetime.fromisoformat(exp_raw.replace('Z', '+00:00')).timestamp())
+        if ends and as_of is not None and ends <= as_of:
+            continue
+        seen.add(uid)
+        out.append({
+            'title': title, 'type': name, 'color': code, 'text': s(al.get('description') or al.get('text'), 500),
+            'short': f'{name}{_ALERT_CN[code]}预警' if name and code in _ALERT_CN else (f'{name}预警' if name else title[:16]),
+            'lifted': lifted, 'ends': ends,
+        })
+    out.sort(key=lambda a: (a['lifted'], -_ALERT_RANK.get(a['color'], 0)))
+    return out[:ALERT_MAX]
+
+
+def _live_alerts(det, now_ts) -> list[dict]:
+    """这份详情里现在还算数的预警：没解除、没过期、取到不超过 6 小时。"""
+    if not isinstance(det, dict) or not det.get('ok'):
+        return []
+    try:
+        age = int(now_ts) - int(det.get('alerts_at') or 0)
+    except (TypeError, ValueError):
+        return []
+    if not 0 <= age <= ALERT_KEEP:
+        return []
+    return [a for a in det.get('alerts') or [] if isinstance(a, dict) and not a.get('lifted') and not (a.get('ends') and a['ends'] <= now_ts)]
+
+
+def _weather_zone(loc):
+    if loc.get('tz'):
+        with contextlib.suppress(ValueError, ZoneInfoNotFoundError):
+            return ZoneInfo(str(loc['tz']))
+    return _local_tz()
+
+
+def _weather_now_view(w, now_ts) -> tuple[tuple, dict]:
+    """发出去的那一份：昨天的那一格去掉（按城市自己的时区认今天），过期的预警去掉。页面、语音、小智卡片、Muse 都从这里拿。
+    预报全部过期时保留上次实况和时间，清空已过期的时段，不改动原始缓存。"""
+    try:
+        today = dt.datetime.fromtimestamp(now_ts, _weather_zone(w)).date().isoformat()
+    except (OverflowError, OSError, ValueError):
+        return ('',), {}
+    daily = w.get('daily') if isinstance(w.get('daily'), list) else []
+    rest = [d for d in daily if not isinstance(d, dict) or not d.get('date') or str(d['date']) >= today]
+    out = {'daily': rest} if len(rest) != len(daily) else {}
+    hourly = w.get('hourly')
+    if isinstance(hourly, list) and hourly and isinstance(hourly[-1], dict):
+        last = hourly[-1]
+        ts = _finite_float(last.get('ts'))
+        if ts is not None and ts + (10800 if last.get('interval') == 10800 else 3600) <= now_ts:
+            out.update(hourly=[], hourly_at=0)
+    # An offline snapshot can still cover tomorrow, but the indices apply to one date only.
+    if w.get('indices') and daily and isinstance(daily[0], dict) and daily[0].get('date') != today:
+        out['indices'] = []
+    al = w.get('alerts') if isinstance(w.get('alerts'), list) else []
+    good = [a for a in al if not (isinstance(a, dict) and a.get('ends') and a['ends'] <= now_ts)]
+    if good and 'alerts_at' in w:
+        stamp = _finite_float(w.get('alerts_at'))
+        if stamp is None or not 0 <= now_ts - stamp <= ALERT_KEEP:
+            good = []
+    if len(good) != len(al):
+        out['alerts'] = good
+    return (len(out.get('daily', daily)), len(good), 'indices' in out, 'hourly' in out), out
+
+
+def _alert_brief(det, now_ts):
+    """主页卡片和「接下来」用的一条：最严重的那个，和一共几条。"""
+    live = _live_alerts(det, now_ts)
+    if not live:
+        return None
+    a = live[0]
+    until = int(det['alerts_at']) + ALERT_KEEP
+    return {'type': a.get('type') or '', 'color': a.get('color') or '', 'short': a.get('short') or a.get('title') or '气象预警',
+            'n': len(live), 'ends': min(until, a.get('ends') or until)}
 
 
 _POLLUTANT_LABELS = {
@@ -1283,12 +1495,27 @@ _OM_SKIP_FEATURE_CODES = frozenset({'AIRP', 'AIRF', 'AIRH', 'RSTN', 'HTL', 'MALL
 _OM_SETTLEMENT_RANK = {'PPLC': 4, 'PPLA': 3, 'PPLA2': 2, 'PPLA3': 1, 'PPL': 1, 'PPLG': 3}
 
 
+def _sun_hm(lat: float, lon: float, day: dt.date, off_min: int) -> tuple[str, str]:
+    """日出、日落的当地时刻（NOAA 近似公式，误差一两分钟）；极昼极夜返回空字符串。"""
+    g = 2.0 * math.pi / 365.0 * (day.timetuple().tm_yday - 1)
+    eq = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g) - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    dec = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g) + 0.000907 * math.sin(2 * g)
+           - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    la = math.radians(lat)
+    c = math.cos(math.radians(90.833)) / (math.cos(la) * math.cos(dec)) - math.tan(la) * math.tan(dec)
+    if not -1.0 < c < 1.0:
+        return '', ''
+    half, noon = 4.0 * math.degrees(math.acos(c)), 720.0 - 4.0 * lon - eq + off_min
+    hm = lambda v: '%02d:%02d' % divmod(int(round(v)) % 1440, 60)
+    return hm(noon - half), hm(noon + half)
+
+
 def _finite_float(val) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return f if math.isfinite(f) else None
 
@@ -1341,6 +1568,7 @@ _OM_WMO_MAP = {
     65: ('大雨', '307', '307'),
     66: ('冻雨', '313', '313'),
     67: ('冻雨', '313', '313'),
+    68: ('雨夹雪', '404', '404'),
     71: ('小雪', '400', '400'),
     73: ('中雪', '401', '401'),
     75: ('大雪', '402', '402'),
@@ -1384,24 +1612,29 @@ def _om_wmo_info(code, *, is_day: bool = True, precip_mm=None, is_daily: bool = 
     return txt, (d_ic if is_day else n_ic)
 
 
+def _wx_metric(value, maximum=math.inf):
+    # A missing or out-of-range measurement is distinct from an observed zero.
+    v = _finite_float(value)
+    return v if v is not None and 0 <= v <= maximum else None
+
+
 def _om_wind_dir(deg) -> str:
-    d = _finite_float(deg)
+    d = _wx_metric(deg, 360)
     if d is None:
         return ''
     return _OM_WIND_DIRS[round(d / 45.0) % 8]
 
 
 def _om_wind_scale(kmh) -> str:
-    v = _finite_float(kmh)
+    v = _wx_metric(kmh)
     if v is None:
         return ''
-    v = max(0.0, v)
     lvl = next((i for i, top in enumerate(_OM_BEAUFORT) if v < top), 12)
     return str(lvl)
 
 
-def _om_wind_pair(deg, kmh) -> tuple[str, str]:
-    sc = _om_wind_scale(kmh)
+def _om_wind_pair(deg, kmh, wind_class=0) -> tuple[str, str]:
+    sc = _CIVIL_BEAUFORT[_civil_category(wind_class, _CIVIL_BEAUFORT)] if wind_class else _om_wind_scale(kmh)
     if sc == '0':
         return '无风', '0'
     return _om_wind_dir(deg), sc
@@ -1432,7 +1665,7 @@ def _om_iaqi(val: float, bps) -> int:
         return 0
     for c_lo, c_hi, i_lo, i_hi in bps:
         if val <= c_hi:
-            return int(round(((i_hi - i_lo) / (c_hi - c_lo)) * (val - c_lo) + i_lo))
+            return math.ceil(((i_hi - i_lo) / (c_hi - c_lo)) * (val - c_lo) + i_lo - 1e-9)   # HJ 633：分指数一律进位取整
     return 500
 
 
@@ -1451,9 +1684,9 @@ def _om_air_from_current(cur: dict | None) -> tuple[dict | None, dict | None]:
     iaqis = []
     for om_k, code, lbl, unit, scale, is_co in specs:
         raw_v = _finite_float(cur.get(om_k))
-        if raw_v is None:
+        if raw_v is None or raw_v < 0:
             continue
-        v = max(0.0, raw_v * scale)
+        v = raw_v * scale
         v_str = f'{v:.1f}' if is_co else (str(int(round(v))) if abs(v - round(v)) < 0.05 else f'{v:.1f}')
         pols.append({'code': code, 'name': lbl, 'value': v_str[:8], 'unit': unit})
         bps = _HJ633_BP.get(code)
@@ -1489,18 +1722,11 @@ def _om_air_from_current(cur: dict | None) -> tuple[dict | None, dict | None]:
 
 def _om_build_indices(temp_c, tmax_c, tmin_c, hum, wind_sc, uv_v, precip_mm, aqi_v) -> list[dict]:
     """Derive concise daily life indices from Open-Meteo metrics so the detail page stays complete."""
-    def _f(v, d):
-        fv = _finite_float(v)
-        return d if fv is None else fv
-
-    t = _f(temp_c, 18.0)
-    hi = _f(tmax_c, t + 4.0)
-    lo = _f(tmin_c, t - 4.0)
-    h = _f(hum, 50.0)
-    ws = _f(wind_sc, 2.0)
-    uv = _f(uv_v, 3.0)
-    pr = _f(precip_mm, 0.0)
-    aq = _f(aqi_v, 40.0)
+    t, hi, lo = map(_finite_float, (temp_c, tmax_c, tmin_c))
+    h, ws = _wx_metric(hum, 100), _wx_metric(wind_sc)
+    uv, pr, aq = map(_wx_metric, (uv_v, precip_mm, aqi_v))
+    if t is None:
+        return []
 
     if t <= 0:
         dress = ('寒冷', '气温低于冰点，建议穿羽绒服、厚棉衣等防寒冬装并注意保暖。')
@@ -1513,22 +1739,27 @@ def _om_build_indices(temp_c, tmax_c, tmin_c, hum, wind_sc, uv_v, precip_mm, aqi
     else:
         dress = ('炎热', '天气较热，建议穿短袖、短裙等轻薄透气衣物并注意防暑。')
 
-    swing = hi - lo
-    if swing >= 12 or t <= 5 or (pr >= 2.0 and t <= 15):
+    if None in (hi, lo, pr):
+        cold = None
+    elif hi - lo >= 12 or t <= 5 or (pr >= 2.0 and t <= 15):
         cold = ('较易发', '昼夜温差较大或气温偏低，请注意及时添衣防止着凉感冒。')
-    elif swing >= 8:
+    elif hi - lo >= 8:
         cold = ('少发', '有一定温差，早晚外出可备一件薄外套。')
     else:
         cold = ('少发', '气温较平稳，各项气象条件不易诱发感冒。')
 
-    if pr >= 3.0 or aq > 150 or ws >= 6 or t <= -5 or t >= 35:
+    if None in (pr, ws, aq):
+        sport = None
+    elif pr >= 3.0 or aq > 150 or ws >= 6 or t <= -5 or t >= 35:
         sport = ('较不宜', '受降水、风力、极端气温或空气质量影响，建议改在室内锻炼。')
     elif pr >= 0.5 or aq > 100 or ws >= 4 or t <= 5 or t >= 30:
         sport = ('较适宜', '可以适度进行户外锻炼，注意补充水分与防护。')
     else:
         sport = ('适宜', '天气和风力条件良好，非常适合户外散步、慢跑等运动。')
 
-    if uv < 3:
+    if uv is None:
+        uv_i = None
+    elif uv < 3:
         uv_i = ('最弱', '紫外线辐射很弱，无需特别防晒措施。')
     elif uv < 5:
         uv_i = ('弱', '紫外线较弱，长时间在户外可涂抹基础防晒霜。')
@@ -1539,28 +1770,28 @@ def _om_build_indices(temp_c, tmax_c, tmin_c, hum, wind_sc, uv_v, precip_mm, aqi
     else:
         uv_i = ('很强', '紫外线极强，请避免烈日曝晒并做好全方位防晒防护。')
 
-    if 16 <= t <= 26 and 30 <= h <= 70 and pr < 1.0:
+    if h is None or pr is None:
+        comf = None
+    elif 16 <= t <= 26 and 30 <= h <= 70 and pr < 1.0:
         comf = ('舒适', '温度与湿度搭配宜人，体感清爽舒适。')
     elif 10 <= t <= 30 and pr < 3.0:
         comf = ('较舒适', '整体体感较为温和，适合日常起居出行。')
     else:
         comf = ('较不舒适', '体感偏冷、偏热或湿度偏高，外出注意调整着装。')
 
-    if pr >= 1.0:
+    if ws is None or pr is None:
+        wash = None
+    elif pr >= 1.0:
         wash = ('不宜', '预计有明显降水，洗车后容易再次弄脏，建议雨停后再洗。')
     elif pr >= 0.3 or ws >= 5:
         wash = ('较不宜', '可能有零星降水或较大风沙，洗车保持时间较短。')
     else:
         wash = ('适宜', '无明显降水且风力温和，适合洗车打蜡。')
 
-    return [
-        {'type': '3', 'name': '穿衣', 'category': dress[0], 'text': dress[1]},
-        {'type': '9', 'name': '感冒', 'category': cold[0], 'text': cold[1]},
-        {'type': '1', 'name': '运动', 'category': sport[0], 'text': sport[1]},
-        {'type': '5', 'name': '紫外线', 'category': uv_i[0], 'text': uv_i[1]},
-        {'type': '8', 'name': '舒适度', 'category': comf[0], 'text': comf[1]},
-        {'type': '2', 'name': '洗车', 'category': wash[0], 'text': wash[1]},
-    ]
+    choices = (('3', '穿衣', dress), ('9', '感冒', cold), ('1', '运动', sport),
+               ('5', '紫外线', uv_i), ('8', '舒适度', comf), ('2', '洗车', wash))
+    return [{'type': code, 'name': name, 'category': pair[0], 'text': pair[1]}
+            for code, name, pair in choices if pair is not None]
 
 
 def _builtin_city_search(query: str, limit: int = 10) -> list[dict]:
@@ -1591,6 +1822,467 @@ def _builtin_city_search(query: str, limit: int = 10) -> list[dict]:
     return out
 
 
+_QW_V1_FORECASTS = {
+    'forecast:current': ('current', {}),
+    'forecast:daily3': ('daily', {'days': 3}),
+    'forecast:daily7': ('daily', {'days': 7}),
+    'forecast:hourly': ('hourly', {'hours': 24}),
+}
+
+
+def _qw_v1_target(path, params, locations):
+    """Weather v1 takes latitude/longitude, legacy tools also pass 'lon,lat'."""
+    value = str(params.get('location') or '')
+    if ',' in value:
+        lon, lat = value.split(',', 1)
+    else:
+        loc = locations.get(value) or {}
+        lon, lat = loc.get('lon'), loc.get('lat')
+    lat, lon = _finite_float(lat), _finite_float(lon)
+    if lat is None or lon is None or abs(lat) > 90 or abs(lon) > 180:
+        raise ValueError('missing weather coordinates')
+    kind, period = _QW_V1_FORECASTS[path]
+    return f'/weather/v1/{kind}/{lat:.2f}/{lon:.2f}', {
+        'lang': params.get('lang') or 'zh', 'localTime': 'true', **period}
+
+
+def _qw_v1_data(path, data, *, now=None):
+    """Keep the home, voice, world clock and tide weather views on the same units."""
+    def scaled(value, scale=1, digits=0):
+        x = _finite_float(value)
+        return '' if x is None else _om_num_str(x * scale, digits)
+
+    def field(row, key):
+        obj = row.get(key)
+        return obj if isinstance(obj, dict) else {}
+
+    def unit(row, name, scale=1, digits=0):
+        value = field(row, name).get('value')
+        if name in ('speed', 'visibility', 'amount', 'pressure'):
+            value = _wx_metric(value)
+        return scaled(value, scale, digits)
+
+    def percent(value):
+        return scaled(_wx_metric(value, 1), 100)
+
+    def wind(row):
+        w = field(row, 'wind')
+        return _om_wind_dir(field(w, 'direction').get('degree')), scaled(_wx_metric(w.get('scale')))
+
+    def condition(row):
+        c = field(row, 'condition')
+        return str(c.get('text') or ''), str(c.get('code') or '')
+
+    def point(row):
+        text, icon = condition(row)
+        direction, scale = wind(row)
+        value = _finite_float((row.get('temperature') or {}).get('value'))
+        if value is None or not -100 <= value <= 70:
+            raise ValueError('invalid forecast temperature')
+        temp = scaled(value)
+        return dict(temp=temp, text=text, icon=icon, windDir=direction, windScale=scale)
+
+    kind, period = _QW_V1_FORECASTS[path]
+    if kind == 'current':
+        if now is not None and data.get('validTime'):
+            observed = dt.datetime.fromisoformat(data['validTime'].replace('Z', '+00:00'))
+            if observed.tzinfo is None or not -900 <= now - observed.timestamp() <= 7200:
+                raise ValueError('stale or invalid current observation')
+        rain = field(data, 'precipitation')
+        return {'now': dict(point(data), obsTime=data.get('validTime'),
+                            humidity=percent(data.get('humidity')),
+                            feelsLike=unit(data, 'feelsLike'), pressure=unit(data, 'pressure'),
+                            vis=unit(data, 'visibility', 0.001, 1),
+                            cloud=percent(data.get('cloudCover')), uvIndex=scaled(_wx_metric(data.get('uvIndex'))),
+                            windSpeed=unit(field(data, 'wind'), 'speed', 3.6),
+                            precip=unit(rain, 'amount', 1, 1), dew=unit(data, 'dewPoint'))}
+    if kind == 'hourly':
+        hours = [dict(point(h), fxTime=h['forecastTime'],
+                      pop=percent(field(h, 'precipitation').get('probability')))
+                 for h in (data.get('hours') or [])[:24] if isinstance(h, dict) and h.get('forecastTime')]
+        if len(hours) != period['hours']:
+            raise ValueError('incomplete hourly forecast')
+        stamps = [dt.datetime.fromisoformat(h['fxTime'].replace('Z', '+00:00')) for h in hours]
+        if any(t.tzinfo is None for t in stamps) or any(
+                b.timestamp() - a.timestamp() != 3600 for a, b in zip(stamps, stamps[1:])):
+            raise ValueError('invalid hourly forecast times')
+        if now is not None and not -7200 < stamps[0].timestamp() - now <= 7200:
+            raise ValueError('hourly forecast outside current period')
+        return {'hourly': hours}
+    phases = {'new-moon': '新月', 'waxing-crescent': '蛾眉月', 'first-quarter': '上弦月',
+              'waxing-gibbous': '盈凸月', 'full-moon': '满月', 'waning-gibbous': '亏凸月',
+              'last-quarter': '下弦月', 'third-quarter': '下弦月', 'waning-crescent': '残月'}
+    days = []
+    for row in (data.get('days') or [])[:period['days']]:
+        day, night = field(row, 'daytime'), field(row, 'nighttime')
+        astro = field(row, 'astro')
+        times = {k: str(astro.get(k) or '')[11:16] for k in ('sunrise', 'sunset', 'moonrise', 'moonset')}
+        wd, ws = wind(day)
+        nd, ns = wind(night)
+        txt, icon = condition(day)
+        ntxt, nicon = condition(night)
+        rain = [_wx_metric(field(field(half, 'precipitation'), 'amount').get('value'))
+                for half in (day, night)]
+        low, high = unit(row, 'temperatureMin'), unit(row, 'temperatureMax')
+        if low and high and not -100 <= int(low) <= int(high) <= 70:
+            raise ValueError('invalid daily temperature range')
+        if low and high and row.get('forecastStartTime'):
+            days.append(dict(fxDate=row['forecastStartTime'][:10], tempMin=low, tempMax=high,
+                             textDay=txt, iconDay=icon, textNight=ntxt, iconNight=nicon,
+                             windDirDay=wd, windScaleDay=ws, windDirNight=nd, windScaleNight=ns,
+                             humidity=percent(day.get('humidity')), uvIndex=scaled(_wx_metric(row.get('uvIndexMax'))),
+                             moonPhase=phases.get(astro.get('moonPhase'), ''),
+                             precip=scaled(sum(rain), 1, 1) if None not in rain else '', **times))
+    if not days:
+        raise ValueError('missing daily forecast')
+    dates = [dt.datetime.fromisoformat(d['fxDate']).date() for d in days]
+    if any((b - a).days != 1 for a, b in zip(dates, dates[1:])):
+        raise ValueError('invalid daily forecast dates')
+    return {'daily': days}
+
+
+def _qw_rain(raw, city, now):
+    # Use absolute instants, so a cached "rain in 10 minutes" never counts from page open.
+    def timestamp(value):
+        when = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if when.tzinfo is None:
+            raise ValueError('missing forecast timezone')
+        return int(when.timestamp())
+
+    updated = timestamp(raw['updateTime'])
+    if not -300 <= now - updated <= 1800:
+        raise ValueError('stale precipitation')
+    points = []
+    for row in raw['minutely'][:24]:
+        ts = timestamp(row['fxTime'])
+        amount = _finite_float(row['precip'])
+        if amount is None or amount < 0 or (points and ts - points[-1]['ts'] != 300):
+            raise ValueError('invalid precipitation')
+        points.append({'ts': ts, 'mm': amount, 'type': 'snow' if row.get('type') == 'snow' else 'rain'})
+    if len(points) != 24 or abs(points[0]['ts'] - updated) > 600:
+        raise ValueError('incomplete precipitation')
+    return {'city': city, 'updated': updated, 'points': points}
+
+
+
+def _saved_city_points():
+    """Only selected cities, never search history, credentials or voice queries."""
+    try:
+        points = json.loads(_read_regular_bytes(STATE / 'weather-locations.json', 16384, private=True))
+        if isinstance(points, dict):
+            return points
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def _city_point(entry):
+    if not isinstance(entry, dict):
+        return None
+    lat, lon = _finite_float(entry.get('lat')), _finite_float(entry.get('lon'))
+    if lat is None or lon is None or abs(lat) > 90 or abs(lon) > 180:
+        return None
+    return {'lat': lat, 'lon': lon, 'tz': _clean_geo_tz(entry.get('tz'))}
+
+
+def _stored_city_point(entry):
+    """Whitelist the location fields needed to restart without a fresh lookup."""
+    point = _city_point(entry)
+    if not point:
+        return None
+    gid = str(entry.get('id') or '')
+    stamp = _finite_float(entry.get('geo_at'))
+    if stamp and 0 <= time.time() - stamp < QW_GEO_REUSE and _CITY_ID_RE.fullmatch(gid) and not gid.startswith('OM'):
+        point.update(id=gid, geo_at=int(stamp))
+        for key in ('name', 'country', 'adm1', 'adm2'):
+            if isinstance(entry.get(key), str) and entry[key]:
+                point[key] = entry[key][:_CITY_NAME_MAX]
+    return point
+
+
+def _store_city_points(ids, entries):
+    path = STATE / 'weather-locations.json'
+    with _state_file_lock(path):
+        old = _saved_city_points()
+        points = {}
+        for loc_id in ids:
+            point = _stored_city_point(entries.get(loc_id)) or _stored_city_point(old.get(loc_id))
+            if point:
+                points[loc_id] = point
+        if points != old:
+            _write_private_json(path, points)
+
+
+def _free_datetime(value, data, zone):
+    # Open-Meteo ISO times are local to the response's UTC offset. Restore
+    # instants first, then project into the city (including a DST change).
+    t = dt.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    if t.tzinfo is None:
+        offset = _finite_float(data.get('utc_offset_seconds'))
+        tz = dt.timezone(dt.timedelta(seconds=offset)) if offset is not None and abs(offset) <= 50400 else zone
+        t = t.replace(tzinfo=tz)
+    return t.astimezone(zone)
+
+
+def _om_code_ok(code):
+    return isinstance(code, (int, float)) and not isinstance(code, bool) and code in _OM_WMO_MAP
+
+
+def _check_free_periods(data, now, *, days=7, daily_codes=True):
+    """Do not let a successful status with stale/partial data replace a usable forecast."""
+    zone = _weather_zone({'tz': data.get('timezone')})
+    today = dt.datetime.fromtimestamp(now, zone).date()
+    cur = _free_datetime(data['current']['time'], data, zone)
+    if not -1800 <= now - cur.timestamp() <= 7200 or not _om_code_ok(data['current']['weather_code']):
+        raise ValueError('invalid weather observation')
+    daily = data['daily']
+    if not all(isinstance(daily.get(k), list) for k in ('time', 'temperature_2m_min', 'temperature_2m_max')) or (
+            daily_codes and not isinstance(daily.get('weather_code'), list)):
+        raise ValueError('invalid daily columns')
+    for i in range(days):
+        low = _finite_float(daily['temperature_2m_min'][i])
+        high = _finite_float(daily['temperature_2m_max'][i])
+        if (daily['time'][i] != (today + dt.timedelta(days=i)).isoformat()
+                or low is None or high is None or not -100 <= low <= high <= 70
+                or (daily_codes and not _om_code_ok(daily['weather_code'][i]))):
+            raise ValueError('invalid daily periods')
+    hourly = data['hourly']
+    if not all(isinstance(hourly.get(k), list) for k in ('time', 'temperature_2m', 'weather_code')):
+        raise ValueError('invalid hourly columns')
+    start = _free_datetime(hourly['time'][0], data, zone).timestamp()
+    if not -3600 < start - now <= 3600:
+        raise ValueError('stale hourly forecast')
+    for i in range(24):
+        t = _free_datetime(hourly['time'][i], data, zone)
+        temp = _finite_float(hourly['temperature_2m'][i])
+        if (temp is None or not -100 <= temp <= 70 or t.timestamp() != start + i * 3600
+                or not _om_code_ok(hourly['weather_code'][i])):
+            raise ValueError('invalid hourly periods')
+
+
+def _model_code(symbol):
+    name = str(symbol or '').lower().split('_')[0].removesuffix('night').removesuffix('day')
+    if 'thunder' in name or name in ('ts', 'tsrain'):
+        return 95
+    if 'sleet' in name or name == 'rainsnow':
+        return 68
+    if 'snow' in name:
+        return 75 if 'heavy' in name else (71 if 'light' in name else 73)
+    if 'shower' in name:
+        return 82 if 'heavy' in name else 80
+    if 'rain' in name or 'shower' in name:
+        return 65 if 'heavy' in name else (61 if 'light' in name else 63)
+    return {'clear': 0, 'clearsky': 0, 'fair': 1, 'pcloudy': 1, 'partlycloudy': 2,
+            'mcloudy': 2, 'cloudy': 3, 'fog': 45, 'humid': 45}.get(name)
+
+
+# 7Timer! CIVIL categories span several Beaufort levels. Never present
+# the category number as measured km/h, or a midpoint as an observation.
+_CIVIL_BEAUFORT = ('', '0', '1–2', '3–4', '5', '6–7', '8–9', '10–11', '≥12')
+_CIVIL_CLOUD = ('', '0–6', '6–19', '19–31', '31–44', '44–56', '56–69', '69–81', '81–94', '94–100')
+
+
+def _civil_category(value, labels):
+    number = _finite_float(value)
+    return int(number) if number is not None and 0 < number < len(labels) and number.is_integer() else 0
+
+
+def _model_rows(source, payload):
+    """Yield UTC timestamps, standard metric values and available period extrema."""
+    if source == 'met_no':
+        block = payload['properties']
+        issued = dt.datetime.fromisoformat(block['meta']['updated_at'].replace('Z', '+00:00')).timestamp()
+        for p in block['timeseries'][:300]:
+            ts = dt.datetime.fromisoformat(p['time'].replace('Z', '+00:00')).timestamp()
+            values = p['data']
+            inst = values['instant']['details']
+            period = values.get('next_1_hours') or values.get('next_6_hours') or {}
+            limits = period.get('details') or {}
+            wind = _finite_float(inst.get('wind_speed'))
+            yield issued, int(ts), {
+                'temperature_2m': inst.get('air_temperature'),
+                'relative_humidity_2m': inst.get('relative_humidity'),
+                'weather_code': _model_code((period.get('summary') or {}).get('symbol_code')),
+                'cloud_cover': inst.get('cloud_area_fraction'),
+                'wind_direction_10m': inst.get('wind_from_direction'),
+                'wind_speed_10m': None if wind is None else wind * 3.6,
+            }, limits.get('air_temperature_min'), limits.get('air_temperature_max')
+    else:
+        issued = dt.datetime.strptime(str(payload['init']), '%Y%m%d%H').replace(tzinfo=dt.timezone.utc).timestamp()
+        dirs = ('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW')
+        for p in payload['dataseries'][:100]:
+            ts = int(issued + int(p['timepoint']) * 3600)
+            wind = p.get('wind10m') or {}
+            direction = wind.get('direction')
+            rh = _finite_float(str(p.get('rh2m', '')).rstrip('%'))
+            # 7Timer! wind speed is a category, not a speed in km/h.
+            yield issued, ts, {
+                'temperature_2m': p.get('temp2m'),
+                'relative_humidity_2m': rh if rh is not None and 0 <= rh <= 100 else None,
+                'weather_code': _model_code(p.get('weather')),
+                'cloud_range': _CIVIL_CLOUD[_civil_category(p.get('cloudcover'), _CIVIL_CLOUD)],
+                'wind_class': _civil_category(wind.get('speed'), _CIVIL_BEAUFORT),
+                'wind_direction_10m': dirs.index(direction) * 45 if direction in dirs else None,
+            }, None, None
+
+
+def _model_forecast(source, payload, loc, now):
+    """Project the model to the city's current day, actual time steps and seven local dates."""
+    zone = _weather_zone(loc)
+    today = dt.datetime.fromtimestamp(now, zone).date()
+    step = 3600 if source == 'met_no' else 10800
+    lat, lon = float(loc['lat']), float(loc['lon'])
+    hours, days = [], {}
+    previous = first_ts = 0
+    for issued, ts, values, low, high in _model_rows(source, payload):
+        if not -3600 <= now - issued <= 24 * 3600 or ts <= previous:
+            raise ValueError('outdated or unordered model response')
+        previous = ts
+        local = dt.datetime.fromtimestamp(ts, zone)
+        # A three-hour period that starts at 23:00 still applies at 00:15.
+        date = today if ts <= now < ts + step else local.date()
+        temp = _finite_float(values.get('temperature_2m'))
+        if temp is None or not -100 <= temp <= 70 or (date - today).days not in range(7):
+            continue
+        if date not in days:
+            off_min = int(local.utcoffset().total_seconds() // 60)
+            rise, sunset = _sun_hm(lat, lon, date, off_min)
+            days[date] = {'time': date.isoformat(), 'sunrise': rise, 'sunset': sunset, 'weather_code': None,
+                          'temperature_2m_min': temp, 'temperature_2m_max': temp,
+                          'wind_speed_10m_max': None, 'wind_direction_10m_dominant': None, 'wind_class': 0}
+        day = days[date]
+        speed = _finite_float(values.get('wind_speed_10m'))
+        if speed is not None and speed >= 0 and (day['wind_speed_10m_max'] is None or speed > day['wind_speed_10m_max']):
+            day['wind_speed_10m_max'] = speed
+            day['wind_direction_10m_dominant'] = values.get('wind_direction_10m')
+        if values.get('wind_class', 0) > day['wind_class']:
+            day['wind_class'] = values['wind_class']
+            day['wind_direction_10m_dominant'] = values.get('wind_direction_10m')
+        for v in (temp, _finite_float(low), _finite_float(high)):
+            if v is not None and -100 <= v <= 70:
+                day['temperature_2m_min'] = min(day['temperature_2m_min'], v)
+                day['temperature_2m_max'] = max(day['temperature_2m_max'], v)
+        code = values['weather_code']
+        if code is not None and (day['weather_code'] is None or code > day['weather_code']):
+            day['weather_code'] = code
+        if now - step < ts <= now + 86400 and len(hours) < 86400 // step:
+            hm = local.strftime('%H:%M')
+            daylight = day['sunrise'] <= hm < day['sunset'] if day['sunrise'] and day['sunset'] else 6 <= local.hour < 19
+            if code is None or (hours and ts != first_ts + len(hours) * step):
+                raise ValueError('invalid forecast interval')
+            if not hours:
+                first_ts = ts
+            hours.append(dict(values, time=local.isoformat(), is_day=int(daylight)))
+    if (len(hours) != 86400 // step or first_ts > now + step or len(days) != 7
+            or any(d['weather_code'] is None for d in days.values())):
+        raise ValueError('incomplete model forecast')
+
+    def columns(rows):
+        return {key: [row.get(key) for row in rows] for key in rows[0]}
+    for row in days.values():
+        for field in ('sunrise', 'sunset'):
+            if row[field]:
+                row[field] = row['time'] + 'T' + row[field]
+    return {'current': hours[0], 'hourly': columns(hours), 'daily': columns(list(days.values())),
+            'timezone': str(loc.get('tz') or ''), 'interval': step, 'model_at': int(issued)}
+
+
+def _weather_retry_seconds(value):
+    delay = str(value or '').strip()
+    if re.fullmatch(r'[0-9]{1,9}', delay):
+        return min(86400, int(delay))
+    if delay:
+        with contextlib.suppress(TypeError, ValueError, OverflowError, OSError):
+            until = parsedate_to_datetime(delay)
+            if until.tzinfo is not None:
+                return min(86400, max(0, math.ceil(until.timestamp() - time.time())))
+    return 0
+
+
+class _QWError(ConnectionError):
+    def __init__(self, status, retry_after=0):
+        self.status = str(status)
+        self.retry_after = _weather_retry_seconds(retry_after)
+        super().__init__(f'weather response {self.status}')
+
+
+class _QWBudget(ConnectionError):
+    """The local ledger denied a request, without contacting the provider."""
+
+
+class _QWDeferred(ConnectionError):
+    """This resource already failed and is waiting for its next attempt."""
+
+
+def _qw_retry_delay(path, failures, exc):
+    # Never retry permission / rate errors in the same batch. A temporary loss
+    # of hourly data still gets one immediate second chance.
+    status = getattr(exc, 'status', '')
+    if status == '429':
+        return max(getattr(exc, 'retry_after', 0), min(3600, 900 * 2 ** min(failures - 1, 2)))
+    if status == '503' and getattr(exc, 'retry_after', 0):
+        return max(WEATHER_H24_RETRY, exc.retry_after)
+    if status == '401':
+        return 600
+    if status in ('400', '402', '403', '404', '204'):
+        return 3600 if path.startswith('/weatheralert/') or path == 'forecast:current' else 21600
+    if path == 'forecast:hourly' and not isinstance(exc, asyncio.TimeoutError):
+        if failures == 1:
+            return 0
+        failures -= 1
+    home_lookup = path == '/geo/v2/city/lookup' and _QW_HOME.get()
+    maximum = 900 if home_lookup or path.startswith('/weatheralert/') or path == 'forecast:current' else 3600
+    return min(maximum, WEATHER_H24_RETRY * 2 ** min(failures - 1, 4))
+
+
+def _reserve_qw_request(kind, home):
+    """Count before sending, including retries. A failed write must never unlock quota."""
+    path = STATE / 'qweather-usage.json'
+    with _state_file_lock(path):
+        now = dt.datetime.now(_local_tz())
+        today = now.date().isoformat()
+        try:
+            usage = json.loads(_read_regular_bytes(path, 4096, private=True))
+        except FileNotFoundError:
+            usage = {'day': today, 'total': 0, 'calls': {}}
+        if usage['day'] < today:
+            usage = {'day': today, 'total': 0, 'calls': {}}
+        # Leave room for the main city's quarter-hour observations and alerts,
+        # forecasts and air quality even if a secondary page is used heavily.
+        reserve = 0 if home else math.ceil((1440 - now.hour * 60 - now.minute) * 17 / 60)
+        if usage['day'] != today or not 0 <= usage['total'] < QW_DAILY_LIMIT - reserve:
+            raise _QWBudget('weather daily budget reserved')
+        usage['total'] += 1
+        calls = usage['calls']
+        calls[kind] = calls.get(kind, 0) + 1
+        _write_private_json(path, usage)
+
+
+async def _qw_reserve(path, *, optional=False):
+    # Keep only service names on disk, never coordinates or search terms.
+    kind = path[:path.index('/', 1)] if path.startswith(('/airquality/', '/weatheralert/')) else path
+    await asyncio.to_thread(_reserve_qw_request, kind, _QW_HOME.get() and not optional)
+
+
+async def _shared_weather_request(pending, key, fetch):
+    """Share one HTTP operation. One closed page must not cancel the other readers."""
+    entry = pending.get(key)
+    if entry is None:
+        entry = pending[key] = [asyncio.create_task(fetch()), 0]
+    task = entry[0]
+    entry[1] += 1
+    try:
+        return await asyncio.shield(task)
+    finally:
+        entry[1] -= 1
+        if not entry[1]:
+            pending.pop(key, None)
+            if not task.done():
+                task.cancel()
+            elif not task.cancelled():
+                task.exception()  # also consume a failure racing the last cancellation
+
+
 class Weather:
     def __init__(self):
         self.data = None
@@ -1605,13 +2297,32 @@ class Weather:
         self.locs_by_id = {}
         self.detail_map = {}
         self.detail_locks = {}
+        self.components = {}
+        self.component_failures = {}
+        self.free_cache = {}
+        self.free_inflight = {}
+        self.qw_inflight = {}
+        self.free_failed = {}
+        self.saved_points_sig = None
+        self.free_cooldown = {}
+        self.preview_slots = asyncio.Semaphore(2)
+        self.search_lock = asyncio.Lock()
+        self.search_cache = {}
+        self.search_retry_at = 0
+        self._reset_outlook()
         self.seq = 0
         self.detail_seq = 0
         self.ttl = WEATHER_TTL
         self.last_force = 0.0
         self.cred_sig = None
         self.cfg_sig = None
+        self._invalidate_seq = 0
         self.lock = asyncio.Lock()
+
+    def _request_key(self, city):
+        # Distinguish places that share a display name and requests preceding an
+        # explicit invalidation. An edit to another city need not discard this one.
+        return self._invalidate_seq, dict(self.cfg_sig[1]).get(city) if self.cfg_sig else None
 
     def _cache_put_loc(self, key: str, entry: dict):
         if key not in self.locs and len(self.locs) >= 24:
@@ -1631,14 +2342,21 @@ class Weather:
             with _QW_JWT_LOCK:
                 jwt_sig = None if _QW_JWT.get('sig') == 'absent' else _QW_JWT.get('sig')
                 jwt_ready = _QW_JWT.get('cfg') is not None
-                jwt_usable = bool(jwt_ready and time.time() >= 1700000000 and time.monotonic() >= float(_QW_JWT.get('reject_until') or 0.0))
+                jwt_usable = bool(jwt_ready and time.time() >= 1700000000 and time.monotonic() >= float(_QW_JWT.get('bad_until_mono') or 0.0))
         else:
             with _QW_JWT_LOCK:
                 jwt_ready = _qw_jwt_cfg() is not None
                 jwt_sig = _QW_JWT.get('sig')
-                jwt_usable = bool(jwt_ready and time.time() >= 1700000000 and time.monotonic() >= float(_QW_JWT.get('reject_until') or 0.0))
+                jwt_usable = bool(jwt_ready and time.time() >= 1700000000 and time.monotonic() >= float(_QW_JWT.get('bad_until_mono') or 0.0))
         cur = (*weather_credentials(), jwt_sig if jwt_ready else None, jwt_usable)
         if self.cred_sig is not None and cur != self.cred_sig:
+            self.components = {}
+            self.component_failures = {}
+            self.search_cache = {}
+            self.search_retry_at = 0
+            self._reset_outlook()
+            if cur[:3] != self.cred_sig[:3]:
+                self._invalidate_seq += 1
             if cur[0] != self.cred_sig[0]:
                 self.loc = None
                 self.locs.clear()
@@ -1660,45 +2378,343 @@ class Weather:
         cfg_cur = (cities_now, ids_now)
         if self.cfg_sig is not None and cfg_cur != self.cfg_sig:
             prev_cities, prev_ids_t = self.cfg_sig
+            prev_ids, new_ids = dict(prev_ids_t), dict(ids_now)
+            self.outlook_generation = object()
+            kept = {c for c in cities_now[1:] if c in prev_cities[1:] and prev_ids.get(c) == new_ids.get(c)}
+            self.previews = {c: v for c, v in self.previews.items() if c in kept}
+            self.preview_due = {c: v for c, v in self.preview_due.items() if c in kept}
+            if cities_now[:1] != prev_cities[:1] or (cities_now and prev_ids.get(cities_now[0]) != new_ids.get(cities_now[0])):
+                self.rain, self.rain_due = None, 0
+            self.seq += 1
             self.last_force = 0.0
             for slot in self.detail_map.values():
                 slot['last_force'] = 0.0
             if not cities_now or not prev_cities or cities_now[0] != prev_cities[0]:
-                self.fetched = None
+                self.loc = self.data = self.detail = None
+                self.fetched = self.detail_fetched = None
                 self.failed = None
                 self.failed_city = None
             if ids_now != prev_ids_t:
-                prev_m, cur_m = dict(prev_ids_t), dict(ids_now)
-                for cname in set(prev_m) | set(cur_m):
-                    if prev_m.get(cname) != cur_m.get(cname):
+                for cname in set(prev_ids) | set(new_ids):
+                    if prev_ids.get(cname) != new_ids.get(cname):
                         self.locs.pop(cname, None)
                         if self.loc and self.loc.get('query') == cname:
                             self.loc = None
                             self.fetched = None
-                        sl = self.detail_map.get(cname)
-                        if sl is not None:
-                            sl['fetched'] = None
-                            sl['failed'] = None
+                        # Neither stale data nor carried hourly rows can cross location IDs.
+                        self.detail_map.pop(cname, None)
+                        if cities_now and cities_now[0] == cname:
+                            self.data = self.detail = None
+                            self.fetched = self.failed = self.failed_city = None
+                            self.detail_fetched = self.detail_failed = None
+            # A favorite can already have fresh detail when it becomes home.
+            # Promote the matching snapshot immediately, preserving its deadlines.
+            if cities_now and cities_now[:1] != prev_cities[:1]:
+                city = cities_now[0]
+                slot = self.detail_map.get(city)
+                if slot and slot.get('fetched') is not None:
+                    if slot.get('base') and self.locs.get(city):
+                        self.loc = self.locs[city]
+                        self.data = dict(slot['base'], cities=list(cities_now))
+                        self.detail = slot['data']
+                        self.fetched = self.detail_fetched = slot['fetched']
+                        self.ttl = slot['ttl']
+                        self.detail_failed = slot['failed']
+                    else:
+                        slot['fetched'] = None
         self.cfg_sig = cfg_cur
 
+    def _reset_outlook(self):
+        self.outlook_generation = object()
+        self.rain = None
+        self.rain_due = 0
+        self.previews = {}
+        self.preview_due = {}
+
+    def outlook(self, city):
+        now = time.time()
+        rain = self.rain if city == get_config_city() and self.rain and self.rain['city'] == city else None
+        if rain and (not -300 <= now - rain['updated'] <= 1800
+                     or (self.data and self.data.get('source') != 'qweather')):
+            rain = None
+        extras = weather_cities()[1:]
+        previews = {name: row for name, row in self.previews.items()
+                    if name in extras and 0 <= now - row['updated'] < 7200}
+        sig = (self.seq, bool(rain), tuple((name, row['updated'], row['temp']) for name, row in previews.items()))
+        return sig, {'rain': rain, 'previews': previews}
+
+    async def _refresh_rain(self, session, host, key, city):
+        loc = self.locs.get(city) or {}
+        country = loc.get('country')
+        if not (country in ('中国', 'China', 'CN') or (not country and str(loc.get('id', '')).startswith('101'))):
+            return
+        if time.monotonic() < self.rain_due:
+            return
+        lon, lat = float(loc['lon']), float(loc['lat'])
+        if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+            return
+        self.rain_due = time.monotonic() + QW_RAIN_TTL
+        generation = self.outlook_generation
+        token = _QW_HOME.set(True)
+        try:
+            raw = await self._get(session, host, key, '/v7/minutely/5m',
+                                  {'location': f'{lon:.2f},{lat:.2f}', 'lang': 'zh'})
+            rain = _qw_rain(raw, city, time.time())
+        finally:
+            _QW_HOME.reset(token)
+        self._sync_creds()
+        if generation is self.outlook_generation and rain != self.rain:
+            self.rain = rain
+            self.seq += 1
+
+    async def _preview_city(self, session, host, key, city, generation):
+        # Tabs only need the current temperature. Details, alerts and indices stay on demand.
+        async with self.detail_locks.setdefault(city, asyncio.Lock()):
+            self._sync_creds()
+            if generation is not self.outlook_generation:
+                return
+            now = time.monotonic()
+            if city not in weather_cities()[1:] or now < self.preview_due.get(city, 0):
+                return
+            slot = self.detail_map.get(city) or {}
+            det = slot.get('data') or {}
+            if slot.get('fetched') is not None and det.get('ok'):
+                age = time.time() - det.get('updated', 0)
+                if 0 <= age < QW_PREVIEW_TTL and det.get('now'):
+                    self.previews[city] = {'temp': det['now']['temp'], 'updated': det['updated']}
+                    self.preview_due[city] = now + QW_PREVIEW_TTL - age
+                    return
+            # A transient failure must not leave a newly added tab blank for a full hour.
+            self.preview_due[city] = now + WEATHER_H24_RETRY
+            data = None
+            if host:
+                try:
+                    loc = await self._ensure_loc(session, host, key, city)
+                    data = await self._get(session, host, key, 'forecast:current', {'location': loc['id']})
+                except Exception:
+                    if not self.data:
+                        raise
+            if data is None:
+                loc = await asyncio.wait_for(self._om_ensure_loc(session, city), timeout=FREE_FORECAST_TIMEOUT)
+                _, free = await self._free_forecast(session, loc, preview=True)
+                data = {'now': {'temp': _om_num_str(free['current']['temperature_2m'], 0, 4)},
+                        '_at': free.get('_at', int(time.time()))}
+            self._sync_creds()
+            if generation is self.outlook_generation:
+                self.preview_due[city] = time.monotonic() + QW_PREVIEW_TTL
+                self.previews[city] = {'temp': data['now']['temp'], 'updated': data.get('_at', int(time.time()))}
+                self.seq += 1
+
+    async def _remember_locations(self):
+        cfg = load_config()
+        cities = weather_cities()[:9]
+        pinned = _clean_city_ids(cfg.get('city_ids'), cities)
+        entries = {}
+        for city in cities:
+            key = pinned.get(city)
+            if key:
+                entries[key] = _stored_city_point(self.locs_by_id.get(key))
+                continue
+            # Admin and older installations select by name. Save a location only
+            # after serving that city, never from a list of search suggestions.
+            active = self.loc if self.loc and self.loc.get('query') == city else None
+            if city in self.previews:
+                active = self.locs.get(city)
+            entries['name:' + city] = _stored_city_point(active)
+        ids = tuple(entries)
+        if self.saved_points_sig == (ids, entries):
+            return
+        try:
+            await asyncio.to_thread(_store_city_points, ids, entries)
+            self.saved_points_sig = (ids, entries)
+        except OSError:
+            LOG.info('weather location cache unavailable')
+
+    async def refresh_outlook(self, session):
+        self._sync_creds()
+        host, key = weather_credentials()
+        if (not host or not (key or await qweather_jwt_fast())
+                or (self.data and self.data.get('source') != 'qweather')):
+            host = None
+        generation = self.outlook_generation
+        if host:
+            with contextlib.suppress(Exception):
+                await self._refresh_rain(session, host, key, get_config_city())
+
+        async def preview(city):
+            async with self.preview_slots:
+                if generation is self.outlook_generation:
+                    with contextlib.suppress(Exception):
+                        await self._preview_city(session, host, key, city, generation)
+
+        # Avoid serial waits on a bad city without launching eight requests at once.
+        due = [c for c in weather_cities()[1:] if time.monotonic() >= self.preview_due.get(c, 0)]
+        if due:
+            await asyncio.gather(*(preview(c) for c in due))
+        if generation is self.outlook_generation:
+            await self._remember_locations()
+
     async def _get(self, session, host, key, path, params=None):
+        # Reuse observations and successful empty alert lists even when a
+        # different component is being retried. Keep each retry local to its city.
+        policy = _QW_COMPONENTS.get(path)
+        if path.startswith('/airquality/v1/current/'):
+            policy = (3600, 'indexes')
+        elif path.startswith('/weatheralert/v1/current/'):
+            policy = (WEATHER_TTL, 'alerts')
+        elif path == '/v7/minutely/5m':
+            policy = (0, 'minutely')  # success cached by _refresh_rain
+        if not policy:
+            return await self._request_qw(session, host, key, path, params)
+        ttl, field = policy
+        args = tuple(sorted((params or {}).items()))
+        if path in _QW_V1_FORECASTS and ',' in str((params or {}).get('location', '')):
+            # World clock and tide manage their own success TTL. Still share
+            # per-point retry deadlines across equivalent coordinate strings.
+            endpoint, point_args = _qw_v1_target(path, params, self.locs_by_id)
+            args = (('point', endpoint), ('lang', point_args['lang']))
+            ttl, field = 0, 'point'
+        bucket = None
+        if field == 'daily':
+            loc = self.locs_by_id.get((params or {}).get('location'), {})
+            bucket = dt.datetime.now(_weather_zone(loc)).date()
+        cache, failures = self.components, self.component_failures
+        now = time.monotonic()
+        paths = ('forecast:daily7', path) if path == 'forecast:daily3' else (path,)
+        live = field in ('now', 'alerts')
+        recent = None
+        for candidate in paths:
+            hit = cache.get((host, candidate, args))
+            if hit and hit[0] > now and hit[1] == bucket:
+                if not live:
+                    return hit[2]
+                recent = {**hit[2], '_until': hit[0]}
+                if not _QW_MANUAL.get() or now - (hit[0] - ttl) < 20:
+                    return recent
+        ck = (host, path, args)
+        retry_at, count, status = failures.get(ck, (0, 0, ''))
+        if path in ('forecast:daily3', 'forecast:daily7'):
+            # Both lengths hit the same endpoint. A 3-day fallback must not
+            # bypass a Retry-After received on the 7-day request (or vice versa).
+            other = 'forecast:daily3' if path == 'forecast:daily7' else 'forecast:daily7'
+            until, _, code = failures.get((host, other, args), (0, 0, ''))
+            if code in ('429', '503') and now < until:
+                raise _QWDeferred('daily forecast cooling down')
+        # A manual retry can recover a lookup after credentials are repaired,
+        # but must never defeat a provider's rate limit.
+        retry_auth = field == 'location' and status in ('401', '403') and _QW_MANUAL.get()
+        if now < retry_at and not retry_auth:
+            if recent:
+                return recent
+            if field == 'location' and status in ('204', '404'):
+                raise RuntimeError('city not found')
+            raise _QWDeferred('weather component cooling down')
+        try:
+            # A manual refresh of valid data may use spare calls only.
+            # The cache object changes on credential edits. A later request must
+            # never join a request authenticated before that edit.
+            pending = _shared_weather_request(
+                self.qw_inflight, (id(cache), ck, bool(recent)),
+                lambda: self._request_qw(session, host, key, path, params, optional=bool(recent)))
+            if field in ('hourly', 'indexes', 'alerts') or path == '/v7/indices/1d':
+                # Leave room for the valid main observation even when an
+                # optional service stops responding.
+                data = await asyncio.wait_for(pending, timeout=QW_OPTIONAL_TIMEOUT)
+            elif field in ('location', 'now', 'daily'):
+                # Let the component record its retry time before the outer
+                # forecast deadline cancels outstanding work.
+                data = await asyncio.wait_for(pending, timeout=QW_PRIMARY_TIMEOUT * 0.9)
+            else:
+                data = await pending
+            if field == 'location':
+                places = data.get(field)
+                if not places:
+                    raise _QWError(204)
+                if (not isinstance(places, list) or not isinstance(places[0], dict)
+                        or not places[0].get('id') or not _city_point(places[0])):
+                    raise ValueError('invalid weather location')
+            elif field in ('alerts', 'indexes') or path == '/v7/indices/1d':
+                rows = data.get(field)
+                if not isinstance(rows, list):
+                    raise ValueError('missing weather list')
+                if field == 'indexes':
+                    # A malformed optional index must not poison the forecast.
+                    rows = [r for r in rows if isinstance(r, dict) and (v := _finite_float(r.get('aqi'))) is not None and v >= 0]
+                    data = dict(data, indexes=rows)
+                if field == 'alerts' and rows and not _clean_alerts(rows):
+                    raise ValueError('unreadable weather alerts')
+                if path == '/v7/indices/1d' and any(
+                        not isinstance(row, dict) or (row.get('date') and row['date'] != bucket.isoformat())
+                        for row in rows):
+                    raise ValueError('invalid weather indices date')
+            elif field == 'daily':
+                # Around midnight the provider may still return yesterday as
+                # row one. Use the remaining days, then refill the missing tail.
+                days = [d for d in data['daily'] if d['fxDate'] >= bucket.isoformat()]
+                if not days or days[0]['fxDate'] != bucket.isoformat():
+                    raise ValueError('daily forecast missing today')
+                if len(days) < _QW_V1_FORECASTS[path][1]['days']:
+                    ttl = WEATHER_TTL
+                data = {'daily': days}
+            elif field != 'point' and not data.get(field):
+                raise ValueError('empty weather component')
+        except _QWBudget:
+            # No upstream failure. Do not extend today's cutoff into tomorrow.
+            if recent:
+                return recent
+            raise
+        except Exception as exc:
+            if field == 'point' and getattr(exc, 'status', '') not in ('429', '503'):
+                raise  # caller handles ordinary transient errors
+            delay = _qw_retry_delay(path, count + 1, exc)
+            if len(failures) >= 96 and ck not in failures:
+                failures.pop(next(iter(failures)))
+            status = getattr(exc, 'status', '')
+            failures[ck] = (time.monotonic() + delay, count + 1, status)
+            if field == 'location' and status in ('204', '404'):
+                # Missing stored IDs can still fall through to a lookup by name.
+                raise RuntimeError('city not found') from exc
+            if recent and recent['_until'] > time.monotonic():
+                return recent
+            if delay:
+                raise _QWDeferred('weather component unavailable') from exc
+            raise
+        failures.pop(ck, None)
+        if live:
+            data = {**data, '_at': int(time.time())}
+        if field == 'hourly':
+            data = {**data, '_hourly_at': int(time.time())}
+        if ttl:
+            if len(cache) >= 96 and ck not in cache:
+                cache.pop(next(iter(cache)))
+            cache[ck] = (time.monotonic() + ttl, bucket, data)
+        return data
+
+    async def _request_qw(self, session, host, key, path, params, *, optional=False):
         await qweather_jwt_fast()
         hdrs, used_jwt = qweather_headers(key)  # 2026-11-30 Claude：配了 JWT 就用 JWT
         if not hdrs:
             raise ConnectionError('weather credentials missing')
-        core_path = path in ('/geo/v2/city/lookup', '/v7/weather/now', '/v7/weather/3d')
+        forecast = path in _QW_V1_FORECASTS
+        endpoint = path
+        if forecast:
+            endpoint, params = _qw_v1_target(path, params or {}, self.locs_by_id)
+        core_path = path in ('/geo/v2/city/lookup', 'forecast:current', 'forecast:daily3')
         for attempt in (0, 1):
-            async with session.get(f'https://{host}{path}', params=params or {}, headers=hdrs,
+            if path != '/v7/ocean/tide':  # separately billed, user-opened tide tool
+                # Ledger keys must not contain coordinates.
+                await _qw_reserve(endpoint.rsplit('/', 2)[0] if forecast else path, optional=optional)
+            async with session.get(f'https://{host}{endpoint}', params=params or {}, headers=hdrs,
                                    timeout=aiohttp.ClientTimeout(total=10, sock_connect=5), allow_redirects=False) as r:
                 if used_jwt and attempt == 0 and r.status in (401, 403):
                     if r.status == 401 or (core_path and bool(key)):
                         qweather_jwt_rejected()
                     if not key:
-                        raise ConnectionError(f'weather HTTP {r.status}')
+                        raise _QWError(r.status, getattr(r, 'headers', {}).get('Retry-After'))
                     hdrs, used_jwt = {'X-QW-Api-Key': key}, False
                     continue
                 if r.status != 200:
-                    raise ConnectionError(f'weather HTTP {r.status}')
+                    raise _QWError(r.status, getattr(r, 'headers', {}).get('Retry-After'))
                 raw = await _read_bounded(r.content, 512 * 1024)
                 if len(raw) > 512 * 1024:
                     raise ConnectionError('weather body too large')
@@ -1710,17 +2726,16 @@ class Weather:
                     if key:
                         hdrs, used_jwt = {'X-QW-Api-Key': key}, False
                         continue
-                if path == '/geo/v2/city/lookup' and code_s in ('404', '204'):
-                    raise RuntimeError('city not found')
                 if not isinstance(data, dict) or (code_s and code_s != '200'):
-                    raise ConnectionError(f"weather code {data.get('code') if isinstance(data, dict) else '?'}")
-                return data
+                    raise _QWError(code_s or '?')
+                return _qw_v1_data(path, data, now=time.time()) if forecast else data
         raise ConnectionError('weather HTTP auth')
 
     async def _ensure_loc(self, session, host, key, city, loc_id=None):
         wanted_id = (loc_id or '').strip() if isinstance(loc_id, str) else ''
         if not wanted_id:
             wanted_id = str((load_config().get('city_ids') or {}).get(city) or '').strip()
+        selected_om = wanted_id if wanted_id.startswith('OM') and wanted_id[2:].isdigit() else ''
         if wanted_id.startswith('OM'):
             wanted_id = ''
         cached = self.locs_by_id.get(wanted_id) if wanted_id else None
@@ -1731,12 +2746,26 @@ class Weather:
             self._cache_put_loc(city, cached)
         if not cached:
             cand = self.locs.get(city)
-            if cand and not str(cand.get('id') or '').startswith('OM') and (not wanted_id or cand.get('id') == wanted_id):
+            if (cand and cand.get('id') and not str(cand['id']).startswith('OM')
+                    and (not selected_om or cand.get('selected_om') == selected_om)
+                    and (not wanted_id or cand.get('id') == wanted_id)):
                 cached = cand
-        if not cached and self.loc and self.loc.get('query') == city and not str(self.loc.get('id') or '').startswith('OM'):
-            if not wanted_id or self.loc.get('id') == wanted_id:
+        if (not cached and self.loc and self.loc.get('query') == city
+                and self.loc.get('id') and not str(self.loc['id']).startswith('OM')):
+            if ((not wanted_id or self.loc.get('id') == wanted_id)
+                    and (not selected_om or self.loc.get('selected_om') == selected_om)):
                 cached = self.loc
                 self._cache_put_loc(city, cached)
+        if not cached and not selected_om and city in weather_cities():
+            # The key must still select this exact location. A free provider's
+            # coordinates alone cannot serve as a QWeather ID.
+            selected = (load_config().get('city_ids') or {}).get(city) or ''
+            if selected == wanted_id:
+                saved = await asyncio.to_thread(_saved_city_points)
+                point = _stored_city_point(saved.get(wanted_id or 'name:' + city))
+                if point and point.get('id') and (not wanted_id or point['id'] == wanted_id):
+                    cached = dict(point, query=city, name=point.get('name') or city)
+                    self._cache_put_loc(city, cached)
         if not cached:
             first = None
             if wanted_id:
@@ -1746,14 +2775,24 @@ class Weather:
                     if not isinstance(first, dict) or not first.get('id'):
                         first = None
             if first is None:
-                geo = await self._get(session, host, key, '/geo/v2/city/lookup', {'location': city, 'number': 1, 'lang': 'zh'})
+                # An exact Open-Meteo selection may have several namesakes.
+                query = city
+                if selected_om:
+                    chosen = await self._om_ensure_loc(session, city, loc_id=selected_om)
+                    query = f"{float(chosen['lon']):.2f},{float(chosen['lat']):.2f}"
+                geo = await self._get(session, host, key, '/geo/v2/city/lookup', {'location': query, 'number': 1, 'lang': 'zh'})
                 first = (geo.get('location') or [None])[0]
             if not isinstance(first, dict) or not first.get('id'):
                 raise RuntimeError('city not found')
             resolved_id = str(first['id'])
+            if wanted_id and resolved_id != wanted_id:
+                # A text lookup after an ID miss can return a different namesake.
+                # Leave the selected coordinates intact for the fallback.
+                raise RuntimeError('selected city not found')
             cached = {
                 'query': city,
                 'id': resolved_id,
+                'geo_at': int(time.time()),
                 'name': str(first.get('name') or city)[:_CITY_NAME_MAX],
                 'adm1': str(first.get('adm1') or '')[:_CITY_NAME_MAX],
                 'adm2': str(first.get('adm2') or '')[:_CITY_NAME_MAX],
@@ -1762,43 +2801,182 @@ class Weather:
                 'lat': first.get('lat'),
                 'lon': first.get('lon'),
             }
+            if selected_om:
+                cached['selected_om'] = selected_om
+                cached['name'] = city
             self._cache_put_loc(city, cached)
-            self._cache_put_loc_id(resolved_id, cached)
+        # City search can evict an ID while its name is still in the name cache.
+        self._cache_put_loc_id(cached['id'], cached)
         return cached
 
-    async def _om_get_json(self, session, url: str, params: dict, *, max_bytes: int = 512 * 1024, timeout_s: int = 10) -> dict:
+    async def _om_get_json(self, session, url: str, params: dict, *, max_bytes: int = 512 * 1024,
+                           timeout_s: float = 10, cache_s: int = 0) -> dict:
+        """Requests to public weather services never carry QWeather credentials."""
         if session is None:
-            raise ConnectionError('open-meteo session unavailable')
-        prx = _om_local_proxy(url)
-        prx_list = (None, prx) if prx else (None,)
-        last_exc: Exception | None = None
-        for idx, cand_p in enumerate(prx_list):
+            raise ConnectionError('weather session unavailable')
+        key = (url, tuple(sorted(params.items())))
+        def fetch():
+            return self._om_download(session, url, params, key, max_bytes, timeout_s, cache_s)
+
+        if cache_s:
+            return await _shared_weather_request(self.free_inflight, key, fetch)
+        return await fetch()
+
+    async def _om_download(self, session, url, params, key, max_bytes, timeout_s, cache_s):
+        now = time.monotonic()
+        hit = self.free_cache.get(key) if cache_s else None
+        if hit and now < hit[0]:
+            return {**hit[1], '_until': hit[0], '_at': hit[2]}
+        if now < self.free_cooldown.get(url, 0) or now < self.free_failed.get(key, 0):
+            raise ConnectionError('weather service cooling down')
+        headers = {'User-Agent': WEATHER_AGENT}
+        if url == MET_FORECAST_URL and hit and hit[3]:
+            headers['If-Modified-Since'] = hit[3]
+        prx = await _om_local_proxy_async(url)
+        routes = (None, prx) if prx else (None,)
+        for idx, route in enumerate(routes):
+            retry_route = idx + 1 < len(routes)
             try:
-                kw = {'params': params, 'timeout': aiohttp.ClientTimeout(total=timeout_s, sock_connect=5), 'allow_redirects': False}
-                if cand_p:
-                    kw['proxy'] = cand_p
+                remaining = max(0.1, timeout_s - (time.monotonic() - now))
+                limit = min(2.5, remaining) if retry_route else remaining
+                kw = {'params': params, 'headers': headers, 'allow_redirects': False,
+                      'timeout': aiohttp.ClientTimeout(total=limit, sock_connect=min(4, limit))}
+                if route:
+                    kw['proxy'] = route
                 async with session.get(url, **kw) as r:
-                    if r.status != 200:
-                        raise ConnectionError(f'open-meteo HTTP {r.status}')
-                    raw = await _read_bounded(r.content, max_bytes)
-                    if len(raw) > max_bytes:
-                        raise ConnectionError('open-meteo body too large')
-                    data = json.loads(raw.decode('utf-8'))
-                    if not isinstance(data, dict) or data.get('error') is True:
-                        raise ConnectionError('open-meteo invalid payload')
-                    return data
+                    hdr = getattr(r, 'headers', {})
+                    if r.status == 304 and hit:
+                        data = hit[1]
+                    elif r.status in (200, 203):
+                        raw = await _read_bounded(r.content, max_bytes)
+                        if len(raw) > max_bytes:
+                            raise ConnectionError('weather body too large')
+                        data = json.loads(raw.decode('utf-8'))
+                        if not isinstance(data, dict) or data.get('error') is True:
+                            raise ConnectionError('invalid weather payload')
+                    else:
+                        if 400 <= r.status < 500:
+                            retry_route = False
+                        if r.status == 429 or (r.status == 503 and hdr.get('Retry-After')):
+                            retry_route = False
+                            delay = _weather_retry_seconds(hdr.get('Retry-After'))
+                            self.free_cooldown[url] = time.monotonic() + max(300, delay)
+                        raise ConnectionError(f'weather HTTP {r.status}')
+                if cache_s:
+                    # Retain the original validator across 304 responses. Never
+                    # check MET again before its server-specified expiry.
+                    if url == MET_FORECAST_URL:
+                        with contextlib.suppress(TypeError, ValueError, OverflowError, OSError):
+                            expiry = parsedate_to_datetime(hdr.get('Expires', '')).timestamp()
+                            cache_s = max(cache_s, expiry - time.time())
+                    if url == OM_FORECAST_URL and 'daily' in params:
+                        local = dt.datetime.now(_weather_zone({'tz': data.get('timezone')}))
+                        midnight = (local + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                        cache_s = min(cache_s, max(0, midnight.timestamp() - local.timestamp()))
+                    modified = hdr.get('Last-Modified') or (hit[3] if hit else None)
+                    if len(self.free_cache) >= 64 and key not in self.free_cache:
+                        self.free_cache.pop(next(iter(self.free_cache)))
+                    self.free_cache[key] = (time.monotonic() + cache_s, data, int(time.time()), modified)
+                    self.free_failed.pop(key, None)
+                return data
+            except Exception:
+                if not retry_route:
+                    raise
+
+    def _free_failure(self, url, args):
+        # A home card, detail page and voice request may follow in quick
+        # succession. Do not extend a cooldown just by reading it.
+        key = (url, tuple(sorted(args.items())))
+        now = time.monotonic()
+        if now < self.free_cooldown.get(url, 0) or now < self.free_failed.get(key, 0):
+            return
+        if len(self.free_failed) >= 64 and key not in self.free_failed:
+            self.free_failed.pop(next(iter(self.free_failed)))
+        self.free_failed[key] = now + WEATHER_FALLBACK_TTL
+        if url != MET_FORECAST_URL:
+            self.free_cache.pop(key, None)
+
+    async def _free_forecast(self, session, loc, *, preview=False, fields=None):
+        lat, lon = float(loc['lat']), float(loc['lon'])
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ValueError('invalid weather coordinates')
+        coords = {'latitude': f'{lat:.4f}', 'longitude': f'{lon:.4f}', 'timezone': 'auto'}
+        params = dict(coords, current='temperature_2m')
+        if fields is not None:
+            params.update(fields)
+        elif not preview:
+            params.update(
+                forecast_days=7, forecast_hours=24,
+                current='temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,dew_point_2m,visibility',
+                hourly='temperature_2m,weather_code,precipitation_probability,wind_speed_10m,wind_direction_10m,is_day',
+                daily='weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,wind_speed_10m_max,wind_direction_10m_dominant',
+            )
+        ll = {'lat': coords['latitude'], 'lon': coords['longitude']}
+        sources = (
+            ('open_meteo', OM_FORECAST_URL, params, WEATHER_TTL),
+            ('met_no', MET_FORECAST_URL, ll, 3600),
+            ('seven_timer', CIVIL_FORECAST_URL, dict(ll, product='civil', output='json'), 3600),
+        )
+        for source, url, args, ttl in sources:
+            try:
+                raw = await asyncio.wait_for(
+                    self._om_get_json(session, url, args, timeout_s=FREE_FORECAST_TIMEOUT, cache_s=ttl),
+                    timeout=FREE_FORECAST_TIMEOUT)
+                if source != 'open_meteo':
+                    model = _model_forecast(source, raw, loc, time.time())
+                    model['_cached'] = '_at' in raw
+                    # Reprojecting a cached model to the next period is not a
+                    # new observation. Keep its original receipt time.
+                    if '_at' in raw:
+                        model['_at'] = raw['_at']
+                    return source, model
+                current = raw.get('current') or {}
+                temp = _finite_float(current.get('temperature_2m'))
+                if temp is None or not -100 <= temp <= 70:
+                    raise ValueError('missing current temperature')
+                if 'weather_code' in params['current'] and not _om_code_ok(current.get('weather_code')):
+                    raise ValueError('missing weather condition')
+                if 'daily' in params and 'hourly' in params:
+                    _check_free_periods(raw, raw.get('_at', time.time()), days=params['forecast_days'],
+                                        daily_codes='weather_code' in params['daily'])
+                elif current.get('time'):
+                    zone = _weather_zone({'tz': raw.get('timezone') or loc.get('tz')})
+                    stamp = _free_datetime(current['time'], raw, zone).timestamp()
+                    if not -1800 <= time.time() - stamp <= 7200:
+                        raise ValueError('stale current temperature')
+                return source, raw
             except Exception as exc:
-                last_exc = exc
-                if idx + 1 < len(prx_list):
-                    continue
-                raise
-        raise last_exc or ConnectionError('open-meteo failed')
+                self._free_failure(url, args)
+                if source == 'seven_timer':
+                    raise ConnectionError('no usable public weather forecast') from exc
+                LOG.info('weather %s unavailable (%s), trying next provider', source, type(exc).__name__)
+
+    async def _free_air(self, session, lat, lon):
+        args = {'latitude': f'{lat:.4f}', 'longitude': f'{lon:.4f}', 'timezone': 'auto',
+                'current': 'pm2_5,pm10,nitrogen_dioxide,ozone,sulphur_dioxide,carbon_monoxide'}
+        try:
+            result = await asyncio.wait_for(
+                self._om_get_json(session, OM_AIR_URL, args, timeout_s=FREE_AIR_TIMEOUT, cache_s=3600),
+                timeout=FREE_AIR_TIMEOUT)
+            current = result.get('current')
+            if not isinstance(current, dict) or not any(_finite_float(current.get(k)) is not None
+                                                       for k in args['current'].split(',')):
+                raise ValueError('missing air quality')
+            if current.get('time'):
+                zone = _weather_zone({'tz': result.get('timezone')})
+                stamp = _free_datetime(current['time'], result, zone).timestamp()
+                if not -1800 <= time.time() - stamp <= 10800:
+                    raise ValueError('stale air quality')
+            return result
+        except Exception:
+            self._free_failure(OM_AIR_URL, args)
+            return None
 
     def _om_entry_from_raw(self, loc: dict, query_name: str = '') -> tuple[dict, dict] | None:
         lat_f = _finite_float(loc.get('latitude'))
         lon_f = _finite_float(loc.get('longitude'))
         name = str(loc.get('name') or '').strip()[:_CITY_NAME_MAX]
-        if not name or lat_f is None or lon_f is None:
+        if not name or lat_f is None or lon_f is None or abs(lat_f) > 90 or abs(lon_f) > 180:
             return None
         raw_id = loc.get('id')
         loc_id = f'OM{raw_id}' if raw_id is not None and str(raw_id).isdigit() else ''
@@ -1878,7 +3056,7 @@ class Weather:
             seen.add(dedup_k)
             if loc_entry['id']:
                 self._cache_put_loc_id(loc_entry['id'], loc_entry)
-            if loc_entry['name'] not in self.locs:
+            if loc_entry['name'] not in self.locs and loc_entry['name'] not in weather_cities():
                 self._cache_put_loc(loc_entry['name'], loc_entry)
             items.append(item)
             entries.append(loc_entry)
@@ -1887,7 +3065,8 @@ class Weather:
         return items, entries
 
     async def _om_search_cities(self, session, query: str, limit: int = 10) -> list[dict]:
-        items, _ = await self._om_search_raw(session, query, limit=limit)
+        items, _ = await asyncio.wait_for(self._om_search_raw(session, query, limit=limit),
+                                          timeout=FREE_FORECAST_TIMEOUT)
         return items
 
     async def _om_ensure_loc(self, session, city: str, loc_id=None) -> dict:
@@ -1899,7 +3078,7 @@ class Weather:
             wanted_id = str((load_config().get('city_ids') or {}).get(c) or '').strip()
 
         def _has_coords(obj) -> bool:
-            return isinstance(obj, dict) and _finite_float(obj.get('lat')) is not None and _finite_float(obj.get('lon')) is not None
+            return _city_point(obj) is not None
 
         # Reuse cached location carrying valid coordinates (either OM or QWeather)
         cached = self.locs_by_id.get(wanted_id) if wanted_id else None
@@ -1908,11 +3087,20 @@ class Weather:
             self._cache_put_loc(c, out_e)
             return out_e
         cand = self.locs.get(c)
-        if _has_coords(cand) and (not wanted_id or not wanted_id.startswith('OM') or cand.get('id') == wanted_id):
+        if _has_coords(cand) and (not wanted_id or cand.get('id') == wanted_id):
             return cand
         if _has_coords(self.loc) and self.loc.get('query') == c:
-            if not wanted_id or not wanted_id.startswith('OM') or self.loc.get('id') == wanted_id:
+            if not wanted_id or self.loc.get('id') == wanted_id:
                 return self.loc
+        selected = (load_config().get('city_ids') or {}).get(c) or ''
+        if c in weather_cities() and selected == wanted_id and not wanted_id.startswith('OMCN'):
+            saved = await asyncio.to_thread(_saved_city_points)
+            point = _city_point(saved.get(wanted_id or 'name:' + c))
+            if point:
+                entry = dict(point, query=c, name=c, id=wanted_id)
+                self._cache_put_loc(c, entry)
+                self._cache_put_loc_id(wanted_id, entry)
+                return entry
 
         # Built-in 94 Chinese cities carry verified coordinates: zero-latency direct weather fetch!
         base_c = c if c in _BUILTIN_CITY_COORDS else _om_strip_city_suffix(c)
@@ -1946,7 +3134,7 @@ class Weather:
                     timeout_s=6,
                 )
                 parsed = self._om_entry_from_raw(raw_obj, query_name=c)
-                if parsed is not None:
+                if parsed is not None and parsed[1]['id'] == wanted_id:
                     _, entry = parsed
                     self._cache_put_loc(c, entry)
                     self._cache_put_loc_id(entry['id'], entry)
@@ -1958,6 +3146,8 @@ class Weather:
         pick_e = None
         if wanted_id and wanted_id.startswith('OM'):
             pick_e = next((e for e in entries if e.get('id') == wanted_id), None)
+            if pick_e is None and wanted_id[2:].isdigit():
+                raise RuntimeError('selected city not found')
         if pick_e is None:
             pick_e = next((e for e in entries if e.get('name') == c), entries[0])
         entry = dict(pick_e, query=c)
@@ -1966,14 +3156,43 @@ class Weather:
             self._cache_put_loc_id(entry['id'], entry)
         return entry
 
+    async def _search_qw(self, session, host, key, query):
+        # Search shares authentication and accounting with the forecast. Keep
+        # typed queries in memory only. A search limit must not delay home weather.
+        cache = self.search_cache
+        async with self.search_lock:
+            now = time.monotonic()
+            hit = cache.get(query)
+            if hit and hit[0] > now:
+                return hit[1]
+            if cache is not self.search_cache or now < self.search_retry_at:
+                raise _QWDeferred('city search cooling down')
+            path = '/geo/v2/city/lookup'
+            args = {'location': query, 'number': 12, 'lang': 'zh'}
+            try:
+                result = await asyncio.wait_for(
+                    self._request_qw(session, host, key, path, args), timeout=QW_PRIMARY_TIMEOUT)
+            except _QWError as exc:
+                if cache is self.search_cache and (exc.status == '429' or (exc.status == '503' and exc.retry_after)):
+                    self.search_retry_at = time.monotonic() + _qw_retry_delay(path, 1, exc)
+                raise
+            if cache is not self.search_cache:
+                raise _QWDeferred('weather settings changed')
+            rows = result.get('location')
+            if not isinstance(rows, list) or not rows:
+                raise _QWError(204)
+            if len(cache) >= 12 and query not in cache:
+                cache.pop(next(iter(cache)))
+            cache[query] = (time.monotonic() + 300, rows[:12])
+            return cache[query][1]
+
     async def search_cities_ex(self, session, query: str) -> tuple[list[dict], str, str]:
         q = (query or '').strip()[:_CITY_NAME_MAX]
         if not q:
             return [], 'builtin', ''
+        self._sync_creds()
         host, key = weather_credentials()
-        await qweather_jwt_fast()
-        hdrs, used_jwt = qweather_headers(key)  # 2026-11-30 Claude
-        if not host or not hdrs:
+        if not host or not (key or await qweather_jwt_fast()):
             if session is None:
                 return _builtin_city_search(q), 'builtin', 'unconfigured'
             bi_hits = _builtin_city_search(q, limit=10)
@@ -1996,77 +3215,53 @@ class Weather:
             except Exception:
                 return bi_hits, 'builtin', 'error'
         try:
-            for attempt in (0, 1):
-                async with session.get(
-                    f'https://{host}/geo/v2/city/lookup',
-                    params={'location': q, 'number': 12, 'lang': 'zh'},
-                    headers=hdrs,
-                    timeout=aiohttp.ClientTimeout(total=4.5, sock_connect=3.5),
-                    allow_redirects=False,
-                ) as r:
-                    if used_jwt and attempt == 0 and r.status in (401, 403):
-                        if r.status == 401 or bool(key):
-                            qweather_jwt_rejected()
-                        if key:
-                            hdrs, used_jwt = {'X-QW-Api-Key': key}, False
-                            continue
-                        break
-                    raw = await _read_bounded(r.content, 256 * 1024)
-                    if r.status == 200 and len(raw) <= 256 * 1024:
-                        data = json.loads(raw.decode('utf-8'))
-                        code = str((data or {}).get('code') or '')
-                        if used_jwt and attempt == 0 and code in ('401', '403'):
-                            if code == '401' or bool(key):
-                                qweather_jwt_rejected()
-                            if key:
-                                hdrs, used_jwt = {'X-QW-Api-Key': key}, False
-                                continue
-                            break
-                        if code == '200':
-                            seen = set()
-                            items = []
-                            for loc in (data.get('location') or []):
-                                if not isinstance(loc, dict) or not loc.get('id'):
-                                    continue
-                                loc_id = str(loc['id']).strip()[:32]
-                                name = str(loc.get('name') or '').strip()[:_CITY_NAME_MAX]
-                                adm2 = str(loc.get('adm2') or '').strip()[:_CITY_NAME_MAX]
-                                adm1 = str(loc.get('adm1') or '').strip()[:_CITY_NAME_MAX]
-                                country = str(loc.get('country') or '').strip()[:30]
-                                dedup_k = (name, adm2, adm1, country)
-                                if not name or not loc_id or dedup_k in seen:
-                                    continue
-                                seen.add(dedup_k)
-                                loc_entry = {
-                                    'query': name,
-                                    'id': loc_id,
-                                    'name': name,
-                                    'adm1': adm1,
-                                    'adm2': adm2,
-                                    'country': country,
-                                    'tz': _clean_geo_tz(loc.get('tz')),
-                                    'lat': loc.get('lat'),
-                                    'lon': loc.get('lon'),
-                                }
-                                self._cache_put_loc_id(loc_id, loc_entry)
-                                if name not in self.locs:
-                                    self._cache_put_loc(name, loc_entry)
-                                items.append({
-                                    'id': loc_id,
-                                    'name': name,
-                                    'adm2': adm2,
-                                    'adm1': adm1,
-                                    'country': country,
-                                    'tz': loc_entry['tz'],
-                                    'sub': _format_city_sub(name, adm2, adm1, country),
-                                })
-                                if len(items) >= 10:
-                                    break
-                            return items, 'qweather', ''
-                        if code in ('404', '204'):
-                            hits = _builtin_city_search(q)
-                            return (hits, 'builtin', 'fallback') if hits else ([], 'qweather', 'not_found')
+            matches = await self._search_qw(session, host, key, q)
+            seen = set()
+            items = []
+            for loc in matches:
+                if not isinstance(loc, dict) or not loc.get('id') or not _city_point(loc):
+                    continue
+                loc_id = str(loc['id']).strip()[:32]
+                name = str(loc.get('name') or '').strip()[:_CITY_NAME_MAX]
+                adm2 = str(loc.get('adm2') or '').strip()[:_CITY_NAME_MAX]
+                adm1 = str(loc.get('adm1') or '').strip()[:_CITY_NAME_MAX]
+                country = str(loc.get('country') or '').strip()[:30]
+                dedup_k = (name, adm2, adm1, country)
+                if not name or not loc_id or dedup_k in seen:
+                    continue
+                seen.add(dedup_k)
+                loc_entry = {
+                    'query': name,
+                    'id': loc_id,
+                    'geo_at': int(time.time()),
+                    'name': name,
+                    'adm1': adm1,
+                    'adm2': adm2,
+                    'country': country,
+                    'tz': _clean_geo_tz(loc.get('tz')),
+                    'lat': loc.get('lat'),
+                    'lon': loc.get('lon'),
+                }
+                self._cache_put_loc_id(loc_id, loc_entry)
+                if name not in self.locs and name not in weather_cities():
+                    self._cache_put_loc(name, loc_entry)
+                items.append({
+                    'id': loc_id,
+                    'name': name,
+                    'adm2': adm2,
+                    'adm1': adm1,
+                    'country': country,
+                    'tz': loc_entry['tz'],
+                    'sub': _format_city_sub(name, adm2, adm1, country),
+                })
+                if len(items) >= 10:
                     break
+            if items:
+                return items, 'qweather', ''
+        except _QWError as exc:
+            if exc.status in ('404', '204'):
+                hits = _builtin_city_search(q)
+                return (hits, 'builtin', 'fallback') if hits else ([], 'qweather', 'not_found')
         except Exception:
             pass
         if session is not None:
@@ -2079,6 +3274,19 @@ class Weather:
     async def search_cities(self, session, query: str) -> list[dict]:
         items, _, _ = await self.search_cities_ex(session, query)
         return items
+
+    @staticmethod
+    def _summary_ttl(base, now):
+        # Reusing a 14-minute observation must not buy it another 15 minutes.
+        ttl = WEATHER_FALLBACK_TTL if base.pop('_fallback', False) or base.get('source') == 'open_meteo_fallback' else WEATHER_TTL
+        deadline = base.pop('_until', None)
+        if base.get('source') in ('qweather', 'open_meteo', 'open_meteo_fallback', 'met_no', 'seven_timer'):
+            # Rebuild the day-dependent fields at the city's midnight. Keep the
+            # original deadlines of observations and alerts, including on DST days.
+            local = dt.datetime.now(_weather_zone(base))
+            midnight = (local + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            ttl = min(ttl, max(0, midnight.timestamp() - local.timestamp()))
+        return ttl if deadline is None else min(ttl, max(0, deadline - now))
 
     async def get_with_seq(self, session, force=False):
         self._sync_creds()
@@ -2108,20 +3316,35 @@ class Weather:
             else:
                 self.last_force = now
             sig_before = self.cred_sig
+            key = self._request_key(city)
             try:
-                fetched_data = await self._fetch(session, city=city)
+                token = _QW_HOME.set(city == get_config_city())
+                manual = _QW_MANUAL.set(allow_force)
+                try:
+                    fetched_data = await self._fetch(session, city=city)
+                finally:
+                    _QW_MANUAL.reset(manual)
+                    _QW_HOME.reset(token)
                 self._sync_creds()
+                if self._request_key(city) != key or get_config_city() != city:
+                    self.loc = None
+                    return _WEATHER_UNAVAILABLE, 0
                 self.data = fetched_data
                 self.fetched = time.monotonic() if self.cred_sig == sig_before else None
-                self.ttl = WEATHER_FALLBACK_TTL if (self.data or {}).get('source') == 'open_meteo_fallback' else WEATHER_TTL
+                self.ttl = self._summary_ttl(self.data, time.monotonic())
                 self.failed = None
                 self.failed_city = None
                 self.seq += 1
                 base_u = (self.data or {}).get('updated') or 0
                 home_slot = (self.detail_map or {}).get(city)
-                if isinstance(home_slot, dict) and home_slot.get('data') and ((home_slot['data'].get('updated') or 0) < base_u):
+                if isinstance(home_slot, dict) and home_slot.get('data') and (
+                        (home_slot['data'].get('updated') or 0) < base_u
+                        or home_slot['data'].get('source') != self.data.get('source')):
                     home_slot['fetched'] = None
             except Exception as exc:
+                self._sync_creds()
+                if self._request_key(city) != key or get_config_city() != city:
+                    return _WEATHER_UNAVAILABLE, 0
                 self.failed = time.monotonic()
                 self.failed_city = city
                 LOG.warning('weather refresh failed: %s', type(exc).__name__)
@@ -2151,6 +3374,23 @@ class Weather:
             self.detail_map[city] = slot
         return slot
 
+    def _latest_alerts(self, city, old):
+        # A failed forecast must not discard a concurrent warning or undo
+        # an explicit all-clear. Only use a result for the exact same point.
+        now = time.time()
+        host, _ = weather_credentials()
+        point = _city_point(self.locs.get(city))
+        if host and point:
+            path = f"/weatheralert/v1/current/{point['lat']:.2f}/{point['lon']:.2f}"
+            hit = self.components.get((host, path, ()))
+            if hit:
+                raw = hit[2]
+                stamp = raw.get('_at', 0)
+                if stamp >= (old.get('alerts_at') or 0) and 0 <= now - stamp <= ALERT_KEEP:
+                    return _clean_alerts(raw['alerts'], as_of=now), stamp
+        live = _live_alerts(old, now)
+        return live, int(old.get('alerts_at') or 0) if live else 0
+
     async def get_detail_with_seq(self, session, force=False, city=None):
         self._sync_creds()
         home_city = get_config_city()
@@ -2166,8 +3406,11 @@ class Weather:
             if slot['failed'] is not None and now - slot['failed'] < WEATHER_RETRY:
                 return (slot['data'], slot['seq']) if slot['data'] else (_WEATHER_UNAVAILABLE, 0)
         lk = self.lock if is_home else self.detail_locks.setdefault(target, asyncio.Lock())
+        requested = self._request_key(target)
         async with lk:
             self._sync_creds()
+            if requested != self._request_key(target) or is_home != (target == get_config_city()):
+                return _WEATHER_UNAVAILABLE, 0
             now = time.monotonic()
             slot = self._slot(target)
             lf = self.last_force if is_home else slot['last_force']
@@ -2182,19 +3425,40 @@ class Weather:
                 if is_home:
                     self.last_force = now
             sig_before = self.cred_sig
+            key = self._request_key(target)
             try:
-                base, det = await self._fetch_detail(session, city=target)
+                token = _QW_HOME.set(is_home)
+                manual = _QW_MANUAL.set(allow_force)
+                try:
+                    base, det = await self._fetch_detail(session, city=target)
+                finally:
+                    _QW_MANUAL.reset(manual)
+                    _QW_HOME.reset(token)
                 self._sync_creds()
+                if (self._request_key(target) != key or self.detail_map.get(target) is not slot
+                        or is_home != (target == get_config_city())):
+                    return _WEATHER_UNAVAILABLE, 0
                 h24_missing = not det.get('hourly')
                 if h24_missing:
                     # 2026-12-03 Claude：逐小时预报这次没取到：先沿用上次的，5 分钟后再取（原来空着缓存 15 分钟）
-                    det['hourly'], det['hourly_at'] = _carry_hourly(slot['data'], det.get('updated') or time.time())
+                    det['hourly'], det['hourly_at'] = _carry_hourly(slot['data'], time.time())
+                missed = det.pop('_missed', None) or ()
+                if missed:
+                    # 2026-12-23 Claude r108：预警、生活指数这次没取到：先沿用上次的（预警要还没过期），5 分钟后再取
+                    old_det = slot['data'] or {}
+                    if 'alerts' in missed:
+                        det['alerts'], det['alerts_at'] = self._latest_alerts(target, old_det)
+                    if 'indices' in missed and [d.get('date') for d in (old_det.get('daily') or [])[:1]] == [d.get('date') for d in (det.get('daily') or [])[:1]]:
+                        det['indices'] = old_det.get('indices') or []
                 t_mono = time.monotonic()
+                base_ttl = self._summary_ttl(base, t_mono)
+                slot['base'] = base
                 slot['data'] = det
                 slot['fetched'] = t_mono if self.cred_sig == sig_before else None
                 slot['ttl'] = min(
-                    WEATHER_H24_RETRY if h24_missing else WEATHER_TTL,
+                    WEATHER_H24_RETRY if h24_missing or missed else WEATHER_TTL,
                     WEATHER_FALLBACK_TTL if det.get('source') == 'open_meteo_fallback' else WEATHER_TTL,
+                    base_ttl, max(0, det.pop('_alerts_until', t_mono + WEATHER_TTL) - t_mono),
                 )
                 slot['failed'] = None
                 self.detail_seq += 1
@@ -2203,15 +3467,33 @@ class Weather:
                     self.loc = self.locs.get(target)
                     self.data = base
                     self.fetched = t_mono if self.cred_sig == sig_before else None
-                    self.ttl = WEATHER_FALLBACK_TTL if base.get('source') == 'open_meteo_fallback' else WEATHER_TTL
+                    self.ttl = base_ttl
                     self.failed = None
                     self.failed_city = None
                     self.seq += 1
                     self.detail = det
                     self.detail_fetched = t_mono if self.cred_sig == sig_before else None
                     self.detail_failed = None
+                elif target in weather_cities()[1:] and det.get('now'):
+                    self.previews[target] = {'temp': det['now']['temp'], 'updated': det['updated']}
+                    age = max(0, time.time() - det['updated'])
+                    self.preview_due[target] = t_mono + max(0, QW_PREVIEW_TTL - age)
             except Exception as exc:
+                self._sync_creds()
+                if (self._request_key(target) != key or self.detail_map.get(target) is not slot
+                        or is_home != (target == get_config_city())):
+                    return _WEATHER_UNAVAILABLE, 0
                 slot['failed'] = time.monotonic()
+                previous = slot.get('data')
+                if previous:
+                    alerts, stamp = self._latest_alerts(target, previous)
+                    if (alerts, stamp) != (previous.get('alerts'), previous.get('alerts_at')):
+                        self.detail_seq += 1
+                        slot['data'] = dict(previous, alerts=alerts, alerts_at=stamp)
+                        slot['seq'] = self.detail_seq
+                        if is_home:
+                            self.detail = slot['data']
+                            self.seq += 1
                 if is_home and load_config()['city'] == target:
                     self.detail_failed = slot['failed']
                 LOG.warning('weather detail refresh failed (%s): %s', target, type(exc).__name__)
@@ -2219,117 +3501,21 @@ class Weather:
 
     async def _fetch_open_meteo(self, session, city=None, *, fallback: bool = False):
         city = (city or get_config_city()).strip()
-        loc = await self._om_ensure_loc(session, city)
-        lat, lon = float(loc['lat']), float(loc['lon'])
-        fc_params = {
-            'latitude': f'{lat:.4f}',
-            'longitude': f'{lon:.4f}',
-            'timezone': 'auto',
-            'forecast_days': 3,
-            'current': 'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m,wind_direction_10m',
-            'daily': 'weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_sum',
-        }
-        air_params = {
-            'latitude': f'{lat:.4f}',
-            'longitude': f'{lon:.4f}',
-            'timezone': 'auto',
-            'current': 'pm2_5,pm10,nitrogen_dioxide,ozone,sulphur_dioxide,carbon_monoxide',
-        }
-        fc_r, air_r = await asyncio.gather(
-            self._om_get_json(session, OM_FORECAST_URL, fc_params),
-            self._om_get_json(session, OM_AIR_URL, air_params),
-            return_exceptions=True,
-        )
-        if isinstance(fc_r, Exception) or not isinstance(fc_r, dict):
-            raise fc_r if isinstance(fc_r, Exception) else ConnectionError('open-meteo forecast failed')
-        tz_s = _clean_geo_tz(fc_r.get('timezone')) or loc.get('tz', '')
-        if tz_s and not loc.get('tz'):
-            loc = dict(loc, tz=tz_s)
-            self._cache_put_loc(city, loc)
-            if loc.get('id'):
-                self._cache_put_loc_id(loc['id'], loc)
-        cur = fc_r.get('current') or {}
-        if not isinstance(cur, dict) or _finite_float(cur.get('temperature_2m')) is None:
-            raise ConnectionError('open-meteo missing current')
-        is_day = True if cur.get('is_day') is None else bool(cur.get('is_day'))
-        now_txt, now_ic = _om_wmo_info(cur.get('weather_code'), is_day=is_day)
-        now_w_dir, now_w_sc = _om_wind_pair(cur.get('wind_direction_10m'), cur.get('wind_speed_10m'))
-        d_obj = fc_r.get('daily') or {}
-        d_dates = d_obj.get('time') or []
-        d_codes = d_obj.get('weather_code') or []
-        d_max = d_obj.get('temperature_2m_max') or []
-        d_min = d_obj.get('temperature_2m_min') or []
-        d_rise = d_obj.get('sunrise') or []
-        d_set = d_obj.get('sunset') or []
-        d_pr = d_obj.get('precipitation_sum') or []
-        daily = []
-        for i in range(min(3, len(d_dates))):
-            pm = d_pr[i] if i < len(d_pr) else None
-            cd = d_codes[i] if i < len(d_codes) else None
-            dt_txt, dt_ic = _om_wmo_info(cd, is_day=True, precip_mm=pm, is_daily=True)
-            nt_txt, nt_ic = _om_wmo_info(cd, is_day=False, precip_mm=pm, is_daily=True)
-            daily.append({
-                'date': str(d_dates[i])[:12],
-                'max': _om_num_str(d_max[i] if i < len(d_max) else None, 0, 4),
-                'min': _om_num_str(d_min[i] if i < len(d_min) else None, 0, 4),
-                'text': dt_txt[:12],
-                'icon': dt_ic,
-                'text_night': nt_txt[:12],
-                'icon_night': nt_ic,
-                'sunrise': _om_hhmm(d_rise[i] if i < len(d_rise) else ''),
-                'sunset': _om_hhmm(d_set[i] if i < len(d_set) else ''),
-            })
-        air_cur = (air_r.get('current') if isinstance(air_r, dict) else None) if not isinstance(air_r, Exception) else None
-        air_short, _ = _om_air_from_current(air_cur)
-        self.loc = loc
-        self._cache_put_loc(city, loc)
-        return {
-            'ok': True,
-            'source': 'open_meteo_fallback' if fallback else 'open_meteo',
-            'city': loc['name'],
-            'tz': tz_s,
-            'cities': weather_cities(),
-            'updated': int(time.time()),
-            'now': {
-                'temp': _om_num_str(cur.get('temperature_2m'), 0, 4),
-                'feels': _om_num_str(cur.get('apparent_temperature'), 0, 4),
-                'text': now_txt[:12],
-                'icon': now_ic,
-                'humidity': _om_num_str(cur.get('relative_humidity_2m'), 0, 4),
-                'wind_dir': now_w_dir,
-                'wind_scale': now_w_sc,
-            },
-            'daily': daily,
-            'air': air_short,
-        }
+        base, _ = await self._fetch_detail_open_meteo(session, city=city, fallback=fallback)
+        self.loc = self.locs.get(city)
+        return base
 
     async def _fetch_detail_open_meteo(self, session, city=None, *, fallback: bool = False):
         target = (city or get_config_city()).strip()
-        loc = await self._om_ensure_loc(session, target)
+        loc = await asyncio.wait_for(self._om_ensure_loc(session, target), timeout=FREE_FORECAST_TIMEOUT)
         lat, lon = float(loc['lat']), float(loc['lon'])
-        fc_params = {
-            'latitude': f'{lat:.4f}',
-            'longitude': f'{lon:.4f}',
-            'timezone': 'auto',
-            'forecast_days': 7,
-            'forecast_hours': 24,
-            'current': 'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m,dew_point_2m,visibility',
-            'hourly': 'temperature_2m,weather_code,precipitation_probability,wind_speed_10m,wind_direction_10m,is_day',
-            'daily': 'weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,wind_speed_10m_max,wind_direction_10m_dominant',
-        }
-        air_params = {
-            'latitude': f'{lat:.4f}',
-            'longitude': f'{lon:.4f}',
-            'timezone': 'auto',
-            'current': 'pm2_5,pm10,nitrogen_dioxide,ozone,sulphur_dioxide,carbon_monoxide',
-        }
-        fc_r, air_r = await asyncio.gather(
-            self._om_get_json(session, OM_FORECAST_URL, fc_params),
-            self._om_get_json(session, OM_AIR_URL, air_params),
+        forecast, air_r = await asyncio.gather(
+            self._free_forecast(session, loc), self._free_air(session, lat, lon),
             return_exceptions=True,
         )
-        if isinstance(fc_r, Exception) or not isinstance(fc_r, dict):
-            raise fc_r if isinstance(fc_r, Exception) else ConnectionError('open-meteo detail failed')
+        if isinstance(forecast, BaseException):
+            raise forecast
+        provider, fc_r = forecast
         tz_s = _clean_geo_tz(fc_r.get('timezone')) or loc.get('tz', '')
         if tz_s and not loc.get('tz'):
             loc = dict(loc, tz=tz_s)
@@ -2350,14 +3536,19 @@ class Weather:
             raise ConnectionError('open-meteo missing current')
         is_day = True if cur.get('is_day') is None else bool(cur.get('is_day'))
         now_txt, now_ic = _om_wmo_info(cur.get('weather_code'), is_day=is_day)
-        now_w_dir, now_w_sc = _om_wind_pair(cur.get('wind_direction_10m'), cur.get('wind_speed_10m'))
-        vis_f = _finite_float(cur.get('visibility'))
+        now_w_dir, now_w_sc = _om_wind_pair(cur.get('wind_direction_10m'), cur.get('wind_speed_10m'), cur.get('wind_class'))
+        vis_f = _wx_metric(cur.get('visibility'))
         vis_s = ''
         if vis_f is not None:
             v_km = max(0.0, vis_f / 1000.0)
             vis_s = f'{v_km:.1f}' if v_km < 10.0 else str(int(round(v_km)))
 
-        d_obj = fc_r.get('daily') or {}
+        # Ignore malformed optional columns without throwing away validated
+        # temperatures, dates and conditions or switching to another provider.
+        def columns(name):
+            return {key: values for key, values in fc_r[name].items() if isinstance(values, list)}
+
+        d_obj = columns('daily')
         d_dates = d_obj.get('time') or []
         d_codes = d_obj.get('weather_code') or []
         d_max = d_obj.get('temperature_2m_max') or []
@@ -2368,13 +3559,15 @@ class Weather:
         d_pr = d_obj.get('precipitation_sum') or []
         d_ws = d_obj.get('wind_speed_10m_max') or []
         d_wd = d_obj.get('wind_direction_10m_dominant') or []
+        d_class = d_obj.get('wind_class') or []
         daily7 = []
         for i in range(min(7, len(d_dates))):
-            pm = d_pr[i] if i < len(d_pr) else None
+            pm = _wx_metric(d_pr[i]) if i < len(d_pr) else None
             cd = d_codes[i] if i < len(d_codes) else None
             dt_txt, dt_ic = _om_wmo_info(cd, is_day=True, precip_mm=pm, is_daily=True)
             nt_txt, nt_ic = _om_wmo_info(cd, is_day=False, precip_mm=pm, is_daily=True)
-            wd_s, ws_s = _om_wind_pair(d_wd[i] if i < len(d_wd) else None, d_ws[i] if i < len(d_ws) else None)
+            wd_s, ws_s = _om_wind_pair(d_wd[i] if i < len(d_wd) else None, d_ws[i] if i < len(d_ws) else None,
+                                       d_class[i] if i < len(d_class) else 0)
             daily7.append({
                 'date': str(d_dates[i])[:12],
                 'max': _om_num_str(d_max[i] if i < len(d_max) else None, 0, 5),
@@ -2388,8 +3581,8 @@ class Weather:
                 'moonrise': '',
                 'moonset': '',
                 'moon_phase': '',
-                'uv': _om_num_str(d_uv[i] if i < len(d_uv) else None, 0, 4),
-                'humidity': _om_num_str(cur.get('relative_humidity_2m'), 0, 4) if i == 0 else '',
+                'uv': _om_num_str(_wx_metric(d_uv[i]) if i < len(d_uv) else None, 0, 4),
+                'humidity': _om_num_str(_wx_metric(cur.get('relative_humidity_2m'), 100), 0, 4) if i == 0 else '',
                 'vis': vis_s if i == 0 else '',
                 'precip': _om_num_str(pm, 1, 6),
                 'wind_dir': wd_s,
@@ -2398,13 +3591,14 @@ class Weather:
                 'wind_scale_night': ws_s,
             })
 
-        h_obj = fc_r.get('hourly') or {}
+        h_obj = columns('hourly')
         h_times = h_obj.get('time') or []
         h_temps = h_obj.get('temperature_2m') or []
         h_codes = h_obj.get('weather_code') or []
         h_pops = h_obj.get('precipitation_probability') or []
         h_ws = h_obj.get('wind_speed_10m') or []
         h_wd = h_obj.get('wind_direction_10m') or []
+        h_class = h_obj.get('wind_class') or []
         h_day = h_obj.get('is_day') or []
         cur_hour_key = str(cur.get('time') or '')[:13]
         start_i = 0
@@ -2416,33 +3610,27 @@ class Weather:
         hourly = []
         for i in range(start_i, min(len(h_times), start_i + 24)):
             fxt = str(h_times[i] or '')
-            hm = _om_hhmm(fxt)
+            parsed_dt = _free_datetime(fxt, fc_r, city_zi or _weather_zone(loc))
+            hm = parsed_dt.strftime('%H:%M')
             h_is_day = bool(h_day[i]) if i < len(h_day) and h_day[i] is not None else (6 <= int(hm[:2] or '12') < 19)
             htxt, hic = _om_wmo_info(h_codes[i] if i < len(h_codes) else None, is_day=h_is_day)
-            hw_dir, hw_sc = _om_wind_pair(h_wd[i] if i < len(h_wd) else None, h_ws[i] if i < len(h_ws) else None)
+            hw_dir, hw_sc = _om_wind_pair(h_wd[i] if i < len(h_wd) else None, h_ws[i] if i < len(h_ws) else None,
+                                         h_class[i] if i < len(h_class) else 0)
             item_h = {
                 'time': hm or fxt[:5],
                 'temp': _om_num_str(h_temps[i] if i < len(h_temps) else None, 0, 5),
                 'icon': hic,
                 'text': htxt[:12],
-                'pop': _om_num_str(h_pops[i] if i < len(h_pops) else 0, 0, 4),
+                'pop': _om_num_str(_wx_metric(h_pops[i], 100) if i < len(h_pops) else None, 0, 4),
+                'interval': fc_r.get('interval', 3600),
                 'wind_dir': hw_dir,
                 'wind_scale': hw_sc,
             }
-            with contextlib.suppress(ValueError, TypeError):
-                if fxt:
-                    parsed_dt = dt.datetime.fromisoformat(fxt)
-                    if parsed_dt.tzinfo is None:
-                        if city_zi is not None:
-                            parsed_dt = parsed_dt.replace(tzinfo=city_zi)
-                            item_h['ts'] = int(parsed_dt.timestamp())
-                    else:
-                        item_h['ts'] = int(parsed_dt.timestamp())
+            item_h['ts'] = int(parsed_dt.timestamp())
             hourly.append(item_h)
 
         air_cur = (air_r.get('current') if isinstance(air_r, dict) else None) if not isinstance(air_r, Exception) else None
         air_short, air_detail = _om_air_from_current(air_cur)
-        d0 = daily7[0] if daily7 else {}
         indices = _om_build_indices(
             cur.get('temperature_2m'),
             d_max[0] if d_max else None,
@@ -2450,11 +3638,14 @@ class Weather:
             cur.get('relative_humidity_2m'),
             now_w_sc,
             d_uv[0] if d_uv else None,
-            d_pr[0] if d_pr else cur.get('precipitation'),
+            d_pr[0] if d_pr else None,
             (air_short or {}).get('aqi'),
         )
-        ts = int(time.time())
-        src_tag = 'open_meteo_fallback' if fallback else 'open_meteo'
+        ts = fc_r.get('_at', int(time.time()))
+        src_tag = 'open_meteo_fallback' if fallback and provider == 'open_meteo' else provider
+        if provider != 'open_meteo':
+            # No UV, precipitation or observation data in the backup model.
+            indices = [x for x in indices if x['type'] == '3']
         obs_hm = _om_hhmm(cur.get('time'))
         base = {
             'ok': True,
@@ -2468,7 +3659,7 @@ class Weather:
                 'feels': _om_num_str(cur.get('apparent_temperature'), 0, 4),
                 'text': now_txt[:12],
                 'icon': now_ic,
-                'humidity': _om_num_str(cur.get('relative_humidity_2m'), 0, 4),
+                'humidity': _om_num_str(_wx_metric(cur.get('relative_humidity_2m'), 100), 0, 4),
                 'wind_dir': now_w_dir,
                 'wind_scale': now_w_sc,
             },
@@ -2499,14 +3690,14 @@ class Weather:
                 'feels': _om_num_str(cur.get('apparent_temperature'), 0, 5),
                 'text': now_txt[:14],
                 'icon': now_ic,
-                'humidity': _om_num_str(cur.get('relative_humidity_2m'), 0, 4),
+                'humidity': _om_num_str(_wx_metric(cur.get('relative_humidity_2m'), 100), 0, 4),
                 'wind_dir': now_w_dir,
                 'wind_scale': now_w_sc,
-                'wind_speed': _om_num_str(cur.get('wind_speed_10m'), 0, 6),
-                'pressure': _om_num_str(cur.get('surface_pressure'), 0, 6),
+                'wind_speed': _om_num_str(_wx_metric(cur.get('wind_speed_10m')), 0, 6),
+                'pressure': _om_num_str(_wx_metric(cur.get('surface_pressure')), 0, 6),
                 'vis': vis_s,
-                'precip': _om_num_str(cur.get('precipitation'), 1, 6) or (d0.get('precip') or '0.0'),
-                'cloud': _om_num_str(cur.get('cloud_cover'), 0, 4),
+                'precip': _om_num_str(_wx_metric(cur.get('precipitation')), 1, 6),
+                'cloud': _om_num_str(_wx_metric(cur.get('cloud_cover'), 100), 0, 4),
                 'dew': _om_num_str(cur.get('dew_point_2m'), 0, 5),
             },
             'hourly': hourly,
@@ -2514,8 +3705,19 @@ class Weather:
             'daily': daily7,
             'air': air_detail,
             'indices': indices,
-            'alerts': [],
+            'alerts': [],          # Open-Meteo 没有官方预警
+            'alerts_at': 0,
         }
+        if '_until' in fc_r:
+            base['_until'] = fc_r['_until']
+        if provider != 'open_meteo':
+            base['model_at'] = det['model_at'] = fc_r['model_at']
+            base['obs_hm'] = obs_hm
+            if provider == 'seven_timer':
+                det['now']['cloud_range'] = cur.get('cloud_range', '')
+        if fallback:
+            base['_fallback'] = True
+            det['_missed'] = ['alerts']
         return base, det
 
     async def _fetch(self, session, city=None):
@@ -2527,10 +3729,11 @@ class Weather:
                 return await self._fetch_open_meteo(session, city=city, fallback=bool(host and jwt_cfg))
             raise RuntimeError('weather not configured')
         try:
-            return await self._fetch_qweather(session, host, key, city=city)
+            return await asyncio.wait_for(self._fetch_qweather(session, host, key, city=city),
+                                          timeout=QW_PRIMARY_TIMEOUT)
         except Exception as exc:
             if session is not None:
-                LOG.warning('qweather summary failed (%s), falling back to Open-Meteo', type(exc).__name__)
+                LOG.warning('qweather summary failed (%s), trying public forecasts', type(exc).__name__)
                 return await self._fetch_open_meteo(session, city=city, fallback=True)
             raise
 
@@ -2543,9 +3746,17 @@ class Weather:
                 return await self._get(session, host, key, f'/airquality/v1/current/{lat:.2f}/{lon:.2f}')
             return None
 
+        async def _days():
+            # The summary uses the first three days. The detail page and the
+            # background refresh reuse the very same seven-day response.
+            try:
+                return await self._get(session, host, key, 'forecast:daily7', {'location': loc['id']})
+            except ConnectionError:
+                return await self._get(session, host, key, 'forecast:daily3', {'location': loc['id']})
+
         now_r, d3_r, aq_v1 = await asyncio.gather(
-            self._get(session, host, key, '/v7/weather/now', {'location': loc['id']}),
-            self._get(session, host, key, '/v7/weather/3d', {'location': loc['id']}),
+            self._get(session, host, key, 'forecast:current', {'location': loc['id']}),
+            _days(),
             _safe_air_v1(),
         )
         n = now_r.get('now') or {}
@@ -2564,14 +3775,9 @@ class Weather:
             pick = next((i for i in idx if i.get('code') == 'cn-mee'), idx[0] if idx else None)
             if pick and pick.get('aqi') is not None:
                 air = {'aqi': s(pick.get('aqiDisplay') or pick.get('aqi'), 5), 'category': s(pick.get('category'), 8)}
-        if air is None:
-            with contextlib.suppress(Exception):
-                aq = await self._get(session, host, key, '/v7/air/now', {'location': loc['id']})
-                a = aq.get('now') or {}
-                if a.get('aqi'):
-                    air = {'aqi': s(a.get('aqi'), 5), 'category': s(a.get('category'), 8)}
         self.loc = loc
-        return {'ok': True, 'source': 'qweather', 'city': loc['name'], 'tz': loc.get('tz', ''), 'cities': weather_cities(), 'updated': int(time.time()),
+        return {'ok': True, 'source': 'qweather', 'city': loc['name'], 'tz': loc.get('tz', ''), 'cities': weather_cities(),
+                'updated': now_r.get('_at', int(time.time())), '_until': now_r.get('_until'),
                 'now': {'temp': s(n.get('temp'), 4), 'feels': s(n.get('feelsLike'), 4), 'text': s(n.get('text')),
                         'icon': s(n.get('icon'), 4), 'humidity': s(n.get('humidity'), 4),
                         'wind_dir': s(n.get('windDir')), 'wind_scale': s(n.get('windScale'), 6)},
@@ -2586,10 +3792,11 @@ class Weather:
                 return await self._fetch_detail_open_meteo(session, city=city, fallback=bool(host and jwt_cfg))
             raise RuntimeError('weather not configured')
         try:
-            return await self._fetch_detail_qweather(session, host, key, city=city)
+            return await asyncio.wait_for(self._fetch_detail_qweather(session, host, key, city=city),
+                                          timeout=QW_PRIMARY_TIMEOUT)
         except Exception as exc:
             if session is not None:
-                LOG.warning('qweather detail failed (%s: %s), falling back to Open-Meteo', city or get_config_city(), type(exc).__name__)
+                LOG.warning('qweather detail failed (%s: %s), trying public forecasts', city or get_config_city(), type(exc).__name__)
                 return await self._fetch_detail_open_meteo(session, city=city, fallback=True)
             raise
 
@@ -2599,9 +3806,9 @@ class Weather:
         self._cache_put_loc(city, loc)
         s = lambda v, lim=16: str(v)[:lim] if v is not None else ''
         tasks = [
-            self._get(session, host, key, '/v7/weather/now', {'location': loc['id']}),
-            self._get(session, host, key, '/v7/weather/7d', {'location': loc['id']}),
-            self._get(session, host, key, '/v7/weather/24h', {'location': loc['id']}),
+            self._get(session, host, key, 'forecast:current', {'location': loc['id']}),
+            self._get(session, host, key, 'forecast:daily7', {'location': loc['id']}),
+            self._get(session, host, key, 'forecast:hourly', {'location': loc['id']}),
             self._get(session, host, key, '/v7/indices/1d', {'location': loc['id'], 'type': '1,2,3,5,8,9,15,16'}),
         ]
         has_coord = False
@@ -2618,13 +3825,13 @@ class Weather:
             raise now_r if isinstance(now_r, Exception) else RuntimeError('weather now failed')
         d7_r = res[1] if not isinstance(res[1], Exception) and isinstance(res[1], dict) else None
         if d7_r is None:
-            d7_r = await self._get(session, host, key, '/v7/weather/3d', {'location': loc['id']})
+            d7_r = await self._get(session, host, key, 'forecast:daily3', {'location': loc['id']})
         h24_r = res[2] if not isinstance(res[2], Exception) and isinstance(res[2], dict) else None
-        if not (h24_r or {}).get('hourly'):
+        if not (h24_r or {}).get('hourly') and not isinstance(res[2], (_QWDeferred, _QWBudget)):
             # 2026-12-03 Claude：逐小时预报偶尔一次取不到（12-03 14:00 就空了一次），马上再取一次
             LOG.warning('weather 24h missing (%s): %s, retrying once', city, type(res[2]).__name__)
             try:
-                h24_r = await self._get(session, host, key, '/v7/weather/24h', {'location': loc['id']})
+                h24_r = await self._get(session, host, key, 'forecast:hourly', {'location': loc['id']})
             except Exception as exc:  # noqa: BLE001
                 LOG.warning('weather 24h retry failed (%s): %s', city, type(exc).__name__)
                 h24_r = {}
@@ -2633,6 +3840,7 @@ class Weather:
         idx_r = res[3] if not isinstance(res[3], Exception) and isinstance(res[3], dict) else {}
         aq_r = res[4] if has_coord and not isinstance(res[4], Exception) and isinstance(res[4], dict) else None
         al_r = res[5] if has_coord and not isinstance(res[5], Exception) and isinstance(res[5], dict) else {}
+        missed = [k for k, r in (('indices', res[3]), ('alerts', res[5] if has_coord else {})) if not isinstance(r, dict)]
 
         n = now_r.get('now') or {}
         daily7 = []
@@ -2677,7 +3885,7 @@ class Weather:
                 }
                 with contextlib.suppress(ValueError, TypeError):
                     if fxt:
-                        item_h['ts'] = int(dt.datetime.fromisoformat(fxt).timestamp())
+                        item_h['ts'] = int(dt.datetime.fromisoformat(fxt.replace('Z', '+00:00')).timestamp())
                 hourly.append(item_h)
 
         air_short = None
@@ -2686,16 +3894,16 @@ class Weather:
             idx_list = [i for i in (aq_r.get('indexes') or []) if isinstance(i, dict)]
             pick = next((i for i in idx_list if i.get('code') == 'cn-mee'), idx_list[0] if idx_list else None)
             pols = []
-            for p_it in (aq_r.get('pollutants') or [])[:8]:
+            pollutants = aq_r.get('pollutants')
+            for p_it in pollutants[:8] if isinstance(pollutants, list) else ():
                 if not isinstance(p_it, dict):
                     continue
                 code = str(p_it.get('code') or '').lower()
                 conc = p_it.get('concentration') if isinstance(p_it.get('concentration'), dict) else {}
-                val = conc.get('value')
-                if isinstance(val, (int, float)):
-                    v_str = f'{val:.1f}' if code == 'co' else (str(int(round(val))) if abs(val - round(val)) < 0.05 else f'{val:.1f}')
-                else:
-                    v_str = s(val, 8)
+                val = _finite_float(conc.get('value'))
+                if val is None or val < 0:
+                    continue
+                v_str = f'{val:.1f}' if code == 'co' else (str(int(round(val))) if abs(val - round(val)) < 0.05 else f'{val:.1f}')
                 pols.append({
                     'code': code[:10],
                     'name': _POLLUTANT_LABELS.get(code, s(p_it.get('name'), 10)),
@@ -2710,7 +3918,8 @@ class Weather:
                 pri_code = str(pri.get('code') or '').lower()
                 hlth = pick.get('health') if isinstance(pick.get('health'), dict) else {}
                 adv = hlth.get('advice') if isinstance(hlth.get('advice'), dict) else {}
-                adv_txt = ' '.join(x for x in (s(adv.get('generalPopulation'), 80), s(adv.get('sensitivePopulation'), 80)) if x)
+                advice = (s(adv.get('generalPopulation'), 80), s(adv.get('sensitivePopulation'), 80))
+                adv_txt = ' '.join(dict.fromkeys(x for x in advice if x))
                 air_detail = {
                     'aqi': aqi_s,
                     'category': cat_s,
@@ -2719,21 +3928,6 @@ class Weather:
                     'advice': adv_txt[:160],
                     'pollutants': pols,
                 }
-        if air_short is None:
-            with contextlib.suppress(Exception):
-                aq2 = await self._get(session, host, key, '/v7/air/now', {'location': loc['id']})
-                a = aq2.get('now') or {}
-                if a.get('aqi'):
-                    air_short = {'aqi': s(a.get('aqi'), 5), 'category': s(a.get('category'), 8)}
-                    pols = []
-                    for k_code, lbl, unit in (('pm2p5', 'PM2.5', 'μg/m³'), ('pm10', 'PM10', 'μg/m³'),
-                                              ('no2', 'NO₂', 'μg/m³'), ('o3', 'O₃', 'μg/m³'),
-                                              ('so2', 'SO₂', 'μg/m³'), ('co', 'CO', 'mg/m³')):
-                        if a.get(k_code) is not None:
-                            pols.append({'code': k_code, 'name': lbl, 'value': s(a.get(k_code), 8), 'unit': unit})
-                    air_detail = {'aqi': air_short['aqi'], 'category': air_short['category'],
-                                  'primary': s(a.get('primary'), 12), 'effect': '', 'advice': '', 'pollutants': pols}
-
         indices = []
         want_order = {'3': 0, '9': 1, '1': 2, '5': 3, '8': 4, '2': 5, '16': 6, '15': 7}
         raw_idx = [x for x in (idx_r.get('daily') or []) if isinstance(x, dict)]
@@ -2747,22 +3941,7 @@ class Weather:
                 'text': s(x.get('text'), 180),
             })
 
-        alerts = []
-        for al in (al_r.get('alerts') or [])[:4]:
-            if not isinstance(al, dict):
-                continue
-            ev = al.get('eventType')
-            ev_name = s(ev.get('name') if isinstance(ev, dict) else ev, 20)
-            col = al.get('color')
-            col_code = s(col.get('code') if isinstance(col, dict) else al.get('severity'), 12).lower()
-            title = s(al.get('headline') or al.get('title') or ev_name, 60)
-            if title:
-                alerts.append({
-                    'title': title,
-                    'type': ev_name,
-                    'color': col_code,
-                    'text': s(al.get('description') or al.get('text'), 500),
-                })
+        alerts = _clean_alerts(al_r.get('alerts'), as_of=time.time())
 
         ts = int(time.time())
         obs_m = re.search(r'T(\d{2}:\d{2})', s(n.get('obsTime'), 28))
@@ -2816,16 +3995,25 @@ class Weather:
                 'pressure': s(n.get('pressure'), 6),
                 'vis': s(n.get('vis'), 6),
                 'precip': s(n.get('precip'), 6),
+                'uv': s(n.get('uvIndex'), 4),
                 'cloud': s(n.get('cloud'), 4),
                 'dew': s(n.get('dew'), 5),
             },
             'hourly': hourly,
-            'hourly_at': ts if hourly else 0,
+            'hourly_at': h24_r.get('_hourly_at', ts) if hourly else 0,
             'daily': daily7,
             'air': air_detail,
             'indices': indices,
             'alerts': alerts,
+            'alerts_at': 0 if 'alerts' in missed else al_r.get('_at', ts),
         }
+        base['updated'] = det['updated'] = now_r.get('_at', ts)
+        if '_until' in now_r:
+            base['_until'] = now_r['_until']
+        if '_until' in al_r:
+            det['_alerts_until'] = al_r['_until']
+        if missed:
+            det['_missed'] = missed
         return base, det
 
 
@@ -3146,7 +4334,7 @@ def _transcode_to_voice_mp3(raw_bytes: bytes, is_raw_pcm16: bool = False) -> tup
             samples.byteswap()
         peak = max((abs(x) for x in samples), default=0)
         if peak < 35:
-            raise ValueError('没有录到声音，请检查机身顶部麦克风开关是否已打开')
+            raise ValueError('没有录到声音，请检查机身上的麦克风开关是否已打开')
         dur = min(MAX_VOICE_SEC, round(len(pcm_even) / 32000.0, 1))
         cmd = [
             'ffmpeg', '-nostdin', '-v', 'error', '-threads', '1', '-filter_threads', '1',
@@ -3231,6 +4419,9 @@ class Inbox:
         self._path_sig = _reg_file_sig(self.path)
         self._stamped = False
         self.items = self._load()
+        self.family_path = self.path.parent / 'message_family.json'
+        self._family_sig = _reg_file_sig(self.family_path)
+        self.family = self._load_family()
         self.quick_path = self.path.parent / 'quick_replies.json'
         self._quick_sig = _reg_file_sig(self.quick_path)
         self.quick = self._load_quick()
@@ -3249,6 +4440,11 @@ class Inbox:
             self.items = self._load()
             self._save_stamped_locked()
             self._prune_voices_locked(self.items)
+            self.version += 1
+        f_sig = _reg_file_sig(self.family_path)
+        if f_sig != self._family_sig:
+            self._family_sig = f_sig
+            self.family = self._load_family()
             self.version += 1
         q_sig = _reg_file_sig(self.quick_path)
         if q_sig != self._quick_sig:
@@ -3294,10 +4490,7 @@ class Inbox:
 
     def _load(self):
         _harden_private_dir(self.path.parent)
-        try:
-            raw = json.loads(_read_regular_bytes(self.path, 512 * 1024, private=True).decode('utf-8'))
-        except (OSError, ValueError, UnicodeDecodeError):
-            return []
+        raw = _stored_json(self.path, 512 * 1024, list)
         out = []
         for m in raw if isinstance(raw, list) else []:
             if (isinstance(m, dict) and isinstance(m.get('id'), str) and re.fullmatch(r'[0-9a-f]{12}', m['id'])
@@ -3313,13 +4506,13 @@ class Inbox:
                 item = {'id': m['id'], 'text': m['text'][:MAX_MSG_CHARS], 'at': m['at'],
                         'read_at': read_at if (type(read_at) in (int, float) and math.isfinite(read_at)) else None,
                         'source': src, 'kind': kind, 'duration': dur,
-                        'who': m.get('who') if m.get('who') in FAMILY else '', 'transcript': tr[:MAX_TRANSCRIPT],
+                        'who': _family_name(m.get('who')), 'transcript': tr[:MAX_TRANSCRIPT],
                         'tag': 'remind' if due else ('home' if tag == 'home' else ''), 'due': due,
                         'fired': bool(m.get('fired')) if due else False}
                 rp, days = parse_repeat(m.get('repeat'), m.get('days')) if due else (None, None)
-                if rp and (rp != 'weekly' or days):
+                if rp and (rp not in ('weekly', 'monthly') or days):
                     item['repeat'] = rp
-                    if rp == 'weekly':
+                    if days:
                         item['days'] = days
                 if due and _zone_named(m.get('tz')) is not None:   # set by clock time, in this zone
                     item['tz'] = m['tz']
@@ -3334,6 +4527,9 @@ class Inbox:
     def _prune_voices_locked(self, keep_items):
         if not self.voice_dir.exists() or self.voice_dir.is_symlink():
             return
+        with contextlib.suppress(OSError):   # the list was damaged lately and set aside: keep the recordings it names
+            if time.time() - self.path.with_name(self.path.name + '.bad').stat().st_ctime < 30 * 86400:
+                return
         keep_ids = {m['id'] for m in keep_items if m.get('kind') == 'voice'}
         with contextlib.suppress(OSError):
             for entry in os.scandir(self.voice_dir):
@@ -3355,7 +4551,7 @@ class Inbox:
         with self.lock:
             self._check_rate_locked(time.monotonic())
 
-    def add(self, text, source='phone', who='', tag='', due=None, repeat=None, days=None, wall=None):
+    def add(self, text, source='phone', who='', tag='', due=None, repeat=None, days=None, wall=None, *, strict_who=False):
         """wall: the reminder was set by clock time (keeps it across a time-zone switch), not 「N 分钟后」;
         None: repeating ones are, one-offs are not."""
         if source not in ('phone', 'screen'):
@@ -3369,13 +4565,16 @@ class Inbox:
         zone_key = None
         if due is not None:
             if isinstance(due, bool) or type(due) not in (int, float) or not (now + 20 <= due <= now + REMIND_AHEAD_MAX):
-                raise ValueError('提醒时间要在 8 天以内的将来')
+                raise ValueError('提醒时间要在一年以内的将来')
+            if rp == 'monthly' and days and not rdays:
+                raise ValueError('每月几号没听清')
             tag = 'remind'
             tz_in = _local_tz()
             if wall or (wall is None and rp):
                 zone_key = _tz_key(tz_in)
-            if rp == 'weekly' and not rdays:
-                rdays = [dt.datetime.fromtimestamp(due, tz_in).isoweekday()]
+            if rp in ('weekly', 'monthly') and not rdays:
+                due_d = dt.datetime.fromtimestamp(due, tz_in)
+                rdays = [due_d.isoweekday() if rp == 'weekly' else due_d.day]
             if rp and not _repeat_hits(dt.datetime.fromtimestamp(due, tz_in), rp, rdays):
                 due = remind_next(due, rp, rdays)   # the first day that fits the rule, same time
                 if due is None:
@@ -3385,14 +4584,24 @@ class Inbox:
         mono = time.monotonic()
         with self.lock:
             self._sync_disk_locked()
+            if strict_who and who and who not in self.family:
+                raise FamilyChanged('该成员已更改，未发送，请重新选择署名')
+            if due is not None:
+                coming = [m for m in self.items if m.get('due') and not m.get('fired')]
+                want = _series({'text': text, 'who': who if who in self.family else '', 'repeat': rp, 'days': rdays})
+                twin = next((m for m in coming if abs(m['due'] - due) < 60 and _series(m) == want), None)
+                if twin is not None:   # said twice, or sent again after a timeout: one is enough
+                    return dict(twin, existing=True)
+                if len(coming) >= MAX_PENDING:   # the oldest one used to be dropped without a word
+                    raise ValueError(f'还没到点的提醒最多 {MAX_PENDING} 条，先取消几条再加')
             self._check_rate_locked(mono)
             item = {'id': secrets.token_hex(6), 'text': text, 'at': now, 'read_at': None,
                     'source': source, 'kind': 'text', 'duration': 0.0,
-                    'who': who if who in FAMILY else '', 'transcript': '', 'tag': tag,
+                    'who': who if who in self.family else '', 'transcript': '', 'tag': tag,
                     'due': float(due) if due is not None else None, 'fired': False}
             if rp:
                 item['repeat'] = rp
-                if rp == 'weekly':
+                if rdays:
                     item['days'] = rdays
             if zone_key:
                 item['tz'] = zone_key
@@ -3405,7 +4614,7 @@ class Inbox:
             self.version += 1
             return dict(item)
 
-    def add_voice(self, mp3_bytes: bytes, duration: float, source='phone', who=''):
+    def add_voice(self, mp3_bytes: bytes, duration: float, source='phone', who='', *, strict_who=False):
         if source not in ('phone', 'screen'):
             source = 'phone'
         if not isinstance(mp3_bytes, (bytes, bytearray)) or not (100 <= len(mp3_bytes) <= MAX_VOICE_MP3):
@@ -3418,12 +4627,14 @@ class Inbox:
         msg_id = secrets.token_hex(6)
         with self.lock:
             self._sync_disk_locked()
+            if strict_who and who and who not in self.family:
+                raise FamilyChanged('该成员已更改，未发送，请重新选择署名')
             self._check_rate_locked(mono)
             vpath = self.voice_dir / f'{msg_id}.mp3'
             _write_private_bytes(vpath, bytes(mp3_bytes))
             item = {'id': msg_id, 'text': label, 'at': now, 'read_at': None,
                     'source': source, 'kind': 'voice', 'duration': dur,
-                    'who': who if who in FAMILY else '', 'transcript': '', 'tag': '', 'due': None, 'fired': False}
+                    'who': who if who in self.family else '', 'transcript': '', 'tag': '', 'due': None, 'fired': False}
             next_items = _trim_items(self.items + [item])
             try:
                 _write_private_json(self.path, next_items)
@@ -3571,6 +4782,10 @@ class Inbox:
                             later.append(nxt_m)
                 else:
                     next_items.append(m)
+            # a repeating reminder leaves one line on the board, not one a day: those pushed real messages
+            # (and their recordings) out of the latest 20 within a week
+            again = {_series(m) for m in just_fired if m.get('repeat')}
+            next_items = [m for m in next_items if not (m.get('fired') and _series(m) in again)]
             next_items = _trim_items(next_items + later + just_fired)
             _write_private_json(self.path, next_items)
             self._path_sig = _reg_file_sig(self.path)
@@ -3590,6 +4805,26 @@ class Inbox:
             self.items = keep
             self.version += 1
             return True
+
+    def _load_family(self):
+        try:
+            raw = _read_regular_bytes(self.family_path, 4096, private=True)
+            return _clean_family(json.loads(raw.decode('utf-8')))
+        except (OSError, ValueError, RecursionError):
+            return FAMILY
+
+    def set_family(self, items, previous=None):
+        clean = _clean_family(items)
+        with self.lock:
+            self._sync_disk_locked(force=True)
+            if clean != self.family:
+                if previous is not None and previous != list(self.family):
+                    raise FamilyChanged('成员已在别处修改，请重新载入后编辑')
+                _write_private_json(self.family_path, clean)
+                self._family_sig = _reg_file_sig(self.family_path)
+                self.family = clean
+                self.version += 1
+            return list(clean)
 
     def _load_quick(self):
         try:
@@ -3611,6 +4846,29 @@ class Inbox:
             self.quick = clean
             self.version += 1
         return list(clean)
+
+
+class FamilyChanged(ValueError):
+    pass
+
+
+def _family_name(value):
+    # Old signatures belong to the message, even after a member is renamed or removed.
+    if not isinstance(value, str) or re.search(r'[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]', value):
+        return ''
+    name = ' '.join(value.split())
+    return name if 1 <= len(name) <= 8 else ''
+
+
+def _clean_family(items):
+    if not isinstance(items, list) or not 1 <= len(items) <= 8:
+        raise ValueError('请保留 1 到 8 位家庭成员')
+    names = tuple(_family_name(item) for item in items)
+    if not all(names):
+        raise ValueError('每个称呼请填写 1 到 8 个可见字符')
+    if len({n.casefold() for n in names}) != len(names):
+        raise ValueError('家庭成员的称呼不能重复')
+    return names
 
 
 def _clean_quick(items):
@@ -4004,6 +5262,17 @@ class ScreenVoiceRecorder:
         return await asyncio.get_running_loop().run_in_executor(_IO_POOL, _transcode_to_voice_mp3, raw, True)
 
 
+def _left_txt(sec) -> str:
+    """说给人听的时长：45 秒、3 分钟、3 分 5 秒、1 小时 5 分钟。"""
+    s = max(0, int(round(float(sec or 0))))
+    if s < 60:
+        return f'{s} 秒'
+    h, m, s = s // 3600, s % 3600 // 60, s % 60
+    if h:
+        return f'{h} 小时' + (f' {m} 分钟' if m else '')
+    return f'{m} 分 {s} 秒' if s else f'{m} 分钟'
+
+
 class DeskTimer:
     """Lightweight event-loop timer supporting both countdown (chimes on completion) and stopwatch (count-up + laps)."""
 
@@ -4026,6 +5295,7 @@ class DeskTimer:
         self._on_change = on_change
         self._on_alarm = on_alarm
         self._io_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
         self._save_gen = 0
         self._defer_io_depth = 0
         self._pending_io = None
@@ -4080,8 +5350,9 @@ class DeskTimer:
             self._defer_io_depth = max(0, self._defer_io_depth - 1)
 
     def flush_pending_io(self) -> None:
-        job = self._pending_io
-        self._pending_io = None
+        with self._pending_lock:
+            job = self._pending_io
+            self._pending_io = None
         if job is not None:
             self._commit_state_io(*job)
 
@@ -4090,7 +5361,8 @@ class DeskTimer:
             return
         job = self._prepare_state_io()
         if self._defer_io_depth > 0:
-            self._pending_io = job
+            with self._pending_lock:
+                self._pending_io = job
             return
         self._commit_state_io(*job)
 
@@ -4115,6 +5387,13 @@ class DeskTimer:
                 dt_sec = max(0.0, now_m - saved_mono)
             elif saved_wall > 1700000000.0 and now_w >= saved_wall:
                 dt_sec = max(0.0, now_w - saved_wall)
+            elif cur_boot and raw.get('boot_id') and raw.get('boot_id') != cur_boot and saved_wall > 1700000000.0 and now_w < saved_wall:
+                # Cold boot before NTP sync: drop stale cross-boot running countdown instead of ringing days later
+                if mode == 'countdown' and phase == 'running':
+                    self.phase = None
+                    self._save_state()
+                    return
+                dt_sec = 0.0
             else:
                 dt_sec = 0.0
             self.mode = mode
@@ -4228,7 +5507,6 @@ class DeskTimer:
         if self.phase == 'done':
             self.phase = None
             self.seq += 1
-            self._save_state()
             self._on_change()
 
     def start(self, seconds: int, label: str = '') -> dict:
@@ -4293,7 +5571,7 @@ class DeskTimer:
             return {'ok': False, 'error': '计时器未在运行'}
         now = time.monotonic()
         if self.mode == 'stopwatch':
-            self.elapsed_acc += max(0.0, now - self.started_at)
+            self.elapsed_acc = min(86400.0, self.elapsed_acc + max(0.0, now - self.started_at))
         else:
             self.paused_rem = max(0.5, self.deadline - now)
         self.phase = 'paused'
@@ -4306,6 +5584,8 @@ class DeskTimer:
     def resume(self) -> dict:
         if self.phase != 'paused':
             return {'ok': False, 'error': '计时器未处于暂停态'}
+        if self.mode == 'stopwatch' and self.elapsed_acc >= 86400.0:
+            return {'ok': False, 'error': '正向计时已达 24 小时上限'}
         now = time.monotonic()
         self.phase = 'running'
         if self.mode == 'stopwatch':
@@ -4360,7 +5640,7 @@ class DeskTimer:
             return None
         now = time.monotonic()
         if self.mode == 'stopwatch':
-            el = self.elapsed_acc + (max(0.0, now - self.started_at) if self.phase == 'running' else 0.0)
+            el = min(86400.0, self.elapsed_acc + (max(0.0, now - self.started_at) if self.phase == 'running' else 0.0))
             return {
                 'mode': 'stopwatch',
                 'phase': self.phase,
@@ -4392,6 +5672,7 @@ class DeskTimer:
 # ---- HTTP ---------------------------------------------------------------------------------
 DESK_TIMER = web.AppKey('desk_timer', DeskTimer)
 FIRE_REMINDERS = web.AppKey('fire_reminders', object)   # 2026-11-12: the reminder step, for the tests
+RETRY_TRANSCRIPTS = web.AppKey('retry_transcripts', object)
 
 
 async def _read_bounded(stream, max_bytes: int) -> bytes:
@@ -4455,6 +5736,8 @@ def _amb_public(amb):
     out['layer_gain'] = lg
     if type(amb.get('seq')) is int:
         out['seq'] = amb['seq']
+    if amb.get('note'):     # r112: still the generated stand-in (the recording is on its way, or why it is not)
+        out['note'] = str(amb['note'])[:80]
     return out
 
 
@@ -4503,9 +5786,19 @@ def _sunrise_wake_active(now_wall: float | None = None) -> bool:
         return False
 
 
+def _music_problem(t: dict) -> str:
+    """Why this song does not play, short enough for the card (2026-12-22 Claude r107)."""
+    text = ' '.join(str(t.get('problem') or '').split())
+    if len(text) > 22 and t.get('is_subsonic'):
+        return f"连不上「{str(t.get('source') or 'NAS')[:12]}」，这首歌放不了"
+    return text[:60]
+
+
 def _music_public(st):
     if not st:
         return None
+    if st.get('disabled') is True:
+        return {'disabled': True, 'playing': False, 'paused': False, 'track': None}
     t = st.get('track') if isinstance(st.get('track'), dict) else None
     vol = st.get('volume')
     pm = st.get('play_mode')
@@ -4527,10 +5820,14 @@ def _music_public(st):
             'open_ui_fresh': bool(st.get('open_ui_fresh')),
             'open_ui_tab': str(st.get('open_ui_tab') or '')[:16],
             'track': ({
-                **{k: str(t.get(k) or '')[:300] for k in ('title', 'artist', 'mid', 'radio_id', 'desc')},
+                **{k: str(t.get(k) or '')[:300] for k in ('title', 'artist', 'mid', 'radio_id', 'desc',
+                                                        'source', 'nas_source', 'album', 'quality')},
+                'is_local': bool(t.get('file') or t.get('is_local')),
+                'is_subsonic': bool(t.get('is_subsonic')),
                 'cover': str(t.get('cover') or '')[:1600],
                 'is_live': bool(t.get('is_live')),
                 'missing': t.get('missing') is True,
+                'problem': _music_problem(t),
             } if t else None)}
 
 
@@ -4787,7 +6084,19 @@ def convert_calendar_preview(cal: str, y: int, m: int, d: int, is_leap: bool = F
     }
 
 
-_CD_MILESTONES = (7, 21, 30, 50, 100, 200, 365, 500, 1000)
+_CD_MILESTONES = (7, 21, 30, 50, 100, 200, 500, 1000, 2000, 3000, 5000, 10000, 20000, 30000)
+
+
+def _cd_marks(orig: dt.date, days: int) -> tuple:
+    """(last mark, next mark) of a day count, each (days, name): round numbers of days and whole years by their date."""
+    y = (orig + dt.timedelta(days=max(0, days))).year - orig.year
+    marks = [(m, f'{m} 天') for m in _CD_MILESTONES]
+    for n in range(max(1, y - 1), y + 3):
+        if orig.year + n <= 9998:
+            marks.append(((_solar_in_year(orig.year + n, orig.month, orig.day) - orig).days, f'满 {n} 年'))
+    marks.sort()
+    last = max((m for m in marks if m[0] <= days), default=(0, ''))
+    return last, min((m for m in marks if m[0] > days), default=(days + 365, f'{days + 365} 天'))
 
 
 def _cd_span_and_progress(kind: str, days: int, today: dt.date, target_iso: str, created_at: float) -> tuple:
@@ -4796,26 +6105,13 @@ def _cd_span_and_progress(kind: str, days: int, today: dt.date, target_iso: str,
         if days < 0:
             ad = abs(days)
             return (f'{ad} 天后开始', 0, f'将于 {target_iso} 开始累计')
-        nxt = next((m for m in _CD_MILESTONES if m > days), ((days // 365) + 1) * 365)
-        prev = 0
-        for m in _CD_MILESTONES:
-            if m <= days:
-                prev = m
-            else:
-                break
-        if days >= 1000 and prev == 1000:
-            prev = (days // 365) * 365
-        span_len = max(1, nxt - prev)
-        pct = max(4, min(100, round((days - prev) * 100 / span_len)))
+        (prev, prev_name), (nxt, nxt_name) = _cd_marks(dt.date.fromisoformat(target_iso), days)
         rem = nxt - days
-        if days in _CD_MILESTONES or (days >= 365 and days % 365 == 0):
-            hint = f'已达成 {days} 天里程碑'
-            plbl = f'里程碑达成 · 下一目标 {nxt} 天'
-            pct = 100
-        else:
-            hint = f'距 {nxt} 天还差 {rem} 天'
-            plbl = f'下一里程碑 {nxt} 天 · 还差 {rem} 天'
-        return (hint, pct, plbl)
+        if days and days == prev:
+            hint = f'今天{prev_name}' if prev_name.startswith('满') else f'已达成 {days} 天里程碑'
+            return (hint, 100, f'里程碑达成 · 下一目标 {nxt_name}')
+        pct = max(4, min(100, round((days - prev) * 100 / max(1, nxt - prev))))
+        return (f'距{"" if nxt_name.startswith("满") else " "}{nxt_name}还差 {rem} 天', pct, f'下一里程碑 {nxt_name} · 还差 {rem} 天')
 
     if days == 0:
         return ('就是今天', 100, '今天到期 · 重要日子')
@@ -4900,8 +6196,8 @@ def _enrich_cd(item: dict, today: dt.date) -> dict:
         target_iso = orig.isoformat()
         rule_lbl = f'起始日 {target_iso}'
         lunar_s = _solar_lunar_str(orig)
-        if days >= 365:
-            yrs = days // 365
+        yrs = today.year - orig.year - (today < _solar_in_year(today.year, orig.month, orig.day))   # by its date, not by 365 days
+        if yrs >= 1:
             anniv_num = yrs
             anniv_label = f'满{yrs}年'
         wk = '星期' + WEEK_CN[orig.weekday()]
@@ -4939,6 +6235,29 @@ def _enrich_cd(item: dict, today: dt.date) -> dict:
         'progress_pct': prog_pct,
         'progress_label': prog_lbl,
     }
+
+
+def _cd_day_text(iso: str, weekday: str = '') -> str:
+    """「2027年6月20日 星期日」 (this year's without the year): read out and shown, never an ISO date."""
+    try:
+        d = dt.date.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return str(iso or '')
+    y = '' if d.year == dt.datetime.now(_local_tz()).year else f'{d.year}年'
+    return f'{y}{d.month}月{d.day}日{" " + weekday if weekday else ""}'
+
+
+def _cd_find(items: list, kw: str) -> list:
+    """Countdowns meant by 「妈妈的生日」 (stored as 「妈妈生日」): the same name, else names holding it, else names it holds."""
+    def bare(s):
+        return re.sub(r"[\s的之那个「」“”'\"·,，。]|倒数日|倒计时|纪念日$", '', str(s or '')) or str(s or '')
+    kw = ' '.join(str(kw or '').split())
+    if not kw:
+        return []
+    k = bare(kw)
+    return ([e for e in items if e['title'] == kw] or [e for e in items if bare(e['title']) == k]
+            or [e for e in items if kw in e['title']] or [e for e in items if k in bare(e['title'])]
+            or [e for e in items if len(bare(e['title'])) >= 2 and bare(e['title']) in k])
 
 
 def _cd_sort_key(e: dict):
@@ -5029,7 +6348,7 @@ class CountdownStore:
 
     def _load(self):
         with contextlib.suppress(OSError, ValueError, UnicodeDecodeError):
-            raw = json.loads(_read_regular_bytes(self.path, 256 * 1024, private=True).decode('utf-8'))
+            raw = _stored_json(self.path, 256 * 1024, list)
             if isinstance(raw, list):
                 seen = set()
                 loaded = []
@@ -5151,6 +6470,10 @@ class CountdownStore:
             existing_idx = next((i for i, x in enumerate(self.items) if x['id'] == rec['id']), None)
             if is_edit and existing_idx is None:
                 raise LookupError('要修改的倒数日不存在')
+            same = ('title', 'kind', 'date', 'month', 'day', 'lunar_month', 'lunar_day', 'lunar_leap')
+            twin = None if is_edit else next((x for x in self.items if all(x.get(k) == rec[k] for k in same)), None)
+            if twin is not None:   # added again (a second tap, or sent again after a timeout)
+                return dict(_enrich_cd(twin, today), existing=True)
             if existing_idx is None and len(self.items) >= MAX_COUNTDOWNS:
                 raise OverflowError(f'倒数日最多保存 {MAX_COUNTDOWNS} 条，请先删除旧条目')
             if 'pinned' in payload and payload['pinned'] is not None:
@@ -5350,6 +6673,19 @@ def make_app(inbox=None, countdowns=None):
     music_etag_box = {'etag': '', 'data': None}
     study_etag_box = {'etag': '', 'data': None}
     study_idle_memo = {'at': -1e9, 'dsig': None, 'data': None}
+    study_good = {'at': -1e9, 'data': None}
+
+    def _study_held(study):
+        """学习服务偶尔慢一拍（1.5 秒没答上）：专注还在走，就按上一次的接着算 20 秒，不让屏幕以为专注没了（那会把专注页关掉）。"""
+        now_m = time.monotonic()
+        if isinstance(study, dict):
+            study_good.update(at=now_m, data=study)
+            return study
+        old, gap = study_good['data'], now_m - study_good['at']
+        foc = old.get('focus') if isinstance(old, dict) else None
+        if isinstance(foc, dict) and foc.get('phase') and gap < 20.0 and type(foc.get('remaining')) in (int, float) and foc['remaining'] > gap:
+            return {**old, 'focus': {**foc, 'remaining': int(foc['remaining'] - gap)}}
+        return study
     lyrics_etag_box = {'etag': '', 'data': None}
     state_lock = asyncio.Lock()
     state_gen = 0
@@ -5511,8 +6847,44 @@ def make_app(inbox=None, countdowns=None):
             return web.Response(body=data, content_type=ctype, headers=headers)
         return handler
 
+    # 2026-12-18 Claude r89：画报主题的天气照片 /wx/<天气>-<时段>.webp（SHARE/wx，Wikimedia Commons 精选风景照，出处在同目录
+    # CREDITS.md）。只认这种名字、只给普通文件；浏览器缓存一周，gallery.js 换照片时改 ?v=。
+    wx_photo_re = re.compile(r'[a-z]{3,8}-[a-z]{3,6}')
+
+    async def get_wx_photo(request):
+        name = request.match_info.get('name', '')
+        if not wx_photo_re.fullmatch(name):
+            raise web.HTTPNotFound()
+        return await cached_asset(request, SHARE / 'wx' / f'{name}.webp', 'image/webp')
+
+    # 2026-12-23 Claude r116：窗景主题的照片、磨砂版、整页底和数字字体（SHARE/vista，出处在同目录 CREDITS.md）
+    vista_re = re.compile(r'(?:q-)?[a-z]{3,8}-[lp](?:-g)?\.webp|num(?:-t)?\.ttf')
+
+    async def get_vista_asset(request):
+        name = request.match_info.get('name', '')
+        if not vista_re.fullmatch(name):
+            raise web.HTTPNotFound()
+        return await cached_asset(request, SHARE / 'vista' / name, 'font/ttf' if name.endswith('.ttf') else 'image/webp')
+
+    async def cached_asset(request, path, ctype):
+        try:
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+                raise OSError()
+        except OSError:
+            raise web.HTTPNotFound()
+        etag = f'"{path.parent.name}-{st.st_mtime_ns:x}-{st.st_size:x}"'
+        headers = {'ETag': etag, 'Cache-Control': 'public, max-age=604800', 'X-Content-Type-Options': 'nosniff'}
+        if etag_matches(request.headers.get('If-None-Match'), etag):
+            return web.Response(status=304, headers=headers)
+        try:
+            data = await asyncio.get_running_loop().run_in_executor(_IO_POOL, path.read_bytes)
+        except OSError:
+            raise web.HTTPNotFound()
+        return web.Response(body=data, content_type=ctype, headers=headers)
+
     csp = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; media-src 'self'; "
-           "img-src 'self' data: http://127.0.0.1:8091 http://localhost:8091 https://*.gtimg.cn http://*.gtimg.cn https://gtimg.cn https://*.qq.com http://*.qq.com https://qq.com https://*.qlogo.cn http://*.qlogo.cn https://*.qpic.cn http://*.qpic.cn; connect-src 'self'; "
+           "img-src 'self' data: http://127.0.0.1:8091 http://localhost:8091 https://*.gtimg.cn http://*.gtimg.cn https://gtimg.cn https://*.qq.com http://*.qq.com https://qq.com https://*.qlogo.cn http://*.qlogo.cn https://*.qpic.cn http://*.qpic.cn; connect-src 'self' http://127.0.0.1:8091 http://localhost:8091; "
            "frame-ancestors 'self' http://127.0.0.1:8090 http://localhost:8090")
 
     state_etag_memo = {'sem_key': None, 'etag': ''}
@@ -5658,28 +7030,27 @@ def make_app(inbox=None, countdowns=None):
         if kind == 'focus':
             _cancel_focus_amb()
         sent_off = False
-        if not any(ambient_owner.values()):
+        if was and not any(ambient_owner.values()):
             amb_op_gen[0] += 1
             my_amb_gen = amb_op_gen[0]
             exp_seq = owned_amb_seq[0]
             owned_amb_seq[0] = None
             ambient_seen[0] = False
-            if was:
-                sess = app.get(SESSION)
-                if sess is not None and not sess.closed:
-                    should_stop = True
-                    if exp_seq is not None:
-                        cur_st = await _get_json(sess, f'{MUSIC}/status?lite=1', 1.2)
-                        if isinstance(cur_st, dict):
-                            cur_amb = cur_st.get('ambient')
-                            if not isinstance(cur_amb, dict) or (type(cur_amb.get('seq')) is int and cur_amb['seq'] != exp_seq):
-                                should_stop = False
-                    if amb_op_gen[0] != my_amb_gen or any(ambient_owner.values()) or owned_amb_seq[0] is not None:
-                        should_stop = False
-                    if should_stop:
-                        await _post_json(sess, f'{MUSIC}/ambient', {'preset': 'off'}, 3.0)
-                        sent_off = True
-                    _forget_state()
+            sess = app.get(SESSION)
+            if sess is not None and not sess.closed:
+                should_stop = True
+                if exp_seq is not None:
+                    cur_st = await _get_json(sess, f'{MUSIC}/status?lite=1', 1.2)
+                    if isinstance(cur_st, dict):
+                        cur_amb = cur_st.get('ambient')
+                        if not isinstance(cur_amb, dict) or (type(cur_amb.get('seq')) is int and cur_amb['seq'] != exp_seq):
+                            should_stop = False
+                if amb_op_gen[0] != my_amb_gen or any(ambient_owner.values()) or owned_amb_seq[0] is not None:
+                    should_stop = False
+                if should_stop:
+                    await _post_json(sess, f'{MUSIC}/ambient', {'preset': 'off'}, 3.0)
+                    sent_off = True
+                _forget_state()
         return sent_off
 
     async def _ensure_ambient_off(sess):
@@ -5703,9 +7074,12 @@ def make_app(inbox=None, countdowns=None):
         async def _check():
             if not ambient_owner['focus']:
                 return
+            my_gen = amb_op_gen[0]
             sess = app.get(SESSION)
             if sess is not None and not sess.closed:
                 st = await _get_json(sess, f'{STUDY}/api/study', 1.5)
+                if amb_op_gen[0] != my_gen or not ambient_owner['focus']:
+                    return
                 if st is None:
                     focus_amb_retries[0] += 1
                     if focus_amb_retries[0] <= 6:
@@ -5718,6 +7092,8 @@ def make_app(inbox=None, countdowns=None):
                         rem = max(2.0, float(foc.get('remaining') or 2.0) + 1.0)
                         _arm_focus_amb_check(rem)
                         return
+            if amb_op_gen[0] != my_gen or not ambient_owner['focus']:
+                return
             await _stop_owned_ambient('focus')
 
         focus_amb_handle[0] = loop.call_later(max(1.0, delay_sec), lambda: _spawn_bg(_check()))
@@ -5727,13 +7103,13 @@ def make_app(inbox=None, countdowns=None):
     def _alarm_stale(alarm_seq) -> bool:
         return desk_timer.phase != 'done' or (alarm_seq is not None and desk_timer.seq != alarm_seq)
 
-    def _poke_home_display():
+    def _poke_home_display(by='timer'):
         if send_preview is None or inbox.path != Path('/var/lib/thinksmart-home/messages.json'):
             return
         if CALL_FLAG.exists() or MIRROR_FLAG.exists():
             return
         with contextlib.suppress(OSError):
-            send_preview({'wake': True})
+            send_preview({'wake': True, 'by': by})
 
     async def _on_timer_alarm(label, total_sec, alarm_seq=None):
         if _alarm_stale(alarm_seq):
@@ -5802,7 +7178,16 @@ def make_app(inbox=None, countdowns=None):
     study_pub_memo = {'source': None, 'val': None}
     alarms_etag_box = {'etag': None, 'data': None}
     alarms_full_etag_box = {'etag': None, 'data': None}
-    alarms_memo = {'at': -1e9, 'items': []}
+    alarms_memo = {'at': -1e9, 'items': [], 'total': 0}
+
+    def _take_alarms(al_raw):
+        """小麦给的闹钟表：主页只要最先响的 4 条和总数（吃药提醒另有一栏）。没拿到就留着上次的。"""
+        if not (isinstance(al_raw, dict) and isinstance(al_raw.get('items'), list)):
+            return
+        rows = [x for x in al_raw['items'] if isinstance(x, dict) and not str(x.get('label') or '').startswith(MED_ALARM_PREFIX)]
+        items = [{k: x[k] for k in ('id', 'kind', 'type', 'label', 'at', 'when', 'in', 'repeat') if x.get(k) not in (None, '')} for x in rows[:4]]
+        alarms_memo.update(items=items, total=len(rows),
+                           sig=(len(rows), *((x.get('id'), x.get('at'), x.get('label'), x.get('repeat')) for x in items)))
     MED_ALARM_PREFIX = '吃药提醒 · '
 
     def _tutor_wake_token() -> str:
@@ -5905,15 +7290,7 @@ def make_app(inbox=None, countdowns=None):
                     al_raw = await _get_json(session, f'{CLIENT_API}/api/alarms', 1.0, etag_box=local_al_box)
                     alarms_memo['at'] = time.monotonic()
                     alarms_etag_box.update(local_al_box)
-                    if isinstance(al_raw, dict) and isinstance(al_raw.get('items'), list):
-                        al_built = [
-                            {k: x[k] for k in ('id', 'kind', 'type', 'label', 'at', 'when', 'in', 'repeat')
-                             if isinstance(x, dict) and x.get(k) not in (None, '')}
-                            for x in al_raw['items']
-                            if isinstance(x, dict) and not str(x.get('label') or '').startswith(MED_ALARM_PREFIX)
-                        ][:4]
-                        alarms_memo['items'] = al_built
-                        alarms_memo['sig'] = tuple((x.get('id'), x.get('at'), x.get('label'), x.get('repeat')) for x in al_built)
+                    _take_alarms(al_raw)
             else:
                 g = state_gen
                 local_study_box = dict(study_etag_box)
@@ -5955,7 +7332,7 @@ def make_app(inbox=None, countdowns=None):
                 elif study_cached:
                     study = prev_st
                 else:
-                    study = res_list[idx]; idx += 1
+                    study = _study_held(res_list[idx]) if state_gen == g else res_list[idx]; idx += 1
                     if state_gen == g and use_idle_cache:
                         if isinstance(study, dict):
                             study_idle_memo.update(at=time.monotonic(), dsig=cur_dsig, data=study)
@@ -5965,15 +7342,7 @@ def make_app(inbox=None, countdowns=None):
                     al_raw = res_list[idx]
                     alarms_memo['at'] = time.monotonic()
                     alarms_etag_box.update(local_al_box)
-                    if isinstance(al_raw, dict) and isinstance(al_raw.get('items'), list):
-                        al_built = [
-                            {k: x[k] for k in ('id', 'kind', 'type', 'label', 'at', 'when', 'in', 'repeat')
-                             if isinstance(x, dict) and x.get(k) not in (None, '')}
-                            for x in al_raw['items']
-                            if isinstance(x, dict) and not str(x.get('label') or '').startswith(MED_ALARM_PREFIX)
-                        ][:4]
-                        alarms_memo['items'] = al_built
-                        alarms_memo['sig'] = tuple((x.get('id'), x.get('at'), x.get('label'), x.get('repeat')) for x in al_built)
+                    _take_alarms(al_raw)
                 sr_now = _sunrise_wake_active()
                 if music is not None and music_pub_memo['source'] is music and music_pub_memo['sr'] == sr_now:
                     m_val = music_pub_memo['val']
@@ -6040,7 +7409,8 @@ def make_app(inbox=None, countdowns=None):
                             manual_amb_guard[0] = True
                 elif m_pub.get('playing') or ambient_seen[0]:
                     manual_amb_guard[0] = False
-                    _clear_all_amb_owners()
+                    if any(ambient_owner.values()) or owned_amb_seq[0] is not None or ambient_seen[0]:
+                        _clear_all_amb_owners()
         inbox.sync_disk()
         ver = inbox.version
         if inbox_state_memo['ver'] == ver and inbox_state_memo['msgs'] is not None:
@@ -6067,15 +7437,14 @@ def make_app(inbox=None, countdowns=None):
         tw = await _tutor_wake_token_async()
         al_items = alarms_memo['items'] if want_client_alarms else []
         al_sig = alarms_memo.get('sig') if want_client_alarms else ()
-        if al_sig is None:
-            al_sig = tuple((x.get('id'), x.get('at'), x.get('label'), x.get('repeat')) for x in al_items)
         w_cfg_s = load_config()
         w_city = w_cfg_s['city']
         w_extras = tuple(w_cfg_s.get('extra_cities') or ())
         w_cid = str((w_cfg_s.get('city_ids') or {}).get(w_city) or '')
         qw_h_s, qw_k_s = weather_credentials()
         w_qw_on = 1 if (qw_h_s and (qw_k_s or _qw_jwt_configured())) else 0
-        w_sig = f'{w_city}|{",".join(w_extras)}|{w_cid}|{w_qw_on}|{weather.seq}'
+        extra_ids = ','.join(str((w_cfg_s.get('city_ids') or {}).get(c) or '') for c in w_extras)
+        w_sig = f'{w_city}|{",".join(w_extras)}|{w_cid}|{extra_ids}|{w_qw_on}|{weather.seq}'
         h_theme = get_config_home_theme()
         theme_sig = (str(h_theme.get('active') or 'classic'), tuple(h_theme.get('dock_order') or ()), str(h_theme.get('backdrop') or ''), tuple(h_theme.get('dock_hidden') or ()))   # r86: + 隐藏的底栏按钮
         ph_on = _plg_on('photos')
@@ -6101,7 +7470,8 @@ def make_app(inbox=None, countdowns=None):
         else:
             sem_bytes = json.dumps({'music': value['music'], 'study': value['study'], 'timer': tmr, 'messages': msgs,
                                     'ambient_owned': amb_owned, 'countdowns': dict(cds_sum, open_seq=cd_oseq, open_fresh=cd_ofresh, close_seq=cd_cseq, close_fresh=cd_cfresh),
-                                    'tutor_wake': tw, 'alarms': al_items, 'weather_city': w_city, 'weather_sig': w_sig, 'checkins': chk_sum,
+                                    'tutor_wake': tw, 'alarms': al_items, 'alarms_total': alarms_memo['total'] if want_client_alarms else 0, 'weather_city': w_city,
+                                    'weather_cities': [w_city, *w_extras], 'weather_sig': w_sig, 'checkins': chk_sum,
                                     'schedules_ver': sched_ver, 'plugins': pflags, 'home_theme': h_theme, 'photos': ph_out},
                                    ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             etag = _etag_of(sem_bytes)
@@ -6152,6 +7522,20 @@ def make_app(inbox=None, countdowns=None):
             {'ok': True, 'items': items, 'source': src, 'reason': reason, 'qweather_configured': qw_ok},
             headers={'Cache-Control': 'no-store'},
         )
+
+    async def _weather_cities_changed(request, city):
+        weather._sync_creds()
+        await weather._remember_locations()
+        weather_memo.clear()
+        weather_detail_memo.clear()
+        wc_wx.clear()
+        _forget_state()
+        if inbox.path == Path('/var/lib/thinksmart-home/messages.json'):
+            async def _warm_cfg_cities(sess, c_main):
+                with contextlib.suppress(Exception):
+                    await weather.get_detail_with_seq(sess, city=c_main)
+                    await weather.refresh_outlook(sess)
+            _spawn_bg(_warm_cfg_cities(request.app[SESSION], city))
 
     async def post_home_config(request):
         body = await body_of(request)
@@ -6208,7 +7592,7 @@ def make_app(inbox=None, countdowns=None):
                         except Exception:
                             return web.json_response({'ok': False, 'error': '现在连不上天气服务，稍后再改'}, status=503)
                     if isinstance(loc, dict) and loc.get('id'):
-                        fresh_ids[c] = str(loc['id'])
+                        fresh_ids[c] = str(loc.get('selected_om') or loc['id'])
             merged_ids = {}
             for cname in [city] + extras:
                 cid = fresh_ids.get(cname) or explicit_ids.get(cname) or prev_ids.get(cname)
@@ -6241,18 +7625,7 @@ def make_app(inbox=None, countdowns=None):
                         _write_private_json(CONFIG_PATH, data)
                 await asyncio.get_running_loop().run_in_executor(None, _save)
                 _HOME_CFG_MEMO['checked_mono'] = 0.0
-                weather_memo.clear()
-                weather_detail_memo.clear()
-                _forget_state()
-                if inbox.path == Path('/var/lib/thinksmart-home/messages.json'):
-                    async def _warm_cfg_cities(sess, c_main, c_extras):
-                        with contextlib.suppress(Exception):
-                            await weather.get_detail_with_seq(sess, force=True, city=c_main)
-                        for ec in c_extras[:2]:
-                            await asyncio.sleep(0.8)
-                            with contextlib.suppress(Exception):
-                                await weather.get_detail_with_seq(sess, city=ec)
-                    _spawn_bg(_warm_cfg_cities(request.app[SESSION], city, list(extras)))
+                await _weather_cities_changed(request, city)
             return web.json_response({'ok': True, 'city': city, 'extra_cities': extras, 'city_ids': merged_ids})
 
     async def get_weather(request):
@@ -6261,19 +7634,64 @@ def make_app(inbox=None, countdowns=None):
             _HOME_CFG_MEMO['checked_mono'] = 0.0
         w, w_key = await weather.get_with_seq(request.app[SESSION], force=force)
         cities_tup = tuple(weather_cities())
+        slot = weather.detail_map.get(get_config_city())
+        now_ts = time.time()
+        alert = _alert_brief(slot.get('data') if isinstance(slot, dict) else None, now_ts)   # 2026-12-23 Claude r108
+        vsig, view = _weather_now_view(w, now_ts) if isinstance(w, dict) and w.get('ok') else ((), {})
+        outlook_sig, outlook = weather.outlook(get_config_city())
         return _memo_resp(
             request,
             weather_memo,
-            (w_key, cities_tup),
-            lambda: {**w, 'cities': list(cities_tup)} if (isinstance(w, dict) and w.get('ok')) else w,
+            (w_key, cities_tup, tuple(alert.values()) if alert else None, vsig, outlook_sig),
+            lambda: {**w, 'cities': list(cities_tup), 'alert': alert, **view, **outlook} if (isinstance(w, dict) and w.get('ok')) else w,
             4,
         )
+
+    async def post_weather_free_test(request):
+        # Use the same validation, request limits and public caches as the
+        # display. Testing a draft city must not change the active location.
+        internal(request)
+        body = await body_of(request, 512)
+        city = body.get('city')
+        if set(body) != {'city'} or not isinstance(city, str) or not 0 < len(city.strip()) <= _CITY_NAME_MAX:
+            raise web.HTTPBadRequest()
+        probe = Weather()
+        probe.locs_by_id.update(weather.locs_by_id)
+        probe.free_cache = weather.free_cache
+        probe.free_inflight = weather.free_inflight
+        probe.free_failed = weather.free_failed
+        probe.free_cooldown = weather.free_cooldown
+        try:
+            session = request.app[SESSION]
+            loc = await asyncio.wait_for(probe._om_ensure_loc(session, city.strip()), timeout=FREE_FORECAST_TIMEOUT)
+            source, data = await probe._free_forecast(session, loc)
+            current = data['current']
+            text, _ = _om_wmo_info(current.get('weather_code'), is_day=bool(current.get('is_day', 1)))
+            return web.json_response({
+                'ok': True, 'source': source, 'cached': bool(data.get('_cached') or '_at' in data),
+                'city': loc['name'], 'adm1': loc.get('adm1', ''), 'text': text,
+                'temp': _om_num_str(current['temperature_2m'], 1),
+                'humidity': _om_num_str(current.get('relative_humidity_2m')),
+            })
+        except RuntimeError:
+            return web.json_response({'ok': False, 'error': '找不到该城市，请检查城市名称'}, status=400)
+        except Exception:
+            return web.json_response({'ok': False, 'error': '免费天气源暂时不可用，请稍后重试'}, status=503)
 
     async def post_weather_invalidate(request):
         """Fast local-only cache invalidation called by Admin after saving weather APIs / JWT / cities."""
         _HOME_CFG_MEMO['checked_mono'] = 0.0
+        if request.headers.get('X-TS-Weather-Change') == 'cities':
+            city = get_config_city()
+            await _weather_cities_changed(request, city)
+            return web.json_response({'ok': True, 'city': city})
+        _WEATHER_CREDS_CACHE.clear()
+        with _QW_JWT_LOCK:
+            _QW_JWT['checked_mono'] = 0.0
+            _QW_JWT['bad_until_mono'] = 0.0
         weather_memo.clear()
         weather_detail_memo.clear()
+        wc_wx.clear()
         weather.loc = None
         weather.locs.clear()
         weather.locs_by_id.clear()
@@ -6284,7 +7702,14 @@ def make_app(inbox=None, countdowns=None):
         weather.detail_failed = None
         weather.last_force = 0.0
         weather.cred_sig = None
-        weather.cfg_sig = None
+        # Keep the previous city IDs for _sync_creds to detect same-name moves.
+        weather.components = {}
+        weather.component_failures = {}
+        weather.search_cache = {}
+        weather.search_retry_at = 0
+        weather._reset_outlook()
+        weather._invalidate_seq += 1
+        weather._sync_creds()
         for slot in weather.detail_map.values():
             slot['fetched'] = None
             slot['failed'] = None
@@ -6296,6 +7721,7 @@ def make_app(inbox=None, countdowns=None):
             async def _bg_refresh(sess, c_main):
                 with contextlib.suppress(Exception):
                     await weather.get_detail_with_seq(sess, force=True, city=c_main)
+                    await weather.refresh_outlook(sess)
                     _forget_state()
             _spawn_bg(_bg_refresh(request.app[SESSION], cur_c))
         return web.json_response({'ok': True, 'city': cur_c})
@@ -6334,11 +7760,13 @@ def make_app(inbox=None, countdowns=None):
         target = raw_city or allowed[0]
         cities_tup = tuple(allowed)
         w, w_seq = await weather.get_detail_with_seq(request.app[SESSION], force=force, city=target)
+        vsig, view = _weather_now_view(w, time.time()) if isinstance(w, dict) and w.get('ok') else ((), {})
+        outlook_sig, outlook = weather.outlook(target)
         return _memo_resp(
             request,
             weather_detail_memo,
-            (target, w_seq, cities_tup),
-            lambda: {**w, 'cities': list(cities_tup)} if (isinstance(w, dict) and w.get('ok')) else w,
+            (target, w_seq, cities_tup, vsig, outlook_sig),
+            lambda: {**w, 'cities': list(cities_tup), **view, **outlook} if (isinstance(w, dict) and w.get('ok')) else w,
             12,
         )
 
@@ -6376,6 +7804,8 @@ def make_app(inbox=None, countdowns=None):
         return _memo_resp(request, cal_memo, (y, mo, today_iso, china_tz, cd_ver, hol_stamp), _build_cal, 12)
 
     async def get_music_lyrics(request):
+        if _ts_plugins is not None and not _ts_plugins.is_plugin_enabled('qqmusic'):
+            return web.json_response({'ok': False, 'disabled': True, 'seq': 0, 'lyrics': []}, status=409)
         data = await _get_json(request.app[SESSION], f'{MUSIC}/lyrics', 2.0, max_bytes=262144, etag_box=lyrics_etag_box)
         if not isinstance(data, dict):
             return web.json_response({'ok': False, 'seq': 0, 'lyrics': []})
@@ -6383,16 +7813,39 @@ def make_app(inbox=None, countdowns=None):
         clean_lrc = []
         for row in raw_lrc[:300]:
             if isinstance(row, dict) and type(row.get('time')) in (int, float) and isinstance(row.get('text'), str):
+                t_val = float(row['time'])
+                if not math.isfinite(t_val):
+                    continue
                 txt = row['text'].strip()[:160]
                 if txt:
-                    clean_lrc.append([round(float(row['time']), 2), txt])
+                    clean_lrc.append([round(t_val, 2), txt])
         payload = {'ok': True, 'seq': int(data.get('seq') or 0), 'mid': str(data.get('mid') or '')[:64], 'lyrics': clean_lrc}
         return _json_etag_resp(request, payload, sem=(payload['seq'], payload['mid'], len(clean_lrc)))
+
+    def _music_upstream_status(status: int) -> int:
+        if status == 200:
+            return 200
+        if status == 0 or status >= 500:
+            return 502
+        if status == 409:
+            return 409
+        return 400
 
     async def post_music(request):
         body = await body_of(request)
         action = body.get('action')
         session = request.app[SESSION]
+        if action == 'ambient':
+            preset = body.get('preset')
+            if not isinstance(preset, str) or not preset.strip() or len(preset) > 24:
+                raise web.HTTPBadRequest()
+            p_clean = preset.strip()
+            p_low = p_clean.lower()
+            is_off = p_low in ('off', 'none', 'stop', '0', '关闭', '停止', '静音')
+            if not is_off and _ts_plugins is not None and not _ts_plugins.is_plugin_enabled('sleep'):
+                return web.json_response({'ok': False, 'disabled': True, 'error': '助眠睡眠插件未开启'}, status=409)
+        elif _ts_plugins is not None and not _ts_plugins.is_plugin_enabled('qqmusic'):
+            return web.json_response({'ok': False, 'disabled': True, 'error': '音乐插件未开启'}, status=409)
         if action == 'seek':
             raw_sec = body.get('sec')
             if isinstance(raw_sec, bool) or not isinstance(raw_sec, (int, float)):
@@ -6405,7 +7858,7 @@ def make_app(inbox=None, countdowns=None):
             ok = status == 200 and bool(data and data.get('ok'))
             return web.json_response(
                 {'ok': ok, 'elapsed': data.get('elapsed') if isinstance(data, dict) else None},
-                status=200 if ok else 400,
+                status=200 if ok else _music_upstream_status(status),
             )
         if action == 'volume':
             raw_v = body.get('volume')
@@ -6418,14 +7871,11 @@ def make_app(inbox=None, countdowns=None):
             status, data = await _post_json(session, f'{MUSIC}/volume', {'volume': v}, 4.0)
             _forget_state()
             ok = status == 200 and bool(data and data.get('ok'))
-            return web.json_response({'ok': ok, 'volume': data.get('volume', v) if isinstance(data, dict) else v}, status=200 if ok else 400)
+            return web.json_response(
+                {'ok': ok, 'volume': data.get('volume', v) if isinstance(data, dict) else v},
+                status=200 if ok else _music_upstream_status(status),
+            )
         if action == 'ambient':
-            preset = body.get('preset')
-            if not isinstance(preset, str) or not preset.strip() or len(preset) > 24:
-                raise web.HTTPBadRequest()
-            p_clean = preset.strip()
-            p_low = p_clean.lower()
-            is_off = p_low in ('off', 'none', 'stop', '0', '关闭', '停止', '静音')
             rebind_owner = body.get('rebind_owner') is True
             if is_off:
                 manual_amb_guard[0] = False
@@ -6477,17 +7927,20 @@ def make_app(inbox=None, countdowns=None):
                     manual_amb_guard[0] = True
                     ambient_seen[0] = True
             _forget_state()
-            return web.json_response(data or {'ok': False}, status=200 if ok else 400)
+            return web.json_response(data or {'ok': False}, status=200 if ok else _music_upstream_status(status))
         if action == 'toggle':
             st = await _get_json(session, f'{MUSIC}/status?lite=1', 1.5)
-            if st and st.get('ambient'):
+            if st is None:
+                return web.json_response({'ok': False, 'error': '音乐服务暂不可用'}, status=502)
+            if st.get('ambient'):
                 manual_amb_guard[0] = False
                 _clear_all_amb_owners()
                 await _unduck_home_audio_if_idle()
                 status, data = await _post_json(session, f'{MUSIC}/ambient', {'preset': 'off'}, 4.0)
                 _forget_state()
-                return web.json_response({'ok': status == 200 and bool(data and data.get('ok'))})
-            action = 'pause' if st and st.get('playing') else 'resume'
+                ok = status == 200 and bool(data and data.get('ok'))
+                return web.json_response({'ok': ok}, status=200 if ok else _music_upstream_status(status))
+            action = 'pause' if st.get('playing') else 'resume'
         if action not in ('pause', 'resume', 'next', 'prev', 'mode', 'loop', 'shuffle', 'single'):
             raise web.HTTPBadRequest()
         if action in ('pause', 'resume', 'next', 'prev'):
@@ -6503,6 +7956,8 @@ def make_app(inbox=None, countdowns=None):
         err_msg = (data.get('message') or data.get('error')) if isinstance(data, dict) else None
         empty_q = (not ok and action == 'resume' and status == 200
                    and isinstance(data, dict) and data.get('error') == '当前没有暂停的音乐')
+        if status == 0 or status >= 500:
+            return web.json_response({'ok': False, 'error': err_msg or '音乐服务暂不可用'}, status=502)
         return web.json_response({
             'ok': ok,
             'open': empty_q,
@@ -6511,9 +7966,12 @@ def make_app(inbox=None, countdowns=None):
         })
 
     async def post_sleep(request):
+        if _ts_plugins is not None and not _ts_plugins.is_plugin_enabled('qqmusic'):
+            return web.json_response({'ok': False, 'disabled': True, 'error': '音乐插件未开启'}, status=409)
         body = await body_of(request)
         act_s = str(body.get('action') or '').strip().lower()
-        if act_s in ('stop', 'cancel', 'off') or ('minutes' in body and body.get('minutes') == 0):
+        raw_min = body.get('minutes')
+        if act_s in ('stop', 'cancel', 'off') or ('minutes' in body and not isinstance(raw_min, bool) and raw_min == 0):
             fwd = {'cancel': True}
         else:
             fwd = {k: body[k] for k in ('minutes', 'tracks', 'cancel') if k in body}
@@ -6521,39 +7979,48 @@ def make_app(inbox=None, countdowns=None):
             raise web.HTTPBadRequest()
         status, data = await _post_json(request.app[SESSION], f'{MUSIC}/sleep', fwd)
         _forget_state()
-        return web.json_response(data or {'ok': False}, status=200 if status == 200 else 400)
+        return web.json_response(data or {'ok': False}, status=_music_upstream_status(status))
 
     async def sleepmode_api(request):
         # 2026-11-12 (Claude): sleep sessions live in the music service; this only forwards checked requests.
-        if _ts_plugins is not None and not _ts_plugins.is_plugin_enabled('sleep'):
-            if request.method == 'GET':
-                return web.json_response({'ok': False, 'disabled': True})
-            return web.json_response({'ok': False, 'error': '助眠睡眠插件已关闭'}, status=503)
+        sleep_on = (_ts_plugins is None) or _ts_plugins.is_plugin_enabled('sleep')
         session = request.app[SESSION]
         if request.method == 'GET':
+            if not sleep_on:
+                return web.json_response({'ok': False, 'disabled': True})
             data = await _get_json(session, f'{MUSIC}/sleep_session', 4.0)
             return web.json_response(data or {'ok': False}, status=200 if data else 502)
         body = await body_of(request)
         act = body.get('action')
         if act not in ('start', 'stop', 'extend', 'screen_off', 'preview', 'preview_stop', 'night_view', 'wake'):
             raise web.HTTPBadRequest()
+        if not sleep_on and act not in ('stop', 'preview_stop', 'night_view'):
+            return web.json_response({'ok': False, 'disabled': True, 'error': '助眠睡眠插件已关闭'}, status=503)
         if act == 'screen_off' and _sunrise_wake_active():
             return web.json_response({'ok': False, 'error': '晨间温柔叫醒进行中，暂不熄屏'}, status=400)
         if act in ('night_view', 'wake'):   # the night view is up / gone; the 温柔叫醒 switch and its time
             fwd = {'action': act}
-            if isinstance(body.get('on'), bool):
+            if 'on' in body and body['on'] is not None:
+                if not isinstance(body['on'], bool):
+                    raise web.HTTPBadRequest()
                 fwd['on'] = body['on']
-            if act == 'wake' and isinstance(body.get('time'), str) and len(body['time']) <= 5:
+            if act == 'wake' and 'time' in body and body['time'] is not None:
+                if not isinstance(body['time'], str) or len(body['time']) > 5:
+                    raise web.HTTPBadRequest()
                 fwd['time'] = body['time']
             if len(fwd) == 1 or (act == 'night_view' and 'on' not in fwd):
                 raise web.HTTPBadRequest()
             status, data = await _post_json(session, f'{MUSIC}/sleep_session', fwd, 5.0)
             if act == 'wake':
                 _forget_state()
-            return web.json_response(data or {'ok': False}, status=200 if status == 200 else 400)
+            return web.json_response(data or {'ok': False}, status=_music_upstream_status(status))
 
         def num(v):
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            try:
+                vf = float(v)
+            except (TypeError, ValueError, OverflowError):
+                raise web.HTTPBadRequest()
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(vf):
                 raise web.HTTPBadRequest()
             return v
 
@@ -6596,7 +8063,7 @@ def make_app(inbox=None, countdowns=None):
             fwd['minutes'] = num(body.get('minutes', 30))
         status, data = await _post_json(session, f'{MUSIC}/sleep_session', fwd, 20.0)
         _forget_state()
-        return web.json_response(data or {'ok': False}, status=200 if status == 200 else 400)
+        return web.json_response(data or {'ok': False}, status=_music_upstream_status(status))
 
     async def post_study(request):
         body = await body_of(request)
@@ -6610,24 +8077,86 @@ def make_app(inbox=None, countdowns=None):
     def _clean_amb_layer_args(src: dict) -> dict:
         extra = {}
         rl = src.get('layer')
-        if isinstance(rl, str) and 0 < len(rl.strip()) <= 24:
-            extra['layer'] = rl.strip()
+        if isinstance(rl, str):
+            rls = rl.strip().lower()
+            if rls in VALID_AMBIENTS or rls in ('off', 'none', 'stop', 'cancel', '0', '关闭', '不叠加'):
+                extra['layer'] = rls
         rlg = src.get('layer_gain')
-        if not isinstance(rlg, bool) and isinstance(rlg, (int, float)) and math.isfinite(float(rlg)):
-            lg_val = float(rlg)
+        lg_val = _finite_float(rlg)
+        if lg_val is not None:
             if lg_val > 1.001:
                 lg_val = lg_val / 100.0
             extra['layer_gain'] = round(max(0.10, min(1.00, lg_val)), 2)
         return extra
 
+    # 2026-12-23 Claude（r108）：主页只有一个计时圆环。以前再开一个计时、或者开始专注，正在走的倒计时就悄悄没了——
+    # 灶上的锅没人提醒。现在交给小麦的闹钟接着走，到点照样响；交不过去就在回话里说明白，不再一声不吭。
+    def _client_timers_on() -> bool:
+        live = (inbox.path == Path('/var/lib/thinksmart-home/messages.json')) or bool(os.environ.get('HOME_CLIENT_URL'))
+        return live and _plg_on('alarms')
+
+    def _forget_client_alarms():
+        alarms_memo['at'] = -1e9
+        alarms_etag_box.update(etag=None, data=None)
+        alarms_full_etag_box.update(etag=None, data=None)
+
+    async def _client_timer_add(session, sec, label) -> dict | None:
+        if not _client_timers_on():
+            return None
+        st_c, d = await _post_json(session, f'{CLIENT_API}/api/alarms/create',
+                                   {'kind': 'timer', 'seconds': round(float(sec), 1), 'label': str(label or '').strip()[:20]}, 3.0)
+        _forget_client_alarms()
+        return (d.get('item') or {}) if st_c == 200 and isinstance(d, dict) and d.get('ok') else None
+
+    async def _client_timers(session) -> list[dict]:
+        """还在走的那些（闹钟仓库里的倒计时），快到的在前。"""
+        if not _client_timers_on():
+            return []
+        d = await _get_json(session, f'{CLIENT_API}/api/alarms', 1.5)
+        now = time.time()
+        rows = [x for x in ((d or {}).get('items') or []) if isinstance(x, dict) and x.get('kind') == 'timer'
+                and type(x.get('at')) in (int, float) and x['at'] > now]
+        return sorted(rows, key=lambda x: x['at'])
+
+    def _client_timer_txt(x) -> str:
+        lbl = str(x.get('label') or '').strip()
+        name = f'「{lbl}」' if lbl and lbl != '倒计时' else '一个倒计时'
+        return f'{name}还有 {_left_txt(float(x["at"]) - time.time())}'
+
+    async def _keep_countdown(session, new_label=None) -> str:
+        """圆环要让给新的计时：正在走的倒计时交给闹钟。返回补在回话后面的一句（没有要说的是空串）。"""
+        t = desk_timer.public()
+        if not t or t['phase'] == 'done':
+            return ''
+        old = str(t.get('label') or '')
+        if t['mode'] == 'stopwatch':
+            return f'原来的秒表停在 {_left_txt(t["elapsed"])}' if t['elapsed'] >= 1 else ''
+        if new_label is not None and old and old == str(new_label or '').strip()[:20]:
+            return ''   # 同一个计时重新开始
+        name, left = (f'「{old}」' if old else '倒计时'), float(t['remaining'])
+        if t['phase'] == 'running' and left > 5 and await _client_timer_add(session, left, old) is not None:
+            return f'原来的{name}还剩 {_left_txt(left)}，到点照样响'
+        return f'原来的{name}已经停了'
+
     async def post_focus(request):
         body = await body_of(request)
         act = str(body.get('action') or '').strip().lower()
+        if act == 'start':
+            if not _plg_on('focus'):
+                return _plg_off_resp('专注计时插件已关闭')
+            if not _plg_on('study'):
+                return _plg_off_resp('学习陪伴插件已关闭')
         amb = str(body.get('ambient') or '').strip().lower()
-        fwd = {k: body[k] for k in ('action', 'minutes', 'break_minutes', 'with_study') if k in body}
+        fwd = {k: body[k] for k in ('minutes', 'break_minutes', 'with_study') if k in body}
+        if act:
+            fwd['action'] = act
         status, data = await _post_json(request.app[SESSION], f'{STUDY}/api/study/focus', fwd)
+        study_good['data'] = None
         ok = status == 200 and bool(data and data.get('ok'))
         if ok and act == 'start':
+            note = await _keep_countdown(request.app[SESSION])
+            if note:
+                data = {**data, 'note': note, 'message': f"{data.get('message') or '专注开始了'}，{note}"}
             alarm_cancel_ev.set()
             with desk_timer.defer_io():
                 desk_timer.stop()
@@ -6659,11 +8188,13 @@ def make_app(inbox=None, countdowns=None):
                     await _ensure_ambient_off(request.app[SESSION])
                 elif amb in ('off', 'none', 'stop', '0', '关闭', '停止', '静音'):
                     manual_amb_guard[0] = False
-        elif act == 'stop':
+        elif act == 'stop' and ok:
             focus_phase[0] = None
+            _forget_state()
             await _stop_owned_ambient('focus')
         _forget_state()
-        return web.json_response(data or {'ok': False}, status=200 if status == 200 else 400)
+        out_st = 200 if status == 200 else (status if status in (400, 409, 502, 503, 504) else 502)
+        return web.json_response(data or {'ok': False}, status=out_st)
 
     async def timer_api(request):
         if request.method == 'GET':
@@ -6681,25 +8212,50 @@ def make_app(inbox=None, countdowns=None):
             sec = 0
             if not is_sw:
                 raw_s = body.get('seconds')
-                if isinstance(raw_s, bool) or not isinstance(raw_s, (int, float)) or not math.isfinite(float(raw_s)):
+                sec_f = _finite_float(raw_s)
+                if sec_f is None or not isinstance(raw_s, (int, float)) or isinstance(raw_s, bool):
                     raise web.HTTPBadRequest()
-                sec = int(round(float(raw_s)))
+                sec = int(round(sec_f))
                 if not (5 <= sec <= 10800):
                     raise web.HTTPBadRequest()
+            session = request.app[SESSION]
+            cached_foc = ((state_cache.get('value') or {}).get('study') or {}).get('focus', {}).get('phase')
+            study_on = (_ts_plugins is None) or _ts_plugins.is_plugin_enabled('study')
+            foc_note = ''
+            probed_foc_phase = None
+            probed_foc = False
+            if study_on and _client_timers_on() and ('focus' in (focus_phase[0], cached_foc) or state_cache.get('value') is None):
+                foc_now = await _get_json(session, f'{STUDY}/api/study', 1.2)   # 记着的可能是旧的：黑屏时没人刷新
+                if foc_now is not None:
+                    probed_foc = True
+                    probed_foc_phase = ((foc_now or {}).get('focus') or {}).get('phase')
+                if probed_foc_phase == 'focus':
+                    if not is_sw and amb not in VALID_AMBIENTS:
+                        item = await _client_timer_add(session, sec, lbl)
+                        if item is not None:
+                            _forget_state()
+                            return web.json_response({'ok': True, 'timer': desk_timer.public(), 'alarm': item,
+                                                      'message': f'专注还在继续，另外开了 {_left_txt(sec)}的倒计时，到点会响'})
+                    foc_note = '刚才的专注已经结束'
+            note = '，'.join(x for x in (foc_note, await _keep_countdown(session, lbl)) if x)
             alarm_cancel_ev.set()
             with desk_timer.defer_io():
                 res = desk_timer.start_stopwatch(lbl) if is_sw else desk_timer.start(sec, lbl)
+            if note:
+                res = {**res, 'note': note, 'message': f"{res['message']}，{note}"}
             await _io(desk_timer.flush_pending_io)
             _poke_home_display()
             await _cancel_timer_voice_say()
-            cached_foc = ((state_cache.get('value') or {}).get('study') or {}).get('focus', {}).get('phase')
-            study_on = (_ts_plugins is None) or _ts_plugins.is_plugin_enabled('study')
-            need_stop_foc = bool(focus_phase[0] or cached_foc)
-            if not need_stop_foc and study_on and state_cache.get('value') is None and (STUDY != 'http://127.0.0.1:8093' or inbox.path == Path('/var/lib/thinksmart-home/messages.json')):
-                cold_st = await _get_json(request.app[SESSION], f'{STUDY}/api/study', 1.2)
-                need_stop_foc = bool(((cold_st or {}).get('focus') or {}).get('phase'))
+            if probed_foc:
+                need_stop_foc = bool(probed_foc_phase)
+            else:
+                need_stop_foc = bool(focus_phase[0] or cached_foc)
+                if not need_stop_foc and study_on and state_cache.get('value') is None and (STUDY != 'http://127.0.0.1:8093' or inbox.path == Path('/var/lib/thinksmart-home/messages.json')):
+                    cold_st = await _get_json(request.app[SESSION], f'{STUDY}/api/study', 1.2)
+                    need_stop_foc = bool(((cold_st or {}).get('focus') or {}).get('phase'))
             if need_stop_foc and study_on:
                 focus_phase[0] = None
+                study_good['data'] = None
                 await _post_json(request.app[SESSION], f'{STUDY}/api/study/focus', {'action': 'stop'}, 2.0)
             if amb in VALID_AMBIENTS:
                 manual_amb_guard[0] = False
@@ -6752,7 +8308,8 @@ def make_app(inbox=None, countdowns=None):
             return web.json_response(res, status=200 if res.get('ok') else 400)
         if act == 'add':
             raw_d = body.get('seconds', 60)
-            if isinstance(raw_d, bool) or not isinstance(raw_d, (int, float)) or not math.isfinite(float(raw_d)):
+            d_f = _finite_float(raw_d)
+            if d_f is None or not isinstance(raw_d, (int, float)) or isinstance(raw_d, bool):
                 raise web.HTTPBadRequest()
             was_done = desk_timer.phase == 'done'
             if was_done:
@@ -6760,21 +8317,41 @@ def make_app(inbox=None, countdowns=None):
                 play_op_gen[0] += 1
                 clip_player.stop()
             with desk_timer.defer_io():
-                res = desk_timer.add_seconds(int(round(float(raw_d))))
+                res = desk_timer.add_seconds(int(round(d_f)))
             await _io(desk_timer.flush_pending_io)
             if was_done:
                 await _cancel_timer_voice_say()
             return web.json_response(res, status=200 if res.get('ok') else 400)
         if act in ('stop', 'cancel', 'ack'):
-            alarm_cancel_ev.set()
-            play_op_gen[0] += 1
-            clip_player.stop()
-            with desk_timer.defer_io():
-                res = desk_timer.stop()
-            await _io(desk_timer.flush_pending_io)
-            await _cancel_timer_voice_say()
+            had_desk = desk_timer.phase is not None
+            if had_desk:
+                # Stop active/ringing desk timer immediately before any client HTTP query
+                alarm_cancel_ev.set()
+                play_op_gen[0] += 1
+                clip_player.stop()
+                with desk_timer.defer_io():
+                    res = desk_timer.stop()
+                await _io(desk_timer.flush_pending_io)
+                await _cancel_timer_voice_say()
+                await _stop_owned_ambient('timer')
+                others = await _client_timers(request.app[SESSION]) if act != 'ack' else []
+                if others:
+                    res = {**res, 'message': f"{res['message']}，{_client_timer_txt(others[0])}，到点照样响"}
+                return web.json_response(res)
+            others = await _client_timers(request.app[SESSION]) if act != 'ack' else []
+            if others:
+                if len(others) > 1:
+                    return web.json_response({'ok': False, 'items': [{'id': x.get('id'), 'label': x.get('label') or '倒计时'} for x in others[:6]],
+                                              'error': f'有 {len(others)} 个倒计时在走：' + '，'.join(_client_timer_txt(x) for x in others[:4]) + '。要取消哪一个？'})
+                st_c, d = await _post_json(request.app[SESSION], f'{CLIENT_API}/api/alarms/delete', {'id': others[0].get('id')}, 4.0)
+                _forget_client_alarms()
+                _forget_state()
+                if st_c == 200 and isinstance(d, dict) and d.get('ok'):
+                    lbl_o = str(others[0].get('label') or '').strip()
+                    return web.json_response({'ok': True, 'timer': None, 'message': f'「{lbl_o}」已取消' if lbl_o and lbl_o != '倒计时' else '倒计时已取消'})
+                return web.json_response({'ok': False, 'error': '倒计时没有取消成功，请再试一次'})
             await _stop_owned_ambient('timer')
-            return web.json_response(res)
+            return web.json_response({'ok': True, 'timer': None, 'message': '现在没有在走的计时'})
         raise web.HTTPBadRequest()
 
     async def alarms_api(request):
@@ -6800,6 +8377,10 @@ def make_app(inbox=None, countdowns=None):
                                      'repeat', 'weekdays', 'month_day', 'label', 'say')
                 if k in body and body[k] is not None
             }),
+            'update': ('/api/alarms/update', {
+                k: body[k] for k in ('id', 'time', 'days_from_today', 'date', 'repeat', 'weekdays', 'month_day', 'label')
+                if k in body and body[k] is not None
+            }),
             'delete': ('/api/alarms/delete', {'id': body.get('id')}),
             'snooze': ('/api/alarms/snooze', {}),
             'stop': ('/api/alarms/stop', {}),
@@ -6813,7 +8394,7 @@ def make_app(inbox=None, countdowns=None):
         if spec is None:
             raise web.HTTPBadRequest()
         path_u, fwd = spec
-        if act == 'create' and isinstance(fwd.get('label'), str):
+        if act in ('create', 'update') and isinstance(fwd.get('label'), str):
             lbl_s = fwd['label'].lstrip()
             while lbl_s.startswith(MED_ALARM_PREFIX):
                 lbl_s = lbl_s[len(MED_ALARM_PREFIX):].lstrip()
@@ -7048,6 +8629,14 @@ def make_app(inbox=None, countdowns=None):
             return _muse_disabled_resp()
         return await _muse_fwd_post(request, '/api/muse/reconnect', {}, 28.0)
 
+    async def muse_family_api(request):
+        if not _plg_on('muse'):
+            return _muse_disabled_resp()
+        body, err = await _read_json_body_resp(request)
+        if err is not None:
+            return err
+        return await _muse_fwd_post(request, '/api/muse/family', body, 55.0)
+
     async def muse_card_action_api(request):
         if not _plg_on('muse'):
             return _muse_disabled_resp()
@@ -7058,16 +8647,16 @@ def make_app(inbox=None, countdowns=None):
 
     _muse_card_memo = {'sig': None, 'items': []}
 
-    def _latest_pending_muse_card():
+    def _muse_card_items():
         if not _plg_on('muse'):
-            return None
+            return []
         try:
             inb_env = (os.environ.get('THINKSMART_MUSE_INBOX') or '').strip()
             p = Path(inb_env) if inb_env else Path('/var/lib/thinksmart-muse/inbox.json')
-            if p.is_symlink() or not p.is_file():
+            if p.parent.is_symlink() or p.is_symlink() or not p.is_file():
                 _muse_card_memo['sig'] = None
                 _muse_card_memo['items'] = []
-                return None
+                return []
             st = p.lstat()
             sig = (st.st_ino, st.st_mtime_ns, st.st_size)
             if _muse_card_memo['sig'] != sig:
@@ -7075,22 +8664,65 @@ def make_app(inbox=None, countdowns=None):
                 items = raw.get('items') if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
                 _muse_card_memo['sig'] = sig
                 _muse_card_memo['items'] = items if isinstance(items, list) else []
-            now_s = int(time.time())
-            for it in reversed(_muse_card_memo['items']):
-                if not isinstance(it, dict) or it.get('role') == 'user':
-                    continue
-                card = it.get('card')
-                if not isinstance(card, dict) or not card.get('actions') or card.get('action_taken'):
-                    continue
-                if card.get('dnd_silent'):
-                    continue
-                at = int(it.get('at') or 0)
-                if at and (now_s - at) > 600:
-                    continue
-                return {'id': str(it.get('id') or ''), 'at': at, 'card': card}
-        except Exception:
-            pass
-        return None
+            return _muse_card_memo['items']
+        except (ValueError, OSError):
+            return []
+
+    def _pending_muse_cards():
+        result = []
+        now_s = int(time.time())
+        for it in reversed(_muse_card_items()):
+            if not isinstance(it, dict) or it.get('role') != 'muse':
+                continue
+            card = it.get('card')
+            if not isinstance(card, dict) or card.get('action_taken'):
+                continue
+            # Only a card explicitly approved while the display was lit can
+            # appear during DND. Old silent cards stay in the inbox.
+            if (it.get('silent') or card.get('dnd_silent')) and card.get('silent_popup') is not True:
+                continue
+            if not card.get('actions') and not card.get('popup'):
+                continue
+            at = it.get('at')
+            if type(at) is not int or not 0 <= now_s - at <= 600 or not it.get('id'):
+                continue
+            result.append({'id': str(it['id']), 'at': at, 'card': card})
+            if len(result) == 8:
+                break
+        return result
+
+    def _read_muse_preview(key):
+        # Only a current inbox card can reference a private JPEG. No workspace path is served.
+        for item in _muse_card_items():
+            if not isinstance(item, dict) or item.get('role') != 'muse':
+                continue
+            card = item.get('card')
+            attachment = card.get('attachment') if isinstance(card, dict) else None
+            if isinstance(attachment, dict) and attachment.get('preview') == key:
+                break
+        else:
+            raise FileNotFoundError
+        folder = Path((os.environ.get('THINKSMART_MUSE_INBOX') or '').strip()
+                      or '/var/lib/thinksmart-muse/inbox.json').parent / 'card-previews'
+        if folder.is_symlink() or folder.stat().st_uid != os.geteuid():
+            raise FileNotFoundError
+        fd = os.open(folder / (key + '.jpg'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as f:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_size > 30720:
+                raise FileNotFoundError
+            return f.read(30720)
+
+    async def get_muse_preview(request):
+        key = request.match_info['key']
+        if not _plg_on('muse') or not re.fullmatch('[a-f0-9]{32}', key):
+            raise web.HTTPNotFound()
+        try:
+            jpeg = await asyncio.to_thread(_read_muse_preview, key)
+        except OSError:
+            raise web.HTTPNotFound() from None
+        return web.Response(body=jpeg, content_type='image/jpeg',
+                            headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
 
     async def get_inbox(request):
         inbox.sync_disk()
@@ -7102,11 +8734,14 @@ def make_app(inbox=None, countdowns=None):
         ph_seq = int(photo_cmd_box['seq']) if ph_on else 0
         ph_act = str(photo_cmd_box['action']) if ph_on else ''
         ph_fresh = bool(ph_on and ph_seq > 0 and (time.monotonic() - photo_cmd_box['at']) < 15.0)
+        ph_alb = str(photo_cmd_box['album']) if ph_fresh else ''
+        ph_rev = int((await _photos_summary_fast_async()).get('rev') or 0) if ph_on else 0
         tw = await _tutor_wake_token_async()
-        mc = _latest_pending_muse_card()
-        mc_sig = (mc['id'], mc['at']) if isinstance(mc, dict) else None
-        return _memo_resp(request, inbox_memo, (inbox.version, cd_seq, cd_fresh, cd_cseq, cd_cfresh, ph_seq, ph_act, ph_fresh, tw, mc_sig),
-                          lambda: (lambda u: {'count': len(u), 'unread': u[:5], 'cd_open_seq': cd_seq, 'cd_open_fresh': cd_fresh, 'cd_close_seq': cd_cseq, 'cd_close_fresh': cd_cfresh, 'photo_cmd_seq': ph_seq, 'photo_cmd_action': ph_act, 'photo_cmd_fresh': ph_fresh, 'tutor_wake': tw, 'muse_pending_card': mc})(inbox.unread()), 4)
+        cards = await asyncio.to_thread(_pending_muse_cards)
+        mc = cards[0] if cards else None
+        mc_sig = tuple((c['id'], c['at']) for c in cards)
+        return _memo_resp(request, inbox_memo, (inbox.version, cd_seq, cd_fresh, cd_cseq, cd_cfresh, ph_seq, ph_act, ph_fresh, ph_alb, ph_rev, tw, mc_sig),
+                          lambda: (lambda u: {'count': len(u), 'unread': u[:5], 'cd_open_seq': cd_seq, 'cd_open_fresh': cd_fresh, 'cd_close_seq': cd_cseq, 'cd_close_fresh': cd_cfresh, 'photo_cmd_seq': ph_seq, 'photo_cmd_action': ph_act, 'photo_cmd_fresh': ph_fresh, 'photo_cmd_album': ph_alb, 'photo_rev': ph_rev, 'tutor_wake': tw, 'muse_pending_card': mc, 'muse_pending_cards': cards})(inbox.unread()), 4)
 
     async def post_ack(request):
         body = await body_of(request)
@@ -7189,10 +8824,25 @@ def make_app(inbox=None, countdowns=None):
             raise web.HTTPBadRequest()
         inbox.sync_disk()
         return _memo_resp(request, msgs_memo, (inbox.version, n),
-                          lambda: {'messages': inbox.recent(n), 'quick': list(inbox.quick), 'family': list(FAMILY)}, 6)
+                          lambda: {'messages': inbox.recent(n), 'quick': list(inbox.quick),
+                                   'family': list(inbox.family), 'custom_family': inbox.family != FAMILY}, 6)
 
     def _who_of(v):
-        return v if isinstance(v, str) and v in FAMILY else ''
+        if not isinstance(v, str):
+            return ''
+        s = v.strip()
+        if not s:
+            return ''
+        with inbox.lock:
+            inbox._sync_disk_locked()
+            return s if s in inbox.family else ''
+
+    def _clean_strict_who(v):
+        if v is None:
+            return ''
+        if not isinstance(v, str):
+            raise web.HTTPBadRequest()
+        return v.strip()
 
     async def _sleep_on():
         sess = app.get(SESSION)
@@ -7208,7 +8858,7 @@ def make_app(inbox=None, countdowns=None):
         if await _sleep_on():
             LOG.info('new message during sleep mode: the screen stays dark')
             return
-        _poke_home_display()
+        _poke_home_display('message')
         with contextlib.suppress(OSError):
             send_preview({'clear': True})   # wake the screen (same channel as the brightness panel)
 
@@ -7218,8 +8868,9 @@ def make_app(inbox=None, countdowns=None):
         text = body.get('text')
         if not isinstance(text, str):
             raise web.HTTPBadRequest()
+        who_s = _clean_strict_who(body.get('who'))
         due = body.get('due')
-        if due is not None and (isinstance(due, bool) or not isinstance(due, (int, float))):
+        if due is not None and (isinstance(due, bool) or not isinstance(due, (int, float)) or not math.isfinite(due)):
             raise web.HTTPBadRequest()
         rp = body.get('repeat')
         if rp is not None and (not isinstance(rp, str) or len(rp) > 12):
@@ -7233,14 +8884,16 @@ def make_app(inbox=None, countdowns=None):
             # clock (the phone may be in another time zone, and the device may have moved)
             if not isinstance(clock, str) or len(clock) > 5:
                 raise web.HTTPBadRequest()
-            due = due_from_clock(body.get('day', 0), clock, bool(rp and parse_repeat(rp, days)[0]))
+            due = due_from_clock(body.get('day', 0), clock, parse_repeat(rp, days)[0] if rp else None)
             if due is None:
                 return web.json_response({'ok': False, 'error': '提醒时间没选好'}, status=400)
             wall = True
         else:   # an older page: its own number; whole minutes are a picked clock time, not 「N 分钟后」
             wall = due is not None and float(due).is_integer() and int(due) % 60 == 0
         try:
-            item = await _io(inbox.add, text, 'phone', _who_of(body.get('who')), '', due, rp, days, wall)
+            item = await _io(inbox.add, text, 'phone', who_s, '', due, rp, days, wall, strict_who=True)
+        except FamilyChanged as exc:
+            return web.json_response({'ok': False, 'error': str(exc)}, status=409)
         except OverflowError as exc:
             return web.json_response({'ok': False, 'error': str(exc)}, status=429)
         except ValueError as exc:
@@ -7264,7 +8917,7 @@ def make_app(inbox=None, countdowns=None):
             b64 = body.get('wav_b64')
             if not isinstance(b64, str) or len(b64) > max_b64_len:
                 raise web.HTTPBadRequest()
-            json_who = body.get('who') if isinstance(body.get('who'), str) else ''
+            json_who = _clean_strict_who(body.get('who'))
             try:
                 raw_wav = base64.b64decode(b64, validate=True)
             except Exception:
@@ -7282,7 +8935,9 @@ def make_app(inbox=None, countdowns=None):
             async with voice_tx_sem:
                 inbox.check_rate()
                 mp3_bytes, dur = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _transcode_to_voice_mp3, raw_wav, False)
-                item = await _io(inbox.add_voice, mp3_bytes, dur, 'phone', _who_of(request.query.get('who') or json_who))
+                item = await _io(inbox.add_voice, mp3_bytes, dur, 'phone', (request.query.get('who') or '').strip() or json_who, strict_who=True)
+        except FamilyChanged as exc:
+            return web.json_response({'ok': False, 'error': str(exc)}, status=409)
         except OverflowError as exc:
             return web.json_response({'ok': False, 'error': str(exc)}, status=429)
         except ValueError as exc:
@@ -7390,8 +9045,11 @@ def make_app(inbox=None, countdowns=None):
         text = body.get('text')
         if not isinstance(text, str):
             raise web.HTTPBadRequest()
+        who_s = _clean_strict_who(body.get('who'))
         try:
-            item = await _io(inbox.add, text, 'screen', _who_of(body.get('who')), 'home' if body.get('tag') == 'home' else '')
+            item = await _io(inbox.add, text, 'screen', who_s, 'home' if body.get('tag') == 'home' else '', strict_who=True)
+        except FamilyChanged as exc:
+            return web.json_response({'ok': False, 'error': str(exc)}, status=409)
         except OverflowError as exc:
             return web.json_response({'ok': False, 'error': str(exc)}, status=429)
         except ValueError as exc:
@@ -7438,9 +9096,12 @@ def make_app(inbox=None, countdowns=None):
                 res = await voice_recorder.cancel()
                 await _unduck_home_audio_if_idle()
                 return web.json_response(res)
+            who_s = _clean_strict_who(body.get('who'))
             try:
                 mp3_bytes, dur = await voice_recorder.finish_to_mp3()
-                item = await _io(inbox.add_voice, mp3_bytes, dur, 'screen', _who_of(body.get('who')))
+                item = await _io(inbox.add_voice, mp3_bytes, dur, 'screen', who_s, strict_who=True)
+            except FamilyChanged as exc:
+                return web.json_response({'ok': False, 'error': str(exc)}, status=409)
             except OverflowError as exc:
                 return web.json_response({'ok': False, 'error': str(exc)}, status=429)
             except ValueError as exc:
@@ -7504,18 +9165,45 @@ def make_app(inbox=None, countdowns=None):
                 if attempt == 0:
                     await asyncio.sleep(20)
 
+    transcript_later = {}   # 识别服务（家里的电脑）当时不在：过一阵再转，一条最多 6 次
+
+    def _retry_transcripts():
+        """两天内还没转出文字的语音留言，每半小时补转一次。"""
+        if any(not t.done() for t in transcribe_tasks) or not asr_endpoint():
+            return
+        now_m, now_w = time.monotonic(), time.time()
+        with inbox.lock:
+            todo = [m['id'] for m in inbox.items if m.get('kind') == 'voice' and not m.get('transcript') and not m.get('no_speech')
+                    and 120 < now_w - m['at'] < 2 * 86400]
+        for k in [k for k in transcript_later if k not in todo]:
+            transcript_later.pop(k)
+        for msg_id in todo:
+            n, at = transcript_later.get(msg_id, (0, -1e9))
+            if n < 6 and now_m - at >= 1800:
+                transcript_later[msg_id] = (n + 1, now_m)
+                _start_transcript(msg_id)
+                return   # one at a time
+
+    app[RETRY_TRANSCRIPTS] = _retry_transcripts
+
     def _start_transcript(msg_id):
         t = asyncio.create_task(_transcribe(msg_id))
         transcribe_tasks.add(t)
         t.add_done_callback(transcribe_tasks.discard)
 
     async def _fire_reminders():
-        for m in await _io(inbox.fire_due):
+        if not _plg_on('messages'):
+            return
+        due_items = await _io(inbox.fire_due)
+        if not due_items:
+            return
+        sleep_now = await _sleep_on()
+        for m in due_items:
             _forget_state()
-            if await _sleep_on():   # 11-12: sleep mode is on: it waits on the screen, dark and silent
+            if sleep_now:   # 11-12: sleep mode is on: it waits on the screen, dark and silent
                 LOG.info('reminder shown quietly (sleep mode, %d chars)', len(m['text']))
                 continue
-            _poke_home_display()
+            _poke_home_display('message')
             if send_preview is not None:
                 with contextlib.suppress(OSError):
                     send_preview({'clear': True})
@@ -7528,6 +9216,20 @@ def make_app(inbox=None, countdowns=None):
             LOG.info('reminder shown (%d chars)', len(m['text']))
 
     app[FIRE_REMINDERS] = _fire_reminders
+
+    async def post_message_family(request):
+        body = await body_of(request)
+        prev = body.get('previous')
+        if prev is not None and not isinstance(prev, list):
+            raise web.HTTPBadRequest()
+        try:
+            family = await _io(inbox.set_family, body.get('family'), prev)
+        except ValueError as exc:
+            return web.json_response({'ok': False, 'error': str(exc)}, status=409 if isinstance(exc, FamilyChanged) else 400)
+        except OSError:
+            return web.json_response({'ok': False, 'error': '成员保存失败，请稍后重试'}, status=503)
+        _forget_state()
+        return web.json_response({'ok': True, 'family': family})
 
     async def post_message_quick(request):
         internal(request)
@@ -7608,8 +9310,25 @@ def make_app(inbox=None, countdowns=None):
         d, now = dt.datetime.fromtimestamp(t, tz), dt.datetime.now(tz)
         if m is not None and repeat_label(m):
             return f'{repeat_label(m)} {d.hour}:{d.minute:02d}'
-        day = '今天' if d.date() == now.date() else ('明天' if d.date() == (now + dt.timedelta(days=1)).date() else f'{d.month}月{d.day}日')
+        day = {0: '今天', 1: '明天', -1: '昨天'}.get((d.date() - now.date()).days) or f'{d.month}月{d.day}日'
         return f'{day} {d.hour}:{d.minute:02d}'
+
+    def _pend_txt(m):
+        return _when_txt(m['due'], m) + (f'提醒{m["who"]}' if m.get('who') else '') + f'：{m["text"]}'
+
+    def _pend_hits(pend, kw):
+        """「取消吃药的 / 给妈妈的 / 八点那个」: by its words, else by who it is for or its time."""
+        hits = [m for m in pend if kw in m['text']]
+        if hits:
+            return hits
+        hits = [m for m in pend if (m.get('who') and m['who'] in kw) or m['text'] in kw]
+        clock = re.search(r'(\d{1,2})(?:[:：点](\d{2})?)', kw)
+        if hits or not clock:
+            return hits
+        tz, h, mi = _local_tz(), int(clock.group(1)), clock.group(2)
+        at = [(m, dt.datetime.fromtimestamp(m['due'], tz)) for m in pend]
+        at = [(m, d.hour) for m, d in at if mi is None or d.minute == int(mi)]
+        return [m for m, x in at if x == h] or [m for m, x in at if h < 12 and x == h + 12]   # 「9点」：先当上午，没有再当晚上
 
     async def post_message_tool(request):
         """小麦 (voice bridge): send a message to the phones, read unread ones (no extra read-out), reminders."""
@@ -7618,13 +9337,20 @@ def make_app(inbox=None, countdowns=None):
         act = body.get('action')
         try:
             if act == 'send':
-                item = await _io(inbox.add, str(body.get('text') or ''), 'screen', _who_of(body.get('from')))
+                raw_t = body.get('text')
+                if raw_t is not None and not isinstance(raw_t, str):
+                    raise ValueError('留言内容需为文字')
+                item = await _io(inbox.add, raw_t or '', 'screen', _who_of(body.get('from')))
                 _forget_state()
                 return web.json_response({'ok': True, 'text': '好的，已经留言到手机上了'})
             if act == 'read':
                 unread = inbox.unread()
-                if not unread:
-                    return web.json_response({'ok': True, 'text': '没有新留言'})
+                if not unread:   # 「刚才那条说的什么」: it was marked as read on the screen
+                    last = next((m for m in inbox.recent(MAX_MSGS) if m.get('source') == 'phone' and not m.get('due')
+                                 and time.time() - m['at'] < 3 * 86400), None)
+                    said = (last.get('transcript') if last.get('kind') == 'voice' else last['text']) if last else ''
+                    return web.json_response({'ok': True, 'text': '没有新留言' + (
+                        f'。最近一条是{last.get("who") or "手机"}发的（{_when_txt(last["at"])}，已经看过）：{said}' if said else '')})
                 parts = []
                 for m in unread[:5]:
                     who = m.get('who') or ('提醒' if m.get('due') else '手机')
@@ -7640,34 +9366,43 @@ def make_app(inbox=None, countdowns=None):
                 more = f'；还有 {len(unread) - 5} 条在屏幕上' if len(unread) > 5 else ''
                 return web.json_response({'ok': True, 'text': f'有 {len(unread)} 条新留言：' + '；'.join(parts) + more})
             if act == 'remind':
+                raw_t = body.get('text')
+                if raw_t is not None and not isinstance(raw_t, str):
+                    raise ValueError('提醒内容需为文字')
                 due = remind_due(
                     body.get('at'), body.get('day'), body.get('time'), body.get('in_minutes'),
                     repeat=bool(parse_repeat(body.get('repeat'), body.get('weekdays'))[0]),
                 )
                 if due is None:
-                    return web.json_response({'ok': False, 'text': '提醒时间没听清，要说清楚几点（8 天以内）'})
+                    return web.json_response({'ok': False, 'text': '这个时间不行：要说清楚几点，要是将来的、一年以内的'})
                 rp = None if body.get('in_minutes') is not None else body.get('repeat')
-                item = await _io(inbox.add, str(body.get('text') or ''), 'screen', _who_of(body.get('who')), '', due,
+                item = await _io(inbox.add, raw_t or '', 'screen', _who_of(body.get('who')), '', due,
                                  rp if isinstance(rp, str) else None, body.get('weekdays'),
                                  body.get('in_minutes') is None)   # by clock time, not 「N 分钟后」
                 _forget_state()
                 who = item.get('who')
-                return web.json_response({'ok': True, 'text': f'好的，{_when_txt(item["due"], item)}' + (f'提醒{who}' if who else '提醒') + f'：{item["text"]}'})
+                return web.json_response({'ok': True, 'text': ('这个提醒本来就有：' if item.get('existing') else '好的，')
+                                          + _when_txt(item['due'], item) + (f'提醒{who}' if who else '提醒') + f'：{item["text"]}'})
             if act == 'reminders':
                 pend = inbox.pending()
                 if not pend:
                     return web.json_response({'ok': True, 'text': '现在没有待提醒的事'})
-                return web.json_response({'ok': True, 'text': '；'.join(
-                    f'{_when_txt(m["due"], m)}' + (f'提醒{m["who"]}' if m.get('who') else '') + f'：{m["text"]}' for m in pend[:6])})
+                return web.json_response({'ok': True, 'text': '；'.join(_pend_txt(m) for m in pend[:8]) + (f'；一共 {len(pend)} 条' if len(pend) > 8 else '')})
             if act == 'cancel':
                 kw = ' '.join(str(body.get('keyword') or '').split())
                 pend = inbox.pending()
-                hits = [m for m in pend if kw and kw in m['text']] if kw else pend[:1] if len(pend) == 1 else []
-                if len(hits) != 1:
-                    return web.json_response({'ok': False, 'text': '要取消哪一个提醒？' + ('；'.join(m['text'] for m in pend[:6]) if pend else '现在没有提醒')})
-                await _io(inbox.cancel_reminder, hits[0]['id'])
+                if not pend:
+                    return web.json_response({'ok': False, 'text': '现在没有待提醒的事'})
+                every = kw in ('全部', '所有', '都', '全部提醒', '所有提醒')
+                hits = _pend_hits(pend, kw) if kw and not every else pend if (every or len(pend) == 1) else []
+                if not hits or (len(hits) > 1 and not every):
+                    ask = f'没有找到「{kw}」。现在有：' if kw and not hits else '要取消哪一个？'
+                    return web.json_response({'ok': False, 'text': ask + '；'.join(_pend_txt(m) for m in (hits or pend)[:8])})
+                for m in hits:
+                    await _io(inbox.cancel_reminder, m['id'])
                 _forget_state()
-                return web.json_response({'ok': True, 'text': f'已取消提醒：{hits[0]["text"]}'})
+                return web.json_response({'ok': True, 'text': f'已取消全部 {len(hits)} 条提醒' if every and len(hits) > 1
+                                          else f'已取消提醒：{_pend_txt(hits[0])}'})
         except OverflowError as exc:
             return web.json_response({'ok': False, 'text': str(exc)})
         except ValueError as exc:
@@ -7683,14 +9418,15 @@ def make_app(inbox=None, countdowns=None):
     def _cd_spoken_desc(e: dict) -> str:
         t = f'「{e["title"]}」'
         extra = f'（{e["anniv_label"]}）' if e.get('anniv_label') else ''
+        day_s = _cd_day_text(e['target_date'], '' if e['kind'] == 'countup' else e['weekday'])
         if e['kind'] == 'countup':
-            return f'{t}（{e["rule_label"]}）已累计 {e["days"]} 天' if e['days'] >= 0 else f'{t}（{e["target_date"]} 开始）还有 {-e["days"]} 天开始'
-        when_s = f'{e["rule_label"]}，下一次 {e["target_date"]}' if e['kind'].startswith('yearly_') else f'{e["target_date"]} {e["weekday"]}'
+            return f'{t}（{day_s}开始）已累计 {e["days"]} 天' if e['days'] >= 0 else f'{t}（{day_s}开始）还有 {-e["days"]} 天开始'
+        when_s = f'{e["rule_label"]}，下一次 {day_s}' if e['kind'].startswith('yearly_') else day_s
         if e['days'] == 0:
-            return f'{t}{extra}就是今天（{e["target_date"]}）'
+            return f'{t}{extra}就是今天（{day_s}）'
         if e['days'] > 0:
             return f'{t}{extra}（{when_s}）还有 {e["days"]} 天'
-        return f'{t}（{e["target_date"]}）已过去 {-e["days"]} 天'
+        return f'{t}（{day_s}）已过去 {-e["days"]} 天'
 
     def _parse_voice_solar(raw_date, today: dt.date, prefer_past: bool = False):
         s = str(raw_date or '').strip().replace(' ', '')
@@ -7716,6 +9452,17 @@ def make_app(inbox=None, countdowns=None):
             if m_wk.group(1).startswith('下'):
                 base += dt.timedelta(days=7)
             return base + dt.timedelta(days=wk_idx)
+        m_mon = re.fullmatch(r'(下下个?月|下个?月|这个?月|本月)?(\d{1,2}|[一二三四五六七八九十廿卅]{1,3})[日号]', s)
+        if m_mon:   # 「下个月 3 号」「28 号」（过了就是下个月）
+            dd, w = _parse_cn_num(m_mon.group(2)), m_mon.group(1) or ''
+            k = 2 if w.startswith('下下') else 1 if w.startswith('下') else 0
+            for add in ((k,) if w else (0, 1, 2) if not prefer_past else (0, -1, -2)):
+                y_m, m_m = divmod(today.year * 12 + today.month - 1 + add, 12)
+                if dd and dd <= _pycal.monthrange(y_m, m_m + 1)[1]:
+                    cand = dt.date(y_m, m_m + 1, dd)
+                    if w or (cand <= today if prefer_past else cand >= today):
+                        return cand
+            return None
         m_full = re.search(r'(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})', s)
         if m_full:
             try:
@@ -7760,8 +9507,8 @@ def make_app(inbox=None, countdowns=None):
     async def get_countdowns(request):
         today = dt.datetime.now(_local_tz()).date()
         countdowns.sync_disk()
-        return _memo_resp(request, cd_memo, (today.isoformat(), countdowns.version),
-                          lambda: {'ok': True, 'today': today.isoformat(), 'family': list(FAMILY),
+        return _memo_resp(request, cd_memo, (today.isoformat(), countdowns.version, inbox.family),
+                          lambda: {'ok': True, 'today': today.isoformat(), 'family': list(inbox.family),
                                    'seq': countdowns.version, 'items': countdowns.list_enriched(today)}, 4)
 
     async def get_countdown_convert(request):
@@ -7876,6 +9623,12 @@ def make_app(inbox=None, countdowns=None):
                 tail = f'最近一条是{_cd_spoken_desc(top)}。' if top else '目前还没有添加倒数日，可以在屏幕上点击新建。'
                 return web.json_response({'ok': True, 'open_ui': True, 'text': f'好的，已在屏幕上打开倒数日页面。{tail}'})
 
+            def _cd_which(ask, kw, hits, items):
+                pool = hits or items
+                names = '、'.join(f'「{e["title"]}」' + (f'（{_cd_day_text(e["target_date"])}）' if hits else '') for e in pool[:6])
+                miss = f'没有找到「{kw}」。' if kw and not hits else ''
+                return f'{miss}{ask}？{"相近的有" if hits else "目前有"}：{names}'
+
             def _cd_brief(e: dict) -> dict:
                 return {
                     k: e.get(k)
@@ -7894,7 +9647,7 @@ def make_app(inbox=None, countdowns=None):
                 if kw:
                     cat_alias = {'生日': 'birthday', '考试': 'exam', '纪念日': 'anniv', '正数日': 'countup'}
                     hits = [e for e in items if kw in e['title'] or (e['who'] and kw in e['who'])
-                            or (cat_alias.get(kw) and (e['category'] == cat_alias[kw] or e['kind'] == cat_alias[kw]))]
+                            or (cat_alias.get(kw) and (e['category'] == cat_alias[kw] or e['kind'] == cat_alias[kw]))] or _cd_find(items, kw)
                     if hits:
                         return web.json_response({'ok': True, 'items': [_cd_brief(e) for e in hits[:12]], 'text': '；'.join(_cd_spoken_desc(e) for e in hits[:5])})
                     names = '、'.join(f'「{e["title"]}」' for e in items[:5])
@@ -7921,7 +9674,7 @@ def make_app(inbox=None, countdowns=None):
                     matched_existing = next((e for e in existing_items if e['title'] == title), None)
                 if matched_existing is None and act in ('update', 'edit', 'modify'):
                     probe_kw = kw_match or title
-                    sub_hits = [e for e in existing_items if probe_kw and (probe_kw in e['title'] or e['title'] in probe_kw)]
+                    sub_hits = _cd_find(existing_items, probe_kw)
                     if len(sub_hits) == 1:
                         matched_existing = sub_hits[0]
                         if not title_raw or title_raw == probe_kw:
@@ -8076,16 +9829,14 @@ def make_app(inbox=None, countdowns=None):
                             'text': f'未找到 ID 为 {cid} 的倒数日',
                         })
                 elif kw:
-                    exact = [e for e in items if e['title'] == kw]
-                    hits = exact if len(exact) == 1 else [e for e in items if kw in e['title']]
+                    hits = _cd_find(items, kw)
                 else:
                     hits = items if len(items) == 1 else []
                 if len(hits) != 1:
-                    names = '、'.join(f'「{e["title"]}」' for e in items[:6])
                     return web.json_response({
                         'ok': False,
-                        'items': [_cd_brief(e) for e in items[:12]],
-                        'text': f'要删除哪一条倒数日？目前有：{names}',
+                        'items': [_cd_brief(e) for e in (hits or items)[:12]],
+                        'text': _cd_which('要删除哪一条倒数日', kw, hits, items),
                     })
                 removed = await _io(countdowns.remove, hits[0]['id'])
                 _forget_state()
@@ -8110,12 +9861,16 @@ def make_app(inbox=None, countdowns=None):
                             'text': f'未找到 ID 为 {cid} 的倒数日',
                         })
                 else:
-                    exact = [e for e in items if kw and e['title'] == kw]
-                    hits = exact if len(exact) == 1 else ([e for e in items if kw in e['title']] if kw else (items if len(items) == 1 else []))
+                    if act == 'unpin' and not kw:
+                        hits = [e for e in items if e['pinned']]   # there is only ever one
+                        if not hits:
+                            return web.json_response({'ok': True, 'text': '现在没有置顶的倒数日'})
+                    else:
+                        hits = _cd_find(items, kw) if kw else (items if len(items) == 1 else [])
                 if len(hits) != 1:
-                    names = '、'.join(f'「{e["title"]}」' for e in items[:6])
                     prompt = '要取消哪一条的主页置顶' if act == 'unpin' else '要把哪一条置顶到主页'
-                    return web.json_response({'ok': False, 'items': [_cd_brief(e) for e in items[:12]], 'text': f'{prompt}？目前有：{names}'})
+                    return web.json_response({'ok': False, 'items': [_cd_brief(e) for e in (hits or items)[:12]],
+                                              'text': _cd_which(prompt, kw, hits, items)})
                 want_pin = (act == 'pin') and (body.get('pinned') is not False)
                 updated = await _io(countdowns.set_pin, hits[0]['id'], want_pin)
                 if want_open:
@@ -8182,20 +9937,25 @@ def make_app(inbox=None, countdowns=None):
 
             async def _weather_warm_loop():
                 await asyncio.sleep(0.4)
+                maintenance = True
                 while True:
                     with contextlib.suppress(Exception):
                         if _ts_plugins is None or _ts_plugins.is_plugin_enabled('weather'):
                             cfg_w = load_config()
+                            # Full details for home only. Other tabs get hourly temperatures.
                             await weather.get_detail_with_seq(app_[SESSION], city=cfg_w['city'])
-                            for ec in (cfg_w.get('extra_cities') or [])[:2]:
-                                await asyncio.sleep(1.5)
-                                await weather.get_detail_with_seq(app_[SESSION], city=ec)
-                    with contextlib.suppress(Exception):
-                        for _reap_fn in toolbox_reapers:
-                            _reap_fn()
-                        if app_loop[0] is not None:
-                            app_loop[0].run_in_executor(_IO_POOL, _sweep_stale_home_tmp)
-                    await asyncio.sleep(600.0)
+                            await weather.refresh_outlook(app_[SESSION])
+                    # Check the 15-minute weather TTL every 5 minutes. Keep other work at 10 minutes.
+                    if maintenance:
+                        with contextlib.suppress(Exception):
+                            _retry_transcripts()
+                        with contextlib.suppress(Exception):
+                            for _reap_fn in toolbox_reapers:
+                                _reap_fn()
+                            if app_loop[0] is not None:
+                                app_loop[0].run_in_executor(_IO_POOL, _sweep_stale_home_tmp)
+                    maintenance = not maintenance
+                    await asyncio.sleep(300.0)
             weather_warm_task = asyncio.create_task(_weather_warm_loop())
         try:
             yield
@@ -8221,16 +9981,158 @@ def make_app(inbox=None, countdowns=None):
             with contextlib.suppress(asyncio.TimeoutError, Exception):
                 await asyncio.wait_for(_unduck_home_audio_if_idle(), timeout=1.5)
             _close_accel_fds()
+            await _stop_market(app_)
             await app_[SESSION].close()
 
     app.on_response_prepare.append(_keepalive_304)
     app.cleanup_ctx.append(lifecycle)
     app.router.add_get('/', static_file('index.html', 'text/html', {'Content-Security-Policy': csp}))
     app.router.add_get('/apps.json', static_file('apps.json', 'application/json'))
+    # Market lives in a separate frame. Settings (including optional credentials) are admin-only.
+    market_board = None
+    market_board_lock = asyncio.Lock()
+
+    def _init_market_board():
+        from thinksmart_market import Board
+        return Board(app[SESSION], eff_state, _write_private_json, _local_tz, _om_local_proxy, run_io=_io)
+
+    async def get_board():
+        nonlocal market_board
+        if market_board is not None:
+            return market_board
+        async with market_board_lock:
+            if market_board is None:
+                if 'thinksmart_market' in sys.modules and not (eff_state / 'market.json').exists():
+                    market_board = _init_market_board()
+                else:
+                    market_board = await _io(_init_market_board)
+        return market_board
+
+    async def market_evenings():
+        """Keep the result of each trading day, so that the market page is not empty on the next morning."""
+        await asyncio.sleep(90)
+        while True:
+            clock = int(time.time()/60 + 480) % 1440      # minutes of the day in China
+            enabled_now = _ts_plugins is not None and _plg_on('market')
+            if not enabled_now:
+                if market_board is not None and (market_board.quotes or market_board.series or market_board.parts):
+                    market_board.purge_caches()
+            elif not 540 <= clock < 906:      # not from 9:00 to 15:06
+                with contextlib.suppress(Exception):
+                    await (await get_board()).evening()
+            wait = (906 - clock) % 1440 or 1440
+            await asyncio.sleep(wait*60 + secrets.randbelow(150))
+    market_task = []
+
+    async def _boot_market(_app):
+        market_task.append(asyncio.create_task(market_evenings()))
+
+    async def _stop_market(_app):
+        tasks = list(market_task)
+        market_task.clear()
+        for t in tasks:
+            t.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        if market_board is not None:
+            with contextlib.suppress(Exception):
+                await market_board.close()
+    app.on_startup.append(_boot_market)
+    app.on_cleanup.append(_stop_market)
+
+    async def market_api(request):
+        what = request.path.rpartition('/')[2]
+        admin = what in ('settings', 'search')
+        if admin:
+            internal(request)
+        enabled = _ts_plugins is not None and _plg_on('market')
+        if not enabled and market_board is not None and (market_board.quotes or market_board.series or market_board.parts):
+            market_board.purge_caches()
+        if not admin and not enabled:
+            return _plg_off_resp('金融行情插件已关闭')
+        board = await get_board()
+        from thinksmart_market import Conflict, SOURCES
+        query = request.query
+
+        def answer(**data):
+            raw = json.dumps(dict(ok=True, **data), ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+            hdrs = {'Cache-Control': 'no-store'}
+            if len(raw) >= 4096 and accepts_gzip(request.headers.get('Accept-Encoding', '')):
+                raw = gzip.compress(raw, compresslevel=5)
+                hdrs['Content-Encoding'] = 'gzip'
+                hdrs['Vary'] = 'Accept-Encoding'
+            return web.Response(body=raw, content_type='application/json', charset='utf-8', headers=hdrs)
+        try:
+            if what == 'search':
+                return answer(**await board.search(query.get('q')))
+            if admin:
+                did_test = False
+                if request.method == 'POST':
+                    data = await body_of(request, 8192)
+                    if data.get('action') == 'test':
+                        if not enabled:
+                            raise ValueError('请先启用金融行情')
+                        await board.check()
+                        did_test = True
+                    else:
+                        await board.save(data)
+                if enabled and not did_test:
+                    await board.refresh(patience=1.2)   # the list in the settings shows prices, too
+                return answer(enabled=enabled, **board.admin(query.get('brief') == '1'))
+            if what == 'watch':
+                data = await body_of(request, 1024)
+                await board.star(data.get('code'), data.get('on'))
+                return answer(rev=board.rev, turn=board.turn, config=board.public(), items=board.items())
+            rev, turn = board.rev, board.turn
+            if what == 'chart':
+                return answer(rev=rev, turn=turn, chart=await board.chart(query.get('code'), query.get('period')))
+            # A page that has just been opened shows the last known prices at once and asks again for the new ones.
+            quick = query.get('quick') == '1'
+            if what == 'overview':
+                data = await board.overview(query.get('tab', 'main'), query.get('rank', 'sectors'), .4 if quick else 1.2)
+                return answer(rev=rev, turn=turn, sources=SOURCES, config=board.public(), **data)
+            if what == 'futures':
+                data = await board.futures(query.get('tab', '常看'), .4 if quick else 1.2)
+                return answer(rev=rev, turn=turn, sources=SOURCES, config=board.public(), **data)
+            wait = (0 if board.quotes else .4) if quick else 1.2
+            # Opening a single instrument of the market view should not keep every block of it polling.
+            focus = query.get('focus')
+            watch = board.public()['watch']
+            extra = [focus] if focus and focus not in watch and board.known(focus) else []
+            if 'USDCNY' not in watch and any(c in ('XAU', 'XAG') for c in watch + extra) and 'USDCNY' not in extra:
+                extra.append('USDCNY')
+            codes = watch + extra
+            done, states = await asyncio.gather(board.refresh(codes, patience=wait), board.part('states', 60, wait))
+            return answer(rev=board.rev, turn=board.turn, config=board.public(), items=board.items(), related=board.items(extra) if extra else [],
+                          states=states, sources=SOURCES, pending=not done, next=board.next_look(done, codes))
+        except Conflict as exc:
+            return web.json_response({'ok': False, 'error': str(exc)}, status=409)
+        except ValueError as exc:
+            return web.json_response({'ok': False, 'error': str(exc) or '无效的行情请求'}, status=400)
+        except OSError:
+            return web.json_response({'ok': False, 'error': '行情设置写入失败'}, status=500)
+
+    app.router.add_get('/market', static_file('market.html', 'text/html', {'Content-Security-Policy': csp}))
+    app.router.add_get('/api/home/market', market_api)
+    app.router.add_get('/api/home/market/chart', market_api)
+    app.router.add_get('/api/home/market/overview', market_api)
+    app.router.add_get('/api/home/market/futures', market_api)
+    app.router.add_get('/api/home/market/settings', market_api)
+    app.router.add_post('/api/home/market/settings', market_api)
+    app.router.add_get('/api/home/market/search', market_api)
+    app.router.add_post('/api/home/market/watch', market_api)
     app.router.add_get('/study_tools.css', static_file('study_tools.css', 'text/css'))
     app.router.add_get('/study_tools.js', static_file('study_tools.js', 'application/javascript'))
+    app.router.add_get('/muse-family.js', static_file('muse-family.js','application/javascript'))
+    app.router.add_post('/api/home/muse/family', muse_family_api)
     app.router.add_get('/gallery.js', static_file('gallery.js', 'application/javascript'))   # 2026-12-17 Claude r84: 画报主题
+    app.router.add_get('/spectrum.js', static_file('spectrum.js', 'application/javascript'))
+    app.router.add_get('/spectrum.css', static_file('spectrum.css', 'text/css'))
     app.router.add_get('/buddy.js', static_file('buddy.js', 'application/javascript'))   # 2026-12-17 Claude r85: 小伙伴主题
+    app.router.add_get('/wx/{name}.webp', get_wx_photo)   # 2026-12-18 Claude r89: 画报主题的天气照片
+    app.router.add_get('/vista.js', static_file('vista.js', 'application/javascript'))   # 2026-12-23 Claude r116: 窗景主题
+    app.router.add_get('/vista.css', static_file('vista.css', 'text/css'))
+    app.router.add_get('/vista/{name}', get_vista_asset)
     app.router.add_get('/qrcode.js', get_qrcode_js)
     app.router.add_get('/muse-avatar.jpg', static_file('muse-avatar.jpg', 'image/jpeg'))
     app.router.add_get('/study_data.json', static_file('study_data.json', 'application/json'))
@@ -8241,6 +10143,7 @@ def make_app(inbox=None, countdowns=None):
     app.router.add_get('/api/home/weather', get_weather)
     app.router.add_get('/api/home/weather/detail', get_weather_detail)
     app.router.add_post('/api/home/weather/invalidate', post_weather_invalidate)
+    app.router.add_post('/api/home/weather/free-test', post_weather_free_test)
     app.router.add_get('/api/home/calendar', get_calendar)
     app.router.add_get('/api/home/music/lyrics', get_music_lyrics)
     app.router.add_post('/api/home/music', post_music)
@@ -8266,6 +10169,7 @@ def make_app(inbox=None, countdowns=None):
     app.router.add_post('/api/home/muse/scene', muse_scene_api)
     app.router.add_post('/api/home/muse/reconnect', muse_reconnect_api)
     app.router.add_post('/api/home/muse/card/action', muse_card_action_api)
+    app.router.add_get('/api/home/muse/preview/{key}', get_muse_preview)
     app.router.add_get('/api/home/inbox', get_inbox)
     app.router.add_post('/api/home/inbox/ack', post_ack)
     app.router.add_get('/api/home/messages', get_messages)
@@ -8275,6 +10179,7 @@ def make_app(inbox=None, countdowns=None):
     app.router.add_post('/api/home/messages/play', post_message_play)
     app.router.add_post('/api/home/messages/ack_phone', post_message_ack_phone)
     app.router.add_post('/api/home/messages/reply', post_screen_reply)
+    app.router.add_post('/api/home/messages/family', post_message_family)
     app.router.add_post('/api/home/messages/quick', post_message_quick)
     app.router.add_post('/api/home/messages/cancel', post_message_cancel)
     app.router.add_post('/api/home/messages/recall', post_message_recall)
@@ -8381,8 +10286,10 @@ def make_app(inbox=None, countdowns=None):
     toolbox_dirty = [False]
     tts_sem = asyncio.Semaphore(1)
     vocab_path = eff_state / 'vocab_book.json'
+    _PROD_VOCAB_PATH = Path('/var/lib/thinksmart-home/vocab_book.json')
+    VOCAB_MAX = 300
     vocab_lock = asyncio.Lock()
-    vocab_memo = {'items': None, 'etag': None, 'body': None}
+    vocab_memo = {'items': None, 'sig': None, 'checked_mono': -1e9, 'etag': None, 'body': None}
     vocab_memo_lock = threading.Lock()
     _RE_HTML_TAG = re.compile(r'<[^>]+>')
     _RE_DICT_LATIN40 = re.compile(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s'.-]{0,40}")
@@ -8396,25 +10303,44 @@ def make_app(inbox=None, countdowns=None):
             raw = html.unescape(raw)
         return ' '.join(raw.split())
 
-    def _load_vocab_items() -> list[dict]:
+    def _load_vocab_items(force: bool = False) -> list[dict]:
         with vocab_memo_lock:
-            if vocab_memo['items'] is not None:
+            now_m = time.monotonic()
+            if not force and vocab_path == _PROD_VOCAB_PATH and vocab_memo['items'] is not None and (now_m - vocab_memo['checked_mono']) < 1.5:
+                return vocab_memo['items']
+            cur_sig = _reg_file_sig(vocab_path)
+            vocab_memo['checked_mono'] = now_m
+            if vocab_memo['items'] is not None and vocab_memo['sig'] == cur_sig:
                 return vocab_memo['items']
             try:
-                raw = json.loads(_read_regular_bytes(vocab_path, 262144, private=True).decode('utf-8'))
-                items = [x for x in raw if isinstance(x, dict) and x.get('w')][:300] if isinstance(raw, list) else []
+                raw = _stored_json(vocab_path, 262144, list)
+                items = [x for x in raw if isinstance(x, dict) and isinstance(x.get('w'), str) and x['w'].strip()][:VOCAB_MAX] if isinstance(raw, list) else []
             except Exception:
                 items = []
             vocab_memo['items'] = items
+            vocab_memo['sig'] = cur_sig
             vocab_memo['etag'] = None
             vocab_memo['body'] = None
             return items
 
+    def _vocab_fast_cached() -> list[dict] | None:
+        if vocab_path != _PROD_VOCAB_PATH:
+            return None
+        with vocab_memo_lock:
+            if vocab_memo['items'] is not None and (time.monotonic() - vocab_memo['checked_mono']) < 1.5:
+                return vocab_memo['items']
+        return None
+
     async def _save_vocab_items(items: list[dict]):
-        bounded = items[:300]
-        await asyncio.get_running_loop().run_in_executor(_IO_POOL, _write_private_json, vocab_path, bounded)
+        bounded = items[:VOCAB_MAX]
+        def _write_and_sig():
+            _write_private_json(vocab_path, bounded)
+            return _reg_file_sig(vocab_path)
+        new_sig = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _write_and_sig)
         with vocab_memo_lock:
             vocab_memo['items'] = bounded
+            vocab_memo['sig'] = new_sig
+            vocab_memo['checked_mono'] = time.monotonic()
             vocab_memo['etag'] = None
             vocab_memo['body'] = None
 
@@ -8624,7 +10550,8 @@ def make_app(inbox=None, countdowns=None):
             det_err = isinstance(det_res, Exception)
             suggest = [] if sug_err else sug_res
             entry, typos = (None, []) if det_err else det_res
-            offline = (sug_err and det_err) or (det_err and entry is None and not suggest and not typos)
+            # [Claude r108] 释义没取到就是没连上（哪怕联想词取到了）：以前会说「未查到该词」，还把它记 3 分钟
+            offline = det_err
             res = {'ok': True, 'q': q, 'entry': entry, 'suggest': suggest, 'typos': typos, 'offline': offline}
             body_b = json.dumps(res, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             etag = _etag_of(body_b)
@@ -8850,9 +10777,29 @@ def make_app(inbox=None, countdowns=None):
     async def _save_fx_cache(payload: dict):
         await asyncio.get_running_loop().run_in_executor(_IO_POOL, _write_private_json, fx_path, payload)
 
-    def _fx_sane(code: str, v: float) -> bool:
+    def _fx_sane(code: str, v) -> bool:
         seed = FX_SEED_RATES.get(code)
-        return bool(seed and v > 0 and 0.08 <= (v / seed) <= 12.0)
+        vf = _finite_float(v)
+        return bool(seed and vf is not None and vf > 0 and 0.08 <= (vf / seed) <= 12.0)
+
+    async def _fx_get_bytes(sess, url: str, headers: dict, max_bytes: int, try_proxy: bool = False) -> bytes | None:
+        tmo = aiohttp.ClientTimeout(total=2.3, sock_connect=1.5)
+        try:
+            async with sess.get(url, headers=headers, timeout=tmo, allow_redirects=False) as resp:
+                if resp.status == 200:
+                    return await _read_stream_bounded(resp, max_bytes)
+        except Exception:
+            pass
+        if try_proxy:
+            proxy_url = await _om_local_proxy_async(url)
+            if proxy_url:
+                try:
+                    async with sess.get(url, headers=headers, timeout=tmo, allow_redirects=False, proxy=proxy_url) as resp:
+                        if resp.status == 200:
+                            return await _read_stream_bounded(resp, max_bytes)
+                except Exception:
+                    pass
+        return None
 
     async def _fetch_live_fx(sess):
         rates = {}
@@ -8863,125 +10810,133 @@ def make_app(inbox=None, countdowns=None):
         try:
             syms = ','.join(f'fx_s{c.lower()}cny' for c in non_cny)
             url = f'https://hq.sinajs.cn/list={syms}'
-            async with sess.get(
-                url,
-                headers={'User-Agent': 'Mozilla/5.0', 'Referer': 'https://finance.sina.com.cn'},
-                timeout=aiohttp.ClientTimeout(total=2.3, sock_connect=1.5),
-                allow_redirects=False,
-            ) as resp:
-                if resp.status == 200:
-                    raw_b = await _read_stream_bounded(resp, 131072)
-                    txt = raw_b.decode('gbk', 'replace')
-                    for line in txt.splitlines():
-                        if 'hq_str_fx_s' not in line or '="' not in line:
-                            continue
-                        code = line.split('hq_str_fx_s', 1)[1].split('cny=', 1)[0].upper()
-                        if code not in FX_SEED_RATES or code == 'CNY':
-                            continue
-                        val = line.split('="', 1)[1].rstrip('";')
-                        if not val:
-                            continue
-                        parts = val.split(',')
-                        try:
-                            px = float(parts[1])
-                        except Exception:
-                            px = 0.0
-                        if px > 0 and _fx_sane(code, 1.0 / px):
-                            rates[code] = 1.0 / px
-                            if parts[0] and ':' in parts[0] and parts[0] > quote_time:
-                                quote_time = parts[0][:8]
-                    if rates:
-                        sources.append('新浪财经实时')
+            raw_b = await _fx_get_bytes(
+                sess, url,
+                {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://finance.sina.com.cn'},
+                131072, try_proxy=False,
+            )
+            if raw_b:
+                txt = raw_b.decode('gbk', 'replace')
+                for line in txt.splitlines():
+                    if 'hq_str_fx_s' not in line or '="' not in line:
+                        continue
+                    code = line.split('hq_str_fx_s', 1)[1].split('cny=', 1)[0].upper()
+                    if code not in FX_SEED_RATES or code == 'CNY':
+                        continue
+                    val = line.split('="', 1)[1].rstrip('";')
+                    if not val:
+                        continue
+                    parts = val.split(',')
+                    px = _finite_float(parts[1]) if len(parts) > 1 else None
+                    if px is not None and px > 0 and _fx_sane(code, 1.0 / px):
+                        rates[code] = 1.0 / px
+                        if parts[0] and ':' in parts[0] and parts[0] > quote_time:
+                            quote_time = parts[0][:8]
+                if rates:
+                    sources.append('新浪财经实时')
         except Exception:
             pass
 
-        # 2) Secondary: open.er-api.com (fill any missing or full fallback)
+        # 2) Secondary: open.er-api.com (fill any missing or full fallback; retries via local proxy if direct fails)
         if len(rates) < len(non_cny):
             try:
-                async with sess.get(
-                    'https://open.er-api.com/v6/latest/CNY',
-                    headers={'User-Agent': 'Mozilla/5.0'},
-                    timeout=aiohttp.ClientTimeout(total=2.3, sock_connect=1.5),
-                    allow_redirects=False,
-                ) as resp:
-                    if resp.status == 200:
-                        jd = json.loads((await _read_stream_bounded(resp, 524288)).decode('utf-8', 'replace'))
-                        rm = jd.get('rates') if isinstance(jd, dict) else None
-                        if isinstance(rm, dict) and rm:
-                            filled = 0
-                            for c in non_cny:
-                                if c not in rates and rm.get(c):
-                                    v = float(rm[c])
-                                    if _fx_sane(c, v):
-                                        rates[c] = v
-                                        filled += 1
-                            if filled:
-                                sources.append('ExchangeRate')
-                                if not quote_time:
-                                    quote_time = str(jd.get('time_last_update_utc') or '')[:22]
+                raw_b = await _fx_get_bytes(
+                    sess, 'https://open.er-api.com/v6/latest/CNY',
+                    {'User-Agent': 'Mozilla/5.0'},
+                    524288, try_proxy=True,
+                )
+                if raw_b:
+                    jd = json.loads(raw_b.decode('utf-8', 'replace'))
+                    rm = jd.get('rates') if isinstance(jd, dict) else None
+                    if isinstance(rm, dict) and rm:
+                        filled = 0
+                        for c in non_cny:
+                            if c not in rates and c in rm:
+                                v = _finite_float(rm.get(c))
+                                if v is not None and _fx_sane(c, v):
+                                    rates[c] = v
+                                    filled += 1
+                        if filled:
+                            sources.append('ExchangeRate')
+                            if not quote_time:
+                                quote_time = str(jd.get('time_last_update_utc') or '')[:22]
             except Exception:
                 pass
 
-        # 3) Tertiary: jsDelivr currency-api fallback
+        # 3) Tertiary: jsDelivr currency-api fallback (retries via local proxy if direct fails)
         if len(rates) < len(non_cny):
             try:
-                async with sess.get(
-                    'https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/cny.json',
-                    headers={'User-Agent': 'Mozilla/5.0'},
-                    timeout=aiohttp.ClientTimeout(total=2.3, sock_connect=1.5),
-                    allow_redirects=False,
-                ) as resp:
-                    if resp.status == 200:
-                        jd = json.loads((await _read_stream_bounded(resp, 524288)).decode('utf-8', 'replace'))
-                        rm = jd.get('cny') if isinstance(jd, dict) else None
-                        if isinstance(rm, dict) and rm:
-                            filled = 0
-                            for c in non_cny:
-                                if c not in rates and rm.get(c.lower()):
-                                    v = float(rm[c.lower()])
-                                    if _fx_sane(c, v):
-                                        rates[c] = v
-                                        filled += 1
-                            if filled:
-                                sources.append('CurrencyAPI')
-                                if not quote_time:
-                                    quote_time = str(jd.get('date') or '')[:16]
+                raw_b = await _fx_get_bytes(
+                    sess, 'https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/cny.json',
+                    {'User-Agent': 'Mozilla/5.0'},
+                    524288, try_proxy=True,
+                )
+                if raw_b:
+                    jd = json.loads(raw_b.decode('utf-8', 'replace'))
+                    rm = jd.get('cny') if isinstance(jd, dict) else None
+                    if isinstance(rm, dict) and rm:
+                        filled = 0
+                        for c in non_cny:
+                            cl = c.lower()
+                            if c not in rates and cl in rm:
+                                v = _finite_float(rm.get(cl))
+                                if v is not None and _fx_sane(c, v):
+                                    rates[c] = v
+                                    filled += 1
+                        if filled:
+                            sources.append('CurrencyAPI')
+                            if not quote_time:
+                                quote_time = str(jd.get('date') or '')[:16]
             except Exception:
                 pass
 
         return rates, ' + '.join(sources), quote_time
 
+    def _fx_memo_ok(max_age: float) -> bool:
+        d = fx_memo['data']
+        if not d or not fx_memo['body']:
+            return False
+        now_m = time.monotonic()
+        return now_m < fx_memo['fail_until'] if d.get('offline') else now_m - fx_memo['ts'] < max_age
+
     async def get_fx_rates(request):
         if not _plg_on('fx'):
             return _plg_off_resp('实时汇率换算插件已关闭')
         force = str(request.query.get('refresh') or '').strip().lower() in ('1', 'true', 'yes')
-        now_m = time.monotonic()
-        now_ts = int(time.time())
-        if not force and fx_memo['data'] and fx_memo['body'] and (
-            (not fx_memo['data'].get('offline') and (now_m - fx_memo['ts'] < FX_TTL))
-            or (fx_memo['data'].get('offline') and now_m < fx_memo['fail_until'])
-        ):
+        max_age = FX_TTL     # 小智问汇率时带 max_age：半小时以内的才算数
+        with contextlib.suppress(TypeError, ValueError):
+            max_age = max(60, min(FX_TTL, int(request.query.get('max_age') or FX_TTL)))
+        if not force and _fx_memo_ok(max_age):
             return _fx_http_resp(request, allow_304=True)
 
         async with fx_lock:
             now_m = time.monotonic()
             now_ts = int(time.time())
-            if not force and fx_memo['data'] and fx_memo['body'] and (
-                (not fx_memo['data'].get('offline') and (now_m - fx_memo['ts'] < FX_TTL))
-                or (fx_memo['data'].get('offline') and now_m < fx_memo['fail_until'])
-            ):
+            if not force and _fx_memo_ok(max_age):
                 return _fx_http_resp(request, allow_304=True)
 
             disk = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_fx_cache)
+            disk_updated = 0
+            if disk:
+                _du = _finite_float(disk.get('updated_at'))
+                if _du is not None and _du > 0:
+                    disk_updated = int(_du)
             if not force and disk and not disk.get('offline'):
-                age = now_ts - int(disk.get('updated_at') or 0)
-                if 0 <= age < FX_TTL:
+                age = now_ts - disk_updated
+                if 0 <= age < max_age:
                     _set_fx_memo(disk, ts_val=now_m - age, fail_until=0.0)
                     return _fx_http_resp(request, allow_304=True)
 
             sess = request.app[SESSION]
             live_rates, src, qtime = await _fetch_live_fx(sess)
-            disk_rates = (disk.get('rates') if disk else None) or {}
+            raw_disk_rates = (disk.get('rates') if disk else None) or {}
+            disk_rates = {}
+            for c in FX_CODES:
+                if c == 'CNY':
+                    continue
+                _dv = _finite_float(raw_disk_rates.get(c))
+                if _dv is not None and _dv > 0:
+                    disk_rates[c] = _dv
 
             if len(live_rates) >= 20:
                 merged = {'CNY': 1.0}
@@ -9009,38 +10964,49 @@ def make_app(inbox=None, countdowns=None):
             for c in FX_CODES:
                 if c == 'CNY':
                     continue
-                fallback_rates[c] = round(float(disk_rates.get(c) or FX_SEED_RATES[c]), 8)
+                fallback_rates[c] = round(float(live_rates.get(c) or disk_rates.get(c) or FX_SEED_RATES[c]), 8)
+            # 2026-12-23 Claude r108：从来没联上过网时用的是程序里写死的参考价，不能写成「刚刚更新」
+            has_disk = bool(disk and disk_rates)
             payload = {
                 'ok': True,
                 'base': 'CNY',
                 'rates': fallback_rates,
-                'source': (disk.get('source') + '（离线缓存）') if disk else '内置参考汇率（离线）',
-                'quote_time': (disk.get('quote_time') if disk else '') or '离线参考',
-                'updated_at': (disk.get('updated_at') if disk else now_ts) or now_ts,
+                'source': f"{disk.get('source') or '上次汇率'}（离线缓存）" if has_disk else '内置参考汇率（离线）',
+                'quote_time': (disk.get('quote_time') if has_disk else '') or '离线参考',
+                'updated_at': disk_updated if has_disk else 0,
                 'offline': True,
+                'builtin': not has_disk,
             }
             _set_fx_memo(payload, ts_val=None, fail_until=now_m + 20.0)
             return _fx_http_resp(request, allow_304=not force)
 
     async def vocab_api(request):
         if request.method == 'GET':
-            items = _load_vocab_items() if vocab_memo['items'] is not None else await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_vocab_items)
-            if vocab_memo['body'] is None:
-                raw_b = json.dumps({'ok': True, 'items': items}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-                vocab_memo['body'] = raw_b
-                vocab_memo['etag'] = f'"{hashlib.blake2b(raw_b, digest_size=8).hexdigest()}"'
-            et = vocab_memo['etag']
+            items = _vocab_fast_cached()
+            if items is None:
+                items = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_vocab_items)
+            with vocab_memo_lock:
+                if vocab_memo['body'] is None:
+                    raw_b = json.dumps({'ok': True, 'items': items}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                    vocab_memo['body'] = raw_b
+                    vocab_memo['etag'] = f'"{hashlib.blake2b(raw_b, digest_size=8).hexdigest()}"'
+                et, body_b = vocab_memo['etag'], vocab_memo['body']
             hdrs = {'ETag': et, 'Cache-Control': 'no-store'}
             if etag_matches(request.headers.get('If-None-Match'), et):
                 return web.Response(status=304, headers=hdrs)
-            return web.Response(body=vocab_memo['body'], content_type='application/json', charset='utf-8', headers=hdrs)
+            return web.Response(body=body_b, content_type='application/json', charset='utf-8', headers=hdrs)
         if not _plg_on('dict'):
             return _plg_off_resp('英语词典与生词本插件已关闭')
         body = await body_of(request)
         act = str(body.get('action') or 'toggle').strip()
-        w = str(body.get('w') or '').strip()[:48]
+        if act not in ('toggle', 'add', 'remove', 'clear'):
+            return web.json_response({'ok': False, 'error': '不支持的操作'}, status=400)
+        raw_w = body.get('w')
+        if act != 'clear' and not isinstance(raw_w, str):
+            return web.json_response({'ok': False, 'error': '缺少单词'}, status=400)
+        w = raw_w.strip()[:48] if isinstance(raw_w, str) else ''
         async with vocab_lock:
-            items = list(_load_vocab_items() if vocab_memo['items'] is not None else await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_vocab_items))
+            items = list(await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_vocab_items, True))
             if act == 'clear':
                 await _save_vocab_items([])
                 return web.json_response({'ok': True, 'items': []})
@@ -9060,8 +11026,9 @@ def make_app(inbox=None, countdowns=None):
                     'at': int(time.time()),
                 })
                 saved = True
+            dropped = str(items[VOCAB_MAX].get('w') or '') if len(items) > VOCAB_MAX else ''   # 满了，最早收的那个让位
             await _save_vocab_items(items)
-            return web.json_response({'ok': True, 'saved': saved, 'items': items})
+            return web.json_response({'ok': True, 'saved': saved, 'items': items[:VOCAB_MAX], **({'dropped': dropped} if dropped else {})})
 
     # ---------- 学习工具箱：48 国际音标本地真人录音（转 48kHz WAV 内存缓存，零联网零卡顿） ----------
     ipa_wav_memo: dict[int, tuple[str, bytes, str]] = {}
@@ -9136,8 +11103,9 @@ def make_app(inbox=None, countdowns=None):
 
     # ---------- 学习工具箱：双孩全屏大字课程表持久化 ----------
     sched_path = eff_state / 'kid_schedules.json'
+    _PROD_SCHED_PATH = Path('/var/lib/thinksmart-home/kid_schedules.json')
     sched_lock = asyncio.Lock()
-    sched_memo = {'data': None, 'etag': None, 'body': None}
+    sched_memo = {'data': None, 'sig': None, 'checked_mono': -1e9, 'etag': None, 'body': None, 'day': None}
     sched_ver_box = {'ver': 1}
 
     def _default_schedules() -> dict:
@@ -9180,14 +11148,16 @@ def make_app(inbox=None, countdowns=None):
     def _norm_kid_obj(raw_k: dict, idx: int) -> dict:
         def_k = _default_schedules()['kids'][idx]
         if not isinstance(raw_k, dict):
-            return def_k
+            raw_k = def_k  # also pad a missing child's grid to all nine writable periods
         name = str(raw_k.get('name') or def_k['name']).strip()[:12] or def_k['name']
+        raw_p = raw_k.get('periods')
         try:
-            periods = max(5, min(9, int(raw_k.get('periods') or def_k['periods'])))
+            periods = def_k['periods'] if isinstance(raw_p, bool) or raw_p is None else max(5, min(9, int(raw_p)))
         except (TypeError, ValueError):
             periods = def_k['periods']
+        raw_am = raw_k.get('am_periods')
         try:
-            am_periods = max(3, min(5, int(raw_k.get('am_periods') or def_k.get('am_periods', 4))))
+            am_periods = def_k.get('am_periods', 4) if isinstance(raw_am, bool) or raw_am is None else max(3, min(5, int(raw_am)))
         except (TypeError, ValueError):
             am_periods = 4
         am_periods = min(am_periods, periods - 1)
@@ -9211,12 +11181,19 @@ def make_app(inbox=None, countdowns=None):
 
     sched_memo_lock = threading.Lock()
 
-    def _load_schedules() -> dict:
+    def _load_schedules(force: bool = False) -> dict:
         with sched_memo_lock:
-            if sched_memo['data'] is not None:
+            now_m = time.monotonic()
+            if not force and sched_path == _PROD_SCHED_PATH and sched_memo['data'] is not None and (now_m - sched_memo['checked_mono']) < 1.5:
+                return sched_memo['data']
+            cur_sig = _reg_file_sig(sched_path)
+            sched_memo['checked_mono'] = now_m
+            if sched_memo['data'] is not None and sched_memo['sig'] == cur_sig:
                 return sched_memo['data']
             try:
-                raw = json.loads(_read_regular_bytes(sched_path, 131072, private=True).decode('utf-8'))
+                raw = _stored_json(sched_path, 131072, dict)
+                if raw is None:
+                    raise ValueError('no timetable yet')
                 raw_kids = raw.get('kids') if isinstance(raw, dict) and isinstance(raw.get('kids'), list) else []
                 data = {
                     'version': 2,
@@ -9230,18 +11207,70 @@ def make_app(inbox=None, countdowns=None):
                 for i in (0, 1):
                     data['kids'][i] = _norm_kid_obj(data['kids'][i], i)
             sched_memo['data'] = data
+            sched_memo['sig'] = cur_sig
             sched_memo['etag'] = None
             sched_memo['body'] = None
             return data
 
+    def _sched_fast_cached() -> dict | None:
+        if sched_path != _PROD_SCHED_PATH:
+            return None
+        with sched_memo_lock:
+            if sched_memo['data'] is not None and (time.monotonic() - sched_memo['checked_mono']) < 1.5:
+                return sched_memo['data']
+        return None
+
     async def _save_schedules(data: dict):
-        await asyncio.get_running_loop().run_in_executor(_IO_POOL, _write_private_json, sched_path, data)
+        def _write_and_sig():
+            _write_private_json(sched_path, data)
+            return _reg_file_sig(sched_path)
+        new_sig = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _write_and_sig)
         with sched_memo_lock:
             sched_memo['data'] = data
+            sched_memo['sig'] = new_sig
+            sched_memo['checked_mono'] = time.monotonic()
             sched_memo['etag'] = None
             sched_memo['body'] = None
             sched_ver_box['ver'] += 1
         _forget_state()
+
+    def _sched_sample(kid: dict, idx: int) -> str:
+        """[Claude r108] 没填过的课表显示的是出厂示例，页面、小智和缪斯都得知道，别当成真课表去报。
+        'all'：一格没动过；'most'：改过几格，七成以上还是示例；''：自己的课表。"""
+        demo = _default_schedules()['kids'][idx]['grid']
+        cells = [(d, i, v) for d, col in demo.items() for i, v in enumerate(col) if v]
+        same = sum(1 for d, i, v in cells if kid['grid'][d][i] == v)
+        filled = sum(1 for col in kid['grid'].values() for v in col if v)
+        if same == len(cells) == filled:
+            return 'all'
+        return 'most' if same * 10 >= len(cells) * 7 else ''
+
+    def _sched_day_key():
+        extra = _holidays_extra()
+        return dt.datetime.now(_local_tz()).date(), _is_china_tz(), tuple(sorted(extra.items()))
+
+    def _sched_public(data: dict) -> dict:
+        """[Claude r108] 给页面的样子：课表 + 每张是不是示例 + 接下来一个月哪几个工作日放假、哪几个周末调休上班。
+        课表只写了周几，不带这个，放假前一天还会说「明日共 7 节课」。"""
+        today, _, extra_items = _sched_day_key()
+        extra, off, work = dict(extra_items), {}, []
+        for i in range(32):
+            d = today + dt.timedelta(days=i)
+            rest = _rest_day(d, extra)
+            if rest == (d.weekday() >= 5):
+                continue
+            if rest:
+                h = HolidayUtil.getHoliday(d.year, d.month, d.day) if (HolidayUtil is not None and _is_china_tz()) else None
+                nm = h.getName() if h is not None and not h.isWork() else ''
+                off[d.isoformat()] = HOL_SHORT.get(nm, nm)
+            else:
+                work.append(d.isoformat())
+        return {
+            'version': 2,
+            'kids': [{**k, 'sample': _sched_sample(k, i)} for i, k in enumerate(data['kids'])],
+            'off': off,
+            'work': work,
+        }
 
     def _clone_schedules(src: dict) -> dict:
         return {
@@ -9257,56 +11286,71 @@ def make_app(inbox=None, countdowns=None):
 
     async def schedules_api(request):
         if request.method == 'GET':
-            d = _load_schedules() if sched_memo['data'] is not None else await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_schedules)
-            if sched_memo['body'] is None:
-                raw_b = json.dumps({'ok': True, **d}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-                sched_memo['body'] = raw_b
-                sched_memo['etag'] = f'"{hashlib.blake2b(raw_b, digest_size=8).hexdigest()}"'
-            et = sched_memo['etag']
+            d = _sched_fast_cached()
+            if d is None:
+                d = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_schedules)
+            dkey = _sched_day_key()
+            with sched_memo_lock:
+                if sched_memo['body'] is None or sched_memo.get('day') != dkey:
+                    raw_b = json.dumps({'ok': True, **_sched_public(d)}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                    sched_memo['day'] = dkey
+                    sched_memo['body'] = raw_b
+                    sched_memo['etag'] = f'"{hashlib.blake2b(raw_b, digest_size=8).hexdigest()}"'
+                et, body_b = sched_memo['etag'], sched_memo['body']
             hdrs = {'ETag': et, 'Cache-Control': 'no-store'}
             if etag_matches(request.headers.get('If-None-Match'), et):
                 return web.Response(status=304, headers=hdrs)
-            return web.Response(body=sched_memo['body'], content_type='application/json', charset='utf-8', headers=hdrs)
+            return web.Response(body=body_b, content_type='application/json', charset='utf-8', headers=hdrs)
         if not _plg_on('schedule'):
             return _plg_off_resp('孩子双周课表插件已关闭')
         body = await body_of(request)
         act = str(body.get('action') or '').strip()
-        kid_id = str(body.get('kid') or 'kid1').strip()
+        kid_id = body.get('kid')
+        if kid_id not in ('kid1', 'kid2'):
+            raise web.HTTPBadRequest()
         k_idx = 1 if kid_id == 'kid2' else 0
         async with sched_lock:
-            cur = _load_schedules() if sched_memo['data'] is not None else await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_schedules)
+            cur = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_schedules, True)
             data = _clone_schedules(cur)
             kid = data['kids'][k_idx]
             if act == 'set_cell':
                 d = str(body.get('day') or '').strip()
                 if d not in ('1', '2', '3', '4', '5', '6'):
                     raise web.HTTPBadRequest()
-                try:
-                    p = int(body.get('period'))
-                except (TypeError, ValueError):
+                period = body.get('period')
+                if not re.fullmatch(r'[0-8]', str(period)):
                     raise web.HTTPBadRequest()
-                if not (0 <= p < 9):
+                p = int(period)
+                if not isinstance(body.get('subject'), str):
                     raise web.HTTPBadRequest()
-                subj = str(body.get('subject') or '').strip()[:8]
+                subj = body['subject'].strip()[:8]
                 kid['grid'][d][p] = subj
             elif act == 'update_kid':
                 if 'name' in body:
-                    nm = str(body.get('name') or '').strip()[:12]
-                    if nm:
-                        kid['name'] = nm
+                    if not isinstance(body['name'], str) or not body['name'].strip():
+                        raise web.HTTPBadRequest()
+                    kid['name'] = body['name'].strip()[:12]
                 if 'periods' in body:
+                    pv = body.get('periods')
+                    if isinstance(pv, bool):
+                        raise web.HTTPBadRequest()
                     try:
-                        kid['periods'] = max(5, min(9, int(body.get('periods'))))
+                        kid['periods'] = max(5, min(9, int(pv)))
                     except (TypeError, ValueError):
                         pass
                 if 'am_periods' in body:
+                    av = body.get('am_periods')
+                    if isinstance(av, bool):
+                        raise web.HTTPBadRequest()
                     try:
-                        kid['am_periods'] = max(3, min(5, int(body.get('am_periods'))))
+                        kid['am_periods'] = max(3, min(5, int(av)))
                     except (TypeError, ValueError):
                         pass
                 kid['am_periods'] = min(int(kid.get('am_periods') or 4), kid['periods'] - 1)
                 if 'has_sat' in body:
-                    kid['has_sat'] = bool(body.get('has_sat'))
+                    if not isinstance(body.get('has_sat'), bool):
+                        raise web.HTTPBadRequest()
+                    kid['has_sat'] = body['has_sat']
                 if isinstance(body.get('grid'), dict):
                     kid = _norm_kid_obj({**kid, 'grid': body['grid']}, k_idx)
                     data['kids'][k_idx] = kid
@@ -9316,7 +11360,7 @@ def make_app(inbox=None, countdowns=None):
             else:
                 raise web.HTTPBadRequest()
             await _save_schedules(data)
-            return web.json_response({'ok': True, **data})
+            return web.json_response({'ok': True, **_sched_public(data)})
 
     # ---------- 学习工具箱：世界时钟（多城市时区列表 + 12/24小时制持久化） ----------
     wc_path = eff_state / 'worldclock.json'
@@ -9344,6 +11388,8 @@ def make_app(inbox=None, countdowns=None):
         s = v.strip()
         if not s or len(s) > 64 or not _RE_IANA_TZ.match(s):
             return ''
+        if s not in _VALID_IANA_TZS and _tz_mod is not None:
+            s = _tz_mod.canonical_timezone(s)      # 浏览器给的旧名（Asia/Calcutta、Europe/Kiev）系统里没有，换成正式名
         if _VALID_IANA_TZS:
             return s if s in _VALID_IANA_TZS else ''
         try:
@@ -9381,7 +11427,7 @@ def make_app(inbox=None, countdowns=None):
             if wc_memo['data'] is not None and wc_memo['sig'] == cur_sig:
                 return wc_memo['data']
             try:
-                raw = json.loads(_read_regular_bytes(wc_path, 32768, private=True).decode('utf-8'))
+                raw = _stored_json(wc_path, 32768, dict)
                 data = _norm_wc_data(raw)
             except Exception:
                 data = _norm_wc_data(None)
@@ -9513,19 +11559,23 @@ def make_app(inbox=None, countdowns=None):
 
     def _wc_latlon(tz):
         if not wc_ll:
-            with contextlib.suppress(OSError, UnicodeDecodeError):
-                for line in Path('/usr/share/zoneinfo/zone.tab').read_text('utf-8').splitlines():
-                    f = line.split('\t')
-                    m = _WC_LL_RE.fullmatch(f[1]) if len(f) > 2 and not line.startswith('#') else None
-                    if m:
-                        lat, lon = int(m[2]) + int(m[3]) / 60, int(m[5]) + int(m[6]) / 60
-                        wc_ll[f[2].strip()] = (-lat if m[1] == '-' else lat, -lon if m[4] == '-' else lon)
+            for tab_p in ('/usr/share/zoneinfo/zone1970.tab', '/usr/share/zoneinfo/zone.tab'):
+                with contextlib.suppress(OSError, UnicodeDecodeError):
+                    for line in Path(tab_p).read_text('utf-8').splitlines():
+                        f = line.split('\t')
+                        m = _WC_LL_RE.fullmatch(f[1]) if len(f) > 2 and not line.startswith('#') else None
+                        if m:
+                            lat, lon = int(m[2]) + int(m[3]) / 60, int(m[5]) + int(m[6]) / 60
+                            wc_ll[f[2].strip()] = (-lat if m[1] == '-' else lat, -lon if m[4] == '-' else lon)
             wc_ll.update(_WC_LL_FIX)
         return wc_ll.get(tz)
 
     def _wc_num(v):
+        if isinstance(v, bool):
+            return None
         try:
-            return int(round(float(v)))
+            f = float(v)
+            return int(round(f)) if math.isfinite(f) else None
         except (TypeError, ValueError, OverflowError):
             return None
 
@@ -9546,30 +11596,30 @@ def make_app(inbox=None, countdowns=None):
         qw_tried = bool(host and (key or has_jwt))
         if qw_tried:
             loc = {'location': f'{lon:.2f},{lat:.2f}', 'lang': 'zh'}
-            paths = ['/v7/weather/now']
+            paths = ['forecast:current']
             if want_fc:
-                paths += ['/v7/weather/24h', '/v7/weather/3d']
+                paths += ['forecast:hourly', 'forecast:daily3']
             async with wc_wx_sem:
                 res = await asyncio.gather(*(weather._get(sess, host, key, p, loc) for p in paths), return_exceptions=True)
             got = {p: r for p, r in zip(paths, res) if isinstance(r, dict)}
             mono, wall = time.monotonic(), time.time()
-            cur = _wc_wx_now(got.get('/v7/weather/now', {}).get('now'), wall)
-            for h in (got.get('/v7/weather/24h', {}).get('hourly') or [])[:24]:
+            cur = _wc_wx_now(got.get('forecast:current', {}).get('now'), wall)
+            for h in (got.get('forecast:hourly', {}).get('hourly') or [])[:24]:
                 with contextlib.suppress(AttributeError, TypeError, ValueError):
                     t = _wc_num(h.get('temp'))
                     if t is not None:
-                        hours.append([int(dt.datetime.fromisoformat(str(h.get('fxTime'))).timestamp()), t,
+                        hours.append([int(dt.datetime.fromisoformat(str(h.get('fxTime')).replace('Z', '+00:00')).timestamp()), t,
                                       str(h.get('icon') or '')[:4], str(h.get('text') or '')[:12]])
-            for d in (got.get('/v7/weather/3d', {}).get('daily') or [])[:3]:
+            for d in (got.get('forecast:daily3', {}).get('daily') or [])[:3]:
                 with contextlib.suppress(AttributeError):
                     lo, hi = _wc_num(d.get('tempMin')), _wc_num(d.get('tempMax'))
                     if lo is not None and hi is not None:
                         days[str(d.get('fxDate') or '')[:10]] = [lo, hi]
-        # Free-key Open-Meteo fallback for World Clock when QWeather is unconfigured or unavailable
+        # World Clock reuses the same public fallback chain, without fetching air or indices.
         if (not cur or (want_fc and not (hours and days))) and sess is not None:
             try:
                 om_p = {
-                    'latitude': f'{lat:.4f}', 'longitude': f'{lon:.4f}', 'timezone': tz,
+                    'timezone': tz,
                     'current': 'temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code',
                 }
                 if want_fc:
@@ -9579,7 +11629,8 @@ def make_app(inbox=None, countdowns=None):
                         daily='temperature_2m_max,temperature_2m_min',
                     )
                 async with wc_wx_sem:
-                    om_r = await weather._om_get_json(sess, OM_FORECAST_URL, om_p, timeout_s=6)
+                    source, om_r = await weather._free_forecast(
+                        sess, {'lat': lat, 'lon': lon, 'tz': tz}, fields=om_p)
                 mono, wall = time.monotonic(), time.time()
                 oc = om_r.get('current') or {}
                 if not cur and isinstance(oc, dict) and _finite_float(oc.get('temperature_2m')) is not None:
@@ -9590,7 +11641,8 @@ def make_app(inbox=None, countdowns=None):
                         'feels': _om_num_str(oc.get('apparent_temperature'), 0, 5),
                         'humidity': _om_num_str(oc.get('relative_humidity_2m'), 0, 4),
                         'icon': oic, 'text': otxt,
-                    }, wall)
+                    }, om_r.get('_at', wall))
+                    cur['source'] = source
                 if want_fc and not hours:
                     tz_zi = None
                     with contextlib.suppress(Exception):
@@ -9602,11 +11654,7 @@ def make_app(inbox=None, countdowns=None):
                             tv = _wc_num(htm[i] if i < len(htm) else None)
                             if tv is None:
                                 continue
-                            pdt = dt.datetime.fromisoformat(str(hts[i]))
-                            if pdt.tzinfo is None and tz_zi is not None:
-                                pdt = pdt.replace(tzinfo=tz_zi)
-                            if pdt.tzinfo is None:
-                                continue
+                            pdt = _free_datetime(hts[i], om_r, tz_zi or _local_tz())
                             hd_f = True if (i >= len(hdy) or hdy[i] is None) else bool(hdy[i])
                             htx, hic = _om_wmo_info(hcd[i] if i < len(hcd) else None, is_day=hd_f)
                             hours.append([int(pdt.timestamp()), tv, hic, htx[:12]])
@@ -9624,6 +11672,7 @@ def make_app(inbox=None, countdowns=None):
             slot['now'], slot['now_at'] = cur, mono
         if hours:
             slot['hours'] = hours
+            slot['interval'] = 10800 if len(hours) > 1 and hours[1][0] - hours[0][0] == 10800 else 3600
         if days:
             slot['days'] = days
         if hours and days:
@@ -9637,11 +11686,15 @@ def make_app(inbox=None, countdowns=None):
     def _wc_wx_item(slot):
         now_m, wall = time.monotonic(), time.time()
         out = {}
-        if slot.get('now') and now_m - slot.get('now_at', -1e9) < 7200:
-            out['now'] = slot['now']
-        hours = [h for h in slot.get('hours') or [] if h[0] > wall - 3600]
+        current = slot.get('now')
+        if (current and now_m - slot.get('now_at', -1e9) < 7200
+                and -300 <= wall - current.get('at', wall) < 7200):
+            out['now'] = current
+        hours = [h for h in slot.get('hours') or [] if h[0] > wall - slot.get('interval', 3600)]
         if hours:
             out['hours'] = hours
+            if slot.get('interval') == 10800:
+                out['interval'] = 10800
         if out and slot.get('days'):
             out['days'] = slot['days']
         return out
@@ -9652,10 +11705,16 @@ def make_app(inbox=None, countdowns=None):
             return {}
         at = int(det.get('updated') or 0)
         h_at = int(det.get('hourly_at') or at)
-        out = {'now': _wc_wx_now(det.get('now'), at)}
-        now_cut = time.time() - 3600
+        out = {}
+        if -300 <= time.time() - at < 7200:
+            out['now'] = _wc_wx_now(det.get('now'), at)
+            if out['now'] and det.get('source'):
+                out['now']['source'] = det['source']
+        if det.get('source') == 'seven_timer':
+            out['interval'] = 10800
+        now_cut = time.time() - out.get('interval', 3600)
         rows = [h for h in det.get('hourly') or [] if isinstance(h, dict)]
-        if rows and all(isinstance(h.get('ts'), (int, float)) for h in rows):
+        if rows and all(isinstance(h.get('ts'), (int, float)) and not isinstance(h.get('ts'), bool) for h in rows):
             hours = [[int(h['ts']), _wc_num(h.get('temp')), str(h.get('icon') or ''), str(h.get('text') or '')] for h in rows]
             out['hours'] = [h for h in hours if h[1] is not None and h[0] > now_cut]
         else:
@@ -9821,7 +11880,60 @@ def make_app(inbox=None, countdowns=None):
             fire_dt = _make_local_dt(cand_day + day_off, h, mi, tz)
         return fire_dt.date()
 
-    def _item_schedule_state(it: dict, today_s: str, now_dt: dt.datetime) -> tuple[bool, bool, str, str]:
+    # 2026-12-23 Claude（r108）：打了勾就真的不再响。以前提前吃了、打了勾，到点照样播「该吃药啦」，换个人听见就可能再给一次。
+    def _med_day_end(today_s: str) -> dt.datetime:
+        """这个吃药日到什么时候结束：第二天 04:00。"""
+        return _make_local_dt(dt.date.fromisoformat(today_s) + dt.timedelta(days=1), 4, 0, _local_tz())
+
+    def _every_next_day(it: dict, hm: str, now_dt: dt.datetime, logs: dict) -> dt.date:
+        """几天 1 次的下一次响铃日；今天这一次已经打了勾，就往后算。"""
+        today_s = _checkin_day_str(now_dt)
+        if (logs.get(today_s) or {}).get(f"{it.get('id')}|{hm}"):
+            now_dt = max(now_dt, _med_day_end(today_s))
+        return _next_every_occurrence(it.get('start_day') or today_s, int(it.get('days') or 0), hm, now_dt)
+
+    def _med_next_date(it: dict, hm: str, today_s: str, now_dt: dt.datetime, logs: dict) -> dt.date | None:
+        """今天这一次吃过了，或者设的时候就已经过点：下一次是日历上的哪天。疗程到头了是 None。"""
+        cyc, days = it.get('cyc') or 'daily', int(it.get('days') or 0)
+        if cyc == 'every' and days >= 2:
+            return _every_next_day(it, hm, now_dt, logs)
+        day = dt.date.fromisoformat(today_s) + dt.timedelta(days=1)
+        if cyc == 'course' and days >= 2:
+            try:
+                sd = dt.date.fromisoformat(str(it.get('start_day') or today_s))
+            except ValueError:
+                sd = day
+            day = max(day, sd)
+            if (day - sd).days >= days:
+                return None
+        return day + dt.timedelta(days=1 if _hm_eff_min(hm) >= 1440 else 0)
+
+    def _med_times_moved(old: list[str], new: list[str]) -> dict:
+        """改了时间：原来的哪一次对应现在的哪一次（记录跟着走，不丢已经打的勾）。"""
+        gone, added = [t for t in old if t not in new], [t for t in new if t not in old]
+        if len(gone) == len(added):
+            return dict(zip(gone, added))
+        out = {}
+        for t in gone:
+            near = min((x for x in added if x not in out.values()), key=lambda x: abs(_hm_eff_min(x) - _hm_eff_min(t)), default=None)
+            if near is not None and abs(_hm_eff_min(near) - _hm_eff_min(t)) <= 180:
+                out[t] = near
+        return out
+
+    def _med_resume(it: dict, today_s: str, now_dt: dt.datetime, logs: dict):
+        """停过的疗程重新打开：停了几天就顺延几天，接着数（停的那天已经吃全了，那天照样算数）；吃满了的从头再来一轮。
+        几天 1 次的保持原来的日子。"""
+        paused = str(it.pop('paused_day', '') or '')
+        if it.get('cyc') == 'course':
+            if it.get('course_done') or not paused:
+                it['start_day'] = _pick_course_start_day('course', today_s, _now_eff_min(now_dt), it['times'])
+            else:
+                had_all = all((logs.get(paused) or {}).get(f"{it['id']}|{hm}") for hm in it['times'])
+                gap = max(0, (dt.date.fromisoformat(today_s) - dt.date.fromisoformat(paused)).days - (1 if had_all else 0))
+                it['start_day'] = (dt.date.fromisoformat(it.get('start_day') or today_s) + dt.timedelta(days=gap)).isoformat()
+        it['course_done'] = False
+
+    def _item_schedule_state(it: dict, today_s: str, now_dt: dt.datetime, logs: dict | None = None) -> tuple[bool, bool, str, str]:
         cyc = it.get('cyc') or 'daily'
         days = int(it.get('days') or 0)
         td = dt.date.fromisoformat(today_s)
@@ -9844,7 +11956,7 @@ def make_app(inbox=None, countdowns=None):
         if cyc == 'every' and days >= 2:
             diff = (td - sd).days
             is_today = diff >= 0 and (diff % days == 0)
-            nd = min(_next_every_occurrence(sd.isoformat(), days, hm, now_dt) for hm in times)
+            nd = min(_every_next_day({**it, 'start_day': sd.isoformat()}, hm, now_dt, logs or {}) for hm in times)
             d_left = (nd - cal_today).days
             nd_mmdd = nd.isoformat()[5:]
             if is_today:
@@ -9905,6 +12017,9 @@ def make_app(inbox=None, countdowns=None):
             'times': times, 'slots': times,
             'enabled': enabled, 'alarm_ids': alarm_ids,
         }
+        for k in ('paused_day', 'prev_start'):
+            if re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(it.get(k) or '')):
+                out[k] = it[k]
         if isinstance(it.get('alarm_say'), str):
             out['alarm_say'] = it['alarm_say'][:180]
         if isinstance(it.get('created_day'), str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', it['created_day']):
@@ -9923,9 +12038,11 @@ def make_app(inbox=None, countdowns=None):
             if checkin_memo['data'] is not None:
                 return checkin_memo['data']
             try:
-                raw = json.loads(_read_regular_bytes(checkin_path, 262144, private=True).decode('utf-8'))
-                if not isinstance(raw, dict) or not isinstance(raw.get('items'), list):
-                    raise ValueError('bad checkins')
+                raw = _stored_json(checkin_path, 262144, dict)
+                if raw is None or not isinstance(raw.get('items'), list):
+                    if raw is not None:
+                        _set_aside_bad(checkin_path)
+                    raise ValueError('no medicine list')
                 items = []
                 for idx, it in enumerate(raw['items'][:16]):
                     ni = _norm_med_item(it, idx)
@@ -10007,6 +12124,24 @@ def make_app(inbox=None, countdowns=None):
         today_s = _checkin_day_str(now_dt)
         if _expire_courses_in_data(data, today_s, now_dt):
             changed = True
+        day_end, now_ts = _med_day_end(today_s).timestamp(), now_dt.timestamp()
+        logs = data.get('logs') or {}
+        tlog = logs.get(today_s) or {}
+
+        def was_missed(label, hm):
+            """屏幕上还挂着「错过 08:00 …」这一条（后来补吃、打了勾，就该拿掉）"""
+            return any(isinstance(m, dict) and m.get('label') == label and type(m.get('at')) in (int, float) and day_end - 86400 <= m['at'] < day_end
+                       and dt.datetime.fromtimestamp(m['at'], _local_tz()).strftime('%H:%M') == hm for m in al_raw.get('missed') or [])
+
+        async def settle(it, hm, aid, at):
+            """每天响的那种：今天打了勾就别响了；没打勾而今天这次还没到，就得照常响。"""
+            nonlocal incomplete
+            taken, ahead = bool(tlog.get(f"{it['id']}|{hm}")), _hm_eff_min(hm) > _now_eff_min(now_dt)
+            if type(at) not in (int, float) or not (at < day_end or was_missed(_med_alarm_texts(it)[0], hm) if taken else (ahead and at >= day_end)):
+                return
+            st_s, d_s = await _post_json(session, f'{CLIENT_API}/api/alarms/skip', {'id': aid, **({'until': day_end} if taken else {})}, 3.0)
+            if st_s != 200 or not isinstance(d_s, dict):
+                incomplete = True
         for it in data.get('items', []):
             old_map = dict(it.get('alarm_ids') or {})
             new_map = {}
@@ -10016,15 +12151,22 @@ def make_app(inbox=None, countdowns=None):
                 cyc = it.get('cyc') or 'daily'
                 days = int(it.get('days') or 0)
                 if cyc == 'every' and days >= 2:
-                    sd_s = it.get('start_day') or today_s
+                    for old_key, old_aid in old_map.items():   # 这会儿正在响的、说了「再睡 10 分钟」的：等它过去再换下一次
+                        ex = existing_by_id.get(old_aid)
+                        if (ex is not None and ex.get('label') == want_label and not tlog.get(f"{it['id']}|{old_key.split('|')[-1]}")
+                                and (ex.get('snoozed') or (type(ex.get('at')) in (int, float) and ex['at'] <= now_ts))):
+                            new_map[old_key] = old_aid
+                            keep_ids.add(old_aid)
                     for hm in it.get('times', []):
-                        nd = _next_every_occurrence(sd_s, days, hm, now_dt)
+                        nd = _every_next_day(it, hm, now_dt, logs)
                         mkey = f'{nd.isoformat()}|{hm}'
                         aid = old_map.get(mkey)
                         ex = existing_by_id.get(aid) if aid is not None else None
                         if ex is not None and ex.get('label') == want_label and same_say:
                             new_map[mkey] = aid
                             keep_ids.add(aid)
+                            if tlog.get(f"{it['id']}|{hm}") and was_missed(want_label, hm):
+                                await settle(it, hm, aid, ex.get('at'))
                         else:
                             st_c, res_c = await _post_json(session, f'{CLIENT_API}/api/alarms/create', {
                                 'kind': 'reminder',
@@ -10047,6 +12189,7 @@ def make_app(inbox=None, countdowns=None):
                         if ex is not None and ex.get('label') == want_label and same_say:
                             new_map[hm] = aid
                             keep_ids.add(aid)
+                            await settle(it, hm, aid, ex.get('at'))
                         else:
                             st_c, res_c = await _post_json(session, f'{CLIENT_API}/api/alarms/create', {
                                 'kind': 'reminder',
@@ -10060,6 +12203,7 @@ def make_app(inbox=None, countdowns=None):
                                 new_map[hm] = created_id
                                 keep_ids.add(created_id)
                                 changed = True
+                                await settle(it, hm, created_id, (res_c.get('item') or {}).get('at'))
                             else:
                                 incomplete = True
                 if it.get('alarm_say') != want_say:
@@ -10107,6 +12251,14 @@ def make_app(inbox=None, countdowns=None):
         upcoming_candidates = []
         future_day_candidates = []
         due_slots_map = {}
+        off_today = []   # 今天才设、设的时候已经过点的：今天不响，也不算今天的
+
+        def add_next(it, hm):
+            nd = _med_next_date(it, hm, today_s, now_dt, data['logs'])
+            if nd is not None:
+                left = (nd - now_dt.date()).days
+                future_day_candidates.append((nd.isoformat(), hm, _fmt_med_slot_label(it, hm, '今日' if left <= 0 else ('明日' if left == 1 else f'{nd.month}月{nd.day}日'))))
+
         pub_items = []
         for it in data['items']:
             en = bool(it.get('enabled', True))
@@ -10115,7 +12267,7 @@ def make_app(inbox=None, countdowns=None):
             times = it.get('times') or ['08:00']
             cyc = it.get('cyc') or 'daily'
             days = int(it.get('days') or 0)
-            active_today, expired, day_badge, next_short = _item_schedule_state(it, today_s, now_dt)
+            active_today, expired, day_badge, next_short = _item_schedule_state(it, today_s, now_dt, data['logs'])
             if expired:
                 en = False
             pub_items.append({
@@ -10135,33 +12287,22 @@ def make_app(inbox=None, countdowns=None):
                     if today_log.get(k):
                         total_slots += 1
                         done_slots += 1
-                if cyc == 'every' and days >= 2:
-                    nd = _next_every_occurrence(it.get('start_day') or today_s, days, times[0], now_dt)
-                    future_day_candidates.append((nd.isoformat(), times[0], _fmt_med_slot_label(it, times[0], nd.isoformat()[5:])))
-                elif cyc == 'course':
-                    sd_s = it.get('start_day') or today_s
-                    try:
-                        sd_d = dt.date.fromisoformat(sd_s)
-                        diff_cal = (sd_d - now_dt.date()).days
-                        c_day_lbl = '今日' if diff_cal <= 0 else ('明日' if diff_cal == 1 else sd_s[5:])
-                    except ValueError:
-                        c_day_lbl = '明日'
-                    future_day_candidates.append((sd_s, times[0], _fmt_med_slot_label(it, times[0], c_day_lbl)))
+                    add_next(it, hm)
                 continue
             for hm in times:
                 k = f"{it['id']}|{hm}"
                 slot_min = _hm_eff_min(hm)
                 if c_day == today_s and slot_min < c_min - 20 and not today_log.get(k):
                     due_slots_map[k] = False
-                    if cyc == 'every' and days >= 2:
-                        nd = _next_every_occurrence(it.get('start_day') or today_s, days, hm, now_dt)
-                        future_day_candidates.append((nd.isoformat(), hm, _fmt_med_slot_label(it, hm, nd.isoformat()[5:])))
+                    off_today.append(k)
+                    add_next(it, hm)
                     continue
                 total_slots += 1
                 is_due = now_min >= slot_min
                 due_slots_map[k] = is_due
                 if today_log.get(k):
                     done_slots += 1
+                    add_next(it, hm)
                 else:
                     lbl = _fmt_med_slot_label(it, hm)
                     if is_due:
@@ -10174,11 +12315,13 @@ def make_app(inbox=None, countdowns=None):
         future_day_candidates.sort(key=lambda x: (x[0], x[1]))
         due_label = due_candidates[0][1] if due_candidates else ''
         next_label = due_label or (upcoming_candidates[0][1] if upcoming_candidates else (future_day_candidates[0][2] if future_day_candidates else ''))
-        next_slot_min = upcoming_candidates[0][0] if upcoming_candidates else 9999
+        # 摘要什么时候要重算：下一次到点，或者过了零点（「明日」变「今日」）
+        next_slot_min = min(upcoming_candidates[0][0] if upcoming_candidates else 9999, 1440 if now_min < 1440 else 9999)
         recent7 = []
         if include_recent7:
             base_date = dt.date.fromisoformat(today_s)
             hist_items = [it for it in pub_items if it.get('enabled', True) or it.get('course_done')]
+            born = {it['id']: (it.get('created_day') or '', int(it.get('created_min') or 0)) for it in data['items']}
             for delta in range(6, -1, -1):
                 ds = (base_date - dt.timedelta(days=delta)).isoformat()
                 dlog = data['logs'].get(ds) or {}
@@ -10189,8 +12332,9 @@ def make_app(inbox=None, countdowns=None):
                         act_d, exp_d = False, True
                     else:
                         act_d, exp_d, _, _ = _item_schedule_state(it, ds, now_dt)
-                    if act_d and not exp_d:
-                        day_tot += len(it.get('times') or ())
+                    b_day, b_min = born.get(it['id'], ('', 0))
+                    if act_d and not exp_d and ds >= b_day:   # 设这个药以前的日子不算漏吃
+                        day_tot += sum(1 for hm in (it.get('times') or ()) if ds > b_day or _hm_eff_min(hm) >= b_min - 20 or dlog.get(f"{it['id']}|{hm}"))
                     for hm in (it.get('times') or ()):
                         if dlog.get(f"{it['id']}|{hm}"):
                             day_cnt += 1
@@ -10205,6 +12349,7 @@ def make_app(inbox=None, countdowns=None):
             'due_label': due_label,
             'next_label': next_label,
             'due_map': due_slots_map,
+            'off_today': off_today,
             'items': pub_items,
             'today_log': today_log,
             'recent7': recent7,
@@ -10284,6 +12429,7 @@ def make_app(inbox=None, countdowns=None):
         body = await body_of(request)
         act = str(body.get('action') or '').strip()
         need_alarm_sync = False
+        punched = []
         async with checkin_lock:
             cur = _load_checkins() if checkin_memo['data'] is not None else await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_checkins)
             data = _clone_checkins(cur)
@@ -10306,10 +12452,22 @@ def make_app(inbox=None, countdowns=None):
                     if it.get('cyc') == 'every' and int(it.get('days') or 0) >= 2:
                         act_td, _, _, _ = _item_schedule_state(it, today_s, now_dt)
                         if not act_td:
+                            it['prev_start'] = it.get('start_day') or today_s
                             it['start_day'] = today_s
-                            need_alarm_sync = True
                 else:
                     tlog.pop(key, None)
+                    if it.get('prev_start') and it.get('start_day') == today_s and not any(tlog.get(f'{cid}|{t}') for t in it.get('times') or ()):
+                        it['start_day'] = it.pop('prev_start')   # 提前打的勾撤销了，周期也回到原来的
+                need_alarm_sync = True
+            elif act == 'punch_alarms':   # 响铃画面上点了「已吃」：小麦说是哪几条在响
+                want_ids = {x for x in (body.get('alarm_ids') if isinstance(body.get('alarm_ids'), list) else [])[:32] if type(x) is int}
+                for it in data['items']:
+                    for k_a, aid in (it.get('alarm_ids') or {}).items():
+                        hm_a = k_a.split('|')[-1]
+                        if aid in want_ids and hm_a in (it.get('times') or ()):
+                            tlog.setdefault(f"{it['id']}|{hm_a}", now_dt.strftime('%H:%M'))
+                            punched.append(f"{it.get('who') or ''} {it['title']}".strip())
+                need_alarm_sync = bool(punched)
             elif act == 'create':
                 title = str(body.get('title') or '').strip()[:20]
                 if not title:
@@ -10322,6 +12480,11 @@ def make_app(inbox=None, countdowns=None):
                 meal = _norm_meal(body.get('meal'), str(body.get('note') or '').strip())
                 cyc, days = _norm_cyc_and_days(body.get('cyc'), body.get('days'))
                 now_m = _now_eff_min(now_dt)
+                twin = next((x for x in data['items'] if x.get('enabled', True) and x['title'] == title and x['who'] == who
+                             and set(x['times']) & set(times)), None)
+                if twin:
+                    same = '、'.join(t for t in twin['times'] if t in times)
+                    return web.json_response({'ok': False, 'error': f'{who}的「{title}」{same} 已经有提醒了，改原来那一条就行'}, status=409)
                 start_day = _pick_course_start_day(cyc, today_s, now_m, times)
                 cid = 'c' + secrets.token_hex(3)
                 data['items'].append({
@@ -10341,30 +12504,48 @@ def make_app(inbox=None, countdowns=None):
                 title = str(body.get('title') or it['title']).strip()[:20]
                 if not title:
                     return web.json_response({'ok': False, 'error': '请填写药品名称'}, status=400)
+                renamed = title != it['title']
                 it['title'] = title
                 if 'who' in body:
                     it['who'] = str(body.get('who') or '大宝').strip()[:8] or '大宝'
-                cat_in = body.get('cat') if body.get('cat') not in (None, '') else it.get('cat', '')
+                # Renames without a category infer it from the new title. A time-only
+                # edit must preserve the previously chosen category.
+                cat_in = body.get('cat') or ('' if renamed else it.get('cat', ''))
                 it['cat'] = _infer_med_cat(title, str(cat_in or ''))
                 if 'times' in body or 'slots' in body:
                     new_times = _norm_med_times(body.get('times'), body.get('slots'))
+                    moved = _med_times_moved(list(it.get('times') or ()), new_times)
                     it['times'] = new_times
                     it['slots'] = new_times
                     for d_map in data['logs'].values():
-                        for k in [k for k in d_map if k.startswith(f'{cid}|') and k.split('|', 1)[1] not in new_times]:
-                            d_map.pop(k, None)
+                        was = {k.split('|', 1)[1]: d_map.pop(k) for k in [k for k in d_map if k.startswith(f'{cid}|')]}
+                        for hm_o, at_o in was.items():
+                            hm_n = hm_o if hm_o in new_times else moved.get(hm_o)
+                            if hm_n:
+                                d_map.setdefault(f'{cid}|{hm_n}', at_o)
                 if 'meal' in body or 'note' in body:
                     it['meal'] = _norm_meal(body.get('meal', it.get('meal')), str(body.get('note') or '').strip())
                 if 'cyc' in body or 'days' in body:
                     cyc, days = _norm_cyc_and_days(body.get('cyc', it.get('cyc')), body.get('days', it.get('days')))
+                    # 页面保存时总是带着周期一起送来。只改了时间、名字或者加了几天：接着原来的数，不从第 1 天重来
+                    if cyc != (it.get('cyc') or 'daily') or it.get('course_done') or str(it.get('start_day') or '') > today_s:
+                        it['start_day'] = _pick_course_start_day(cyc, today_s, _now_eff_min(now_dt), it['times'])
+                        it.pop('prev_start', None)
+                        it.pop('paused_day', None)
+                        it['course_done'] = False
                     it['cyc'] = cyc
                     it['days'] = days
-                    it['start_day'] = _pick_course_start_day(cyc, today_s, _now_eff_min(now_dt), it['times'])
-                    it['course_done'] = False
                     if 'enabled' not in body:
+                        if not it.get('enabled', True) and it.get('paused_day'):
+                            _med_resume(it, today_s, now_dt, data['logs'])
                         it['enabled'] = True
                 if 'enabled' in body:
-                    it['enabled'] = bool(body.get('enabled'))
+                    new_en = bool(body.get('enabled'))
+                    if new_en and it.get('paused_day'):
+                        _med_resume(it, today_s, now_dt, data['logs'])
+                    elif not new_en and it.get('enabled', True):
+                        it['paused_day'] = today_s
+                    it['enabled'] = new_en
                 need_alarm_sync = True
             elif act == 'toggle':
                 cid = str(body.get('id') or '').strip()[:16]
@@ -10372,11 +12553,11 @@ def make_app(inbox=None, countdowns=None):
                 if not it:
                     raise web.HTTPBadRequest()
                 new_en = bool(body['enabled']) if 'enabled' in body else (not bool(it.get('enabled', True)))
+                if new_en and not it.get('enabled', True):
+                    _med_resume(it, today_s, now_dt, data['logs'])
+                elif not new_en and it.get('enabled', True):
+                    it['paused_day'] = today_s
                 it['enabled'] = new_en
-                if new_en:
-                    it['course_done'] = False
-                    if (it.get('cyc') or 'daily') in ('course', 'every'):
-                        it['start_day'] = _pick_course_start_day(it['cyc'], today_s, _now_eff_min(now_dt), it['times'])
                 need_alarm_sync = True
             elif act == 'delete':
                 cid = str(body.get('id') or '').strip()[:16]
@@ -10387,6 +12568,7 @@ def make_app(inbox=None, countdowns=None):
                 need_alarm_sync = True
             elif act == 'reset_today':
                 data['logs'][today_s] = {}
+                need_alarm_sync = True
             else:
                 raise web.HTTPBadRequest()
             if need_alarm_sync:
@@ -10394,7 +12576,8 @@ def make_app(inbox=None, countdowns=None):
                     await _sync_med_client_alarms(request.app[SESSION], data)
             await _save_checkins(data)
             _forget_state()
-            return web.json_response(_checkins_public())
+            pub_c = _checkins_public()
+            return web.json_response({**pub_c, 'punched': punched} if act == 'punch_alarms' else pub_c)
 
     med_reconcile_task = {'t': None}
 
@@ -10420,7 +12603,10 @@ def make_app(inbox=None, countdowns=None):
                 if first:
                     _trim_idle_heap()
                 tick += 1
-                if not checkin_path.is_file():
+                if checkin_memo['data'] is None:
+                    with contextlib.suppress(Exception):
+                        await _io(_load_checkins)
+                if not checkin_path.is_file():   # 还没设过；或者记录坏了、挪成了 .bad：已经设好的铃别动，照常响
                     med_alarm_retry.clear()
                     first = False
                     continue
@@ -10440,10 +12626,9 @@ def make_app(inbox=None, countdowns=None):
                                     need_run = True
                                     break
                             elif x.get('cyc') == 'every' and int(x.get('days') or 0) >= 2:
-                                sd_s = x.get('start_day') or today_s
                                 amap = x.get('alarm_ids') or {}
                                 for hm in x.get('times', []):
-                                    nd = _next_every_occurrence(sd_s, int(x['days']), hm, now_dt)
+                                    nd = _every_next_day(x, hm, now_dt, cur_mem.get('logs') or {})
                                     if f'{nd.isoformat()}|{hm}' not in amap:
                                         need_run = True
                                         break
@@ -10492,8 +12677,9 @@ def make_app(inbox=None, countdowns=None):
 
     # ---------- 学习工具箱：潮汐预报（和风海洋潮汐 + 日月天象 + 实时气象 + 离线天文兜底） ----------
     tide_path = eff_state / 'tide.json'
+    _PROD_TIDE_PATH = Path('/var/lib/thinksmart-home/tide.json')
     tide_lock = asyncio.Lock()
-    tide_memo = {'data': None, 'etag': None, 'body': None}
+    tide_memo = {'data': None, 'sig': None, 'checked_mono': -1e9, 'etag': None, 'body': None}
     tide_memo_lock = threading.Lock()
     # (sid, date_iso, has_qw) -> (cached_mono, ttl_sec, payload_dict)
     tide_data_cache: dict[tuple[str, str, bool], tuple[float, float, dict]] = {}
@@ -10506,6 +12692,7 @@ def make_app(inbox=None, countdowns=None):
     _TIDE_LIVE_TTL = 21600.0        # 6 hours: daily tide tables rarely change, saves QWeather quota
     _TIDE_OFFLINE_ERR_TTL = 60.0    # 60s when QWeather is configured but transiently failed
     _TIDE_OFFLINE_NOCRED_TTL = 600.0
+    _TIDE_KEEP_TTL = 600.0
     _TIDE_WX_TTL = 900.0            # 15 min coastal weather cache
     _TIDE_STATION_TTL = 600.0       # 10 min station search cache
     # 18 live-verified official QWeather TSTA station IDs (verified against /geo/v2/poi/lookup & /v7/ocean/tide)
@@ -10553,6 +12740,15 @@ def make_app(inbox=None, countdowns=None):
         'active': 'P2951',
         'stations': [dict(_BUILTIN_TIDE_STATIONS[0]), dict(_BUILTIN_TIDE_STATIONS[1]), dict(_BUILTIN_TIDE_STATIONS[2])],
     }
+
+    def _tide_off_min(st: dict) -> int:
+        """站点当地比 UTC 早多少分钟。潮汐表按站点当地写：国内沿海都是北京时间，大屏切到别的时区（比如多伦多）后，
+        「今天」「现在」仍要按站点算（2026-12-23 Claude r108：原来按大屏的日期去查，差一天就查不到，变成离线估算）。"""
+        lat, lon = _finite_float(st.get('lat')), _finite_float(st.get('lon'))
+        if lat is None or lon is None or (3.0 <= lat <= 54.0 and 73.0 <= lon <= 136.0):
+            return 480
+        off = dt.datetime.now(_local_tz()).utcoffset()
+        return int(off.total_seconds() // 60) if off is not None else 480
 
     def _norm_tide_coord(raw, lo: float, hi: float) -> str:
         s = str(raw or '').strip()[:16]
@@ -10608,25 +12804,44 @@ def make_app(inbox=None, countdowns=None):
             act = stations[0]['id']
         return {'version': 1, 'active': act, 'stations': stations}
 
-    def _load_tide_cfg() -> dict:
+    def _load_tide_cfg(force: bool = False) -> dict:
         with tide_memo_lock:
-            if tide_memo['data'] is not None:
+            now_m = time.monotonic()
+            if not force and tide_path == _PROD_TIDE_PATH and tide_memo['data'] is not None and (now_m - tide_memo['checked_mono']) < 1.5:
+                return tide_memo['data']
+            cur_sig = _reg_file_sig(tide_path)
+            tide_memo['checked_mono'] = now_m
+            if tide_memo['data'] is not None and tide_memo['sig'] == cur_sig:
                 return tide_memo['data']
             try:
-                raw = json.loads(_read_regular_bytes(tide_path, 32768, private=True).decode('utf-8'))
+                raw = _stored_json(tide_path, 32768, dict)
                 data = _norm_tide_cfg(raw)
             except Exception:
                 data = _norm_tide_cfg(None)
             tide_memo['data'] = data
+            tide_memo['sig'] = cur_sig
             tide_memo['etag'] = None
             tide_memo['body'] = None
             return data
 
+    def _tide_fast_cached() -> dict | None:
+        if tide_path != _PROD_TIDE_PATH:
+            return None
+        with tide_memo_lock:
+            if tide_memo['data'] is not None and (time.monotonic() - tide_memo['checked_mono']) < 1.5:
+                return tide_memo['data']
+        return None
+
     async def _save_tide_cfg(data: dict):
         norm = _norm_tide_cfg(data)
-        await asyncio.get_running_loop().run_in_executor(_IO_POOL, _write_private_json, tide_path, norm)
+        def _write_and_sig():
+            _write_private_json(tide_path, norm)
+            return _reg_file_sig(tide_path)
+        new_sig = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _write_and_sig)
         with tide_memo_lock:
             tide_memo['data'] = norm
+            tide_memo['sig'] = new_sig
+            tide_memo['checked_mono'] = time.monotonic()
             tide_memo['etag'] = None
             tide_memo['body'] = None
 
@@ -10692,11 +12907,15 @@ def make_app(inbox=None, countdowns=None):
                 table.append({'time': f'{hh:02d}:{mm:02d}', 'height': round(max(0.1, base - amp), 2), 'type': 'L'})
         table.sort(key=lambda x: x['time'])
         pname, illum, phase_val = _tide_astro_moon_fallback(ld)
+        rise = sset = ''       # 日出日落按站点坐标算得出来，不再写死 06:30 / 17:30
+        lat, lon = _finite_float(st.get('lat')), _finite_float(st.get('lon'))
+        if lat is not None and lon is not None:
+            rise, sset = _sun_hm(lat, lon, day_obj, _tide_off_min(st))
         return {
             'hourly': hourly,
             'table': table,
-            'sunrise': '06:30',
-            'sunset': '17:30',
+            'sunrise': rise,
+            'sunset': sset,
             'moonrise': '',
             'moonset': '',
             'moon_phase': pname,
@@ -10786,7 +13005,9 @@ def make_app(inbox=None, countdowns=None):
 
     async def tide_config_api(request):
         if request.method == 'GET':
-            d = _load_tide_cfg() if tide_memo['data'] is not None else await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_tide_cfg)
+            d = _tide_fast_cached()
+            if d is None:
+                d = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_tide_cfg)
             with tide_memo_lock:
                 if tide_memo['body'] is None:
                     raw_b = json.dumps({'ok': True, **d}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
@@ -10802,7 +13023,7 @@ def make_app(inbox=None, countdowns=None):
         body = await body_of(request)
         act = str(body.get('action') or '').strip()
         async with tide_lock:
-            cur = _load_tide_cfg() if tide_memo['data'] is not None else await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_tide_cfg)
+            cur = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_tide_cfg, True)
             data = {'version': 1, 'active': cur['active'], 'stations': [dict(s) for s in cur['stations']]}
             if act == 'select':
                 sid = str(body.get('id') or '').strip()
@@ -10854,7 +13075,7 @@ def make_app(inbox=None, countdowns=None):
                 if sess is not None:
                     j = await weather._get(sess, host, key, '/geo/v2/poi/lookup', {'location': q, 'type': 'TSTA', 'lang': 'zh'})
                 else:
-                    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_get_ssl_ctx())) as tmp_sess:
+                    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_get_ssl_ctx()), trust_env=False) as tmp_sess:
                         j = await weather._get(tmp_sess, host, key, '/geo/v2/poi/lookup', {'location': q, 'type': 'TSTA', 'lang': 'zh'})
                 qw_ok = True
                 for p in (j.get('poi') if isinstance(j, dict) else []) or []:
@@ -10882,25 +13103,26 @@ def make_app(inbox=None, countdowns=None):
                 out.append(dict(s))
         res_list = out[:24]
         if qw_ok:
-            if len(tide_station_cache) >= 48:
-                tide_station_cache.clear()
+            if len(tide_station_cache) >= 48 and sc_key not in tide_station_cache:
+                tide_station_cache.pop(next(iter(tide_station_cache)), None)
             tide_station_cache[sc_key] = (now_m, res_list)
         return web.json_response({'ok': True, 'stations': res_list}, headers={'Cache-Control': 'no-store'})
 
     async def _tide_fetch_wx_now(app_sess, host: str, key: str | None, sid: str, loc_ll: str, now_m: float, force: bool = False) -> dict | None:
-        wx_hit = None if force else tide_wx_cache.get(sid)
-        if wx_hit and (now_m - wx_hit[0]) < _TIDE_WX_TTL:
-            return wx_hit[1]
-        if not force and (now_m - tide_wx_fail.get(sid, -1e9)) < 60.0:
-            return tide_wx_cache[sid][1] if sid in tide_wx_cache else None
+        if not _plg_on('weather'):
+            return None
+        wx_hit = tide_wx_cache.get(sid)
+        fresh = wx_hit[1] if wx_hit and now_m - wx_hit[0] < _TIDE_WX_TTL else None
+        if not force and (fresh or now_m - tide_wx_fail.get(sid, -1e9) < 60.0):
+            return fresh
         wx_now = None
         if host:
             with contextlib.suppress(Exception):
                 if app_sess is not None:
-                    res = await weather._get(app_sess, host, key, '/v7/weather/now', {'location': loc_ll, 'lang': 'zh'})
+                    res = await weather._get(app_sess, host, key, 'forecast:current', {'location': loc_ll, 'lang': 'zh'})
                 else:
-                    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_get_ssl_ctx())) as tmp_sess:
-                        res = await weather._get(tmp_sess, host, key, '/v7/weather/now', {'location': loc_ll, 'lang': 'zh'})
+                    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_get_ssl_ctx()), trust_env=False) as tmp_sess:
+                        res = await weather._get(tmp_sess, host, key, 'forecast:current', {'location': loc_ll, 'lang': 'zh'})
                 if isinstance(res, dict) and isinstance(res.get('now'), dict):
                     n = res['now']
                     wx_now = {
@@ -10917,16 +13139,16 @@ def make_app(inbox=None, countdowns=None):
                 lon_s, lat_s = loc_ll.split(',', 1)
                 lat_f, lon_f = _finite_float(lat_s), _finite_float(lon_s)
                 if lat_f is not None and lon_f is not None:
-                    om_r = await weather._om_get_json(app_sess, OM_FORECAST_URL, {
-                        'latitude': f'{lat_f:.4f}', 'longitude': f'{lon_f:.4f}', 'timezone': 'auto',
+                    source, om_r = await weather._free_forecast(app_sess, {'lat': lat_f, 'lon': lon_f}, fields={
                         'current': 'temperature_2m,relative_humidity_2m,is_day,weather_code,surface_pressure,wind_speed_10m,wind_direction_10m',
-                    }, timeout_s=6)
+                    })
                     oc = om_r.get('current') or {}
                     if isinstance(oc, dict) and _finite_float(oc.get('temperature_2m')) is not None:
                         is_d = True if oc.get('is_day') is None else bool(oc.get('is_day'))
                         otxt, _oic = _om_wmo_info(oc.get('weather_code'), is_day=is_d)
-                        owd, ows = _om_wind_pair(oc.get('wind_direction_10m'), oc.get('wind_speed_10m'))
+                        owd, ows = _om_wind_pair(oc.get('wind_direction_10m'), oc.get('wind_speed_10m'), oc.get('wind_class'))
                         wx_now = {
+                            'source': source,
                             'temp': _om_num_str(oc.get('temperature_2m'), 0, 5),
                             'text': otxt,
                             'wind_dir': owd,
@@ -10944,18 +13166,22 @@ def make_app(inbox=None, countdowns=None):
         if len(tide_wx_fail) >= 32:
             tide_wx_fail.pop(next(iter(tide_wx_fail)), None)
         tide_wx_fail[sid] = now_m
-        return tide_wx_cache[sid][1] if sid in tide_wx_cache else None
+        return fresh
 
     async def tide_data_api(request):
         if not _plg_on('tide'):
             return _plg_off_resp('潮汐预报插件已关闭')
-        cfg = _load_tide_cfg() if tide_memo['data'] is not None else await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_tide_cfg)
+        cfg = _tide_fast_cached()
+        if cfg is None:
+            cfg = await asyncio.get_running_loop().run_in_executor(_IO_POOL, _load_tide_cfg)
         sid = str(request.query.get('station') or cfg['active']).strip()
         if not _RE_TIDE_SID.match(sid):
             raise web.HTTPBadRequest()
         st = next((s for s in cfg['stations'] if s['id'] == sid), None) or _BUILTIN_TIDE_BY_ID.get(sid) or {'id': sid, 'name': sid, 'adm': '', 'lat': '', 'lon': ''}
         date_s = str(request.query.get('date') or '').strip()
-        now_dt = dt.datetime.now(_local_tz())
+        day_n = str(request.query.get('day') or '').strip()   # 0–9：从站点当地的今天数第几天（不用问的人自己算日期）
+        off_min = _tide_off_min(st)
+        now_dt = dt.datetime.now(dt.timezone(dt.timedelta(minutes=off_min)))
         today = now_dt.date()
         if date_s and _RE_TIDE_DATE.match(date_s):
             try:
@@ -10963,7 +13189,7 @@ def make_app(inbox=None, countdowns=None):
             except ValueError:
                 day_obj = today
         else:
-            day_obj = today
+            day_obj = today + dt.timedelta(days=int(day_n)) if re.fullmatch(r'[0-9]', day_n) else today
         date_iso = day_obj.isoformat()
         date_ymd = day_obj.strftime('%Y%m%d')
         lu_info = _tide_lunar_info(day_obj)
@@ -10978,14 +13204,14 @@ def make_app(inbox=None, countdowns=None):
         if cached and (now_m - cached[0]) < cached[1]:
             res_body = dict(cached[2])
             if day_obj == today and loc_ll:
-                # Refresh coastal live weather independently every 15 min (QWeather or Open-Meteo fallback)
+                # Refresh coastal live weather independently every 15 min (QWeather or public forecast fallback)
                 res_body['weather'] = await _tide_fetch_wx_now(request.app.get(SESSION), host if has_qw else '', key if has_qw else None, sid, loc_ll, now_m, force=False)
             elif day_obj != today:
                 res_body['weather'] = None
             return web.json_response({'ok': True, **res_body}, headers={'Cache-Control': 'no-store'})
 
         async def _compute_tide() -> dict:
-            payload = None
+            payload = wx_now = None
             delta_days = (day_obj - today).days
             # QWeather /v7/ocean/tide serves today through +9 days (past dates always error)
             if has_qw and 0 <= delta_days <= 9:
@@ -10996,17 +13222,18 @@ def make_app(inbox=None, countdowns=None):
                             tasks.append(weather._get(sess, host, key, '/v7/astronomy/sun', {'location': loc_ll, 'date': date_ymd}))
                             tasks.append(weather._get(sess, host, key, '/v7/astronomy/moon', {'location': loc_ll, 'date': date_ymd}))
                             if day_obj == today:
-                                wx_hit = None if force else tide_wx_cache.get(sid)
-                                if not wx_hit or (now_m - wx_hit[0]) >= _TIDE_WX_TTL:
-                                    tasks.append(weather._get(sess, host, key, '/v7/weather/now', {'location': loc_ll, 'lang': 'zh'}))
+                                tasks.append(_tide_fetch_wx_now(sess, host, key, sid, loc_ll, now_m, force=force))
                         return await asyncio.gather(*tasks, return_exceptions=True)
 
                     app_sess = request.app.get(SESSION)
                     if app_sess is not None:
                         results = await _pull_qw(app_sess)
                     else:
-                        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_get_ssl_ctx())) as tmp_sess:
+                        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_get_ssl_ctx()), trust_env=False) as tmp_sess:
                             results = await _pull_qw(tmp_sess)
+                    # A missing tide table must not discard valid weather.
+                    if len(results) > 3 and isinstance(results[3], dict):
+                        wx_now = results[3]
                     jt = results[0] if isinstance(results[0], dict) else {}
                     raw_h = jt.get('tideHourly') if isinstance(jt.get('tideHourly'), list) else []
                     raw_t = jt.get('tideTable') if isinstance(jt.get('tideTable'), list) else []
@@ -11039,35 +13266,26 @@ def make_app(inbox=None, countdowns=None):
                         mp_idx = min(now_dt.hour if day_obj == today else 12, len(mp_list) - 1) if mp_list else 0
                         mp0 = mp_list[mp_idx] if mp_list and isinstance(mp_list[mp_idx], dict) else {}
                         fb_pname, fb_illum, fb_pval = _tide_astro_moon_fallback(lu_info['lunar_day'])
-                        wx_now = None
-                        if day_obj == today:
-                            if len(results) > 3 and isinstance(results[3], dict) and isinstance(results[3].get('now'), dict):
-                                n = results[3]['now']
-                                wx_now = {
-                                    'temp': str(n.get('temp') or ''),
-                                    'text': str(n.get('text') or ''),
-                                    'wind_dir': str(n.get('windDir') or ''),
-                                    'wind_scale': str(n.get('windScale') or ''),
-                                    'wind_speed': str(n.get('windSpeed') or ''),
-                                    'pressure': str(n.get('pressure') or ''),
-                                    'humidity': str(n.get('humidity') or ''),
-                                }
-                                if len(tide_wx_cache) >= 32:
-                                    tide_wx_cache.clear()
-                                tide_wx_cache[sid] = (now_m, wx_now)
-                                tide_wx_fail.pop(sid, None)
-                            elif sid in tide_wx_cache:
-                                wx_now = tide_wx_cache[sid][1]
+                        sr_hm = _hhmm_from_iso(jsun.get('sunrise'))
+                        ss_hm = _hhmm_from_iso(jsun.get('sunset'))
+                        if (not sr_hm or not ss_hm) and st.get('lat') and st.get('lon'):
+                            _lat_s, _lon_s = _finite_float(st.get('lat')), _finite_float(st.get('lon'))
+                            if _lat_s is not None and _lon_s is not None:
+                                fb_sr, fb_ss = _sun_hm(_lat_s, _lon_s, day_obj, off_min)
+                                sr_hm = sr_hm or fb_sr
+                                ss_hm = ss_hm or fb_ss
+                        raw_mi = _finite_float(mp0.get('illumination'))
+                        raw_mv = _finite_float(mp0.get('value'))
                         payload = {
                             'hourly': hourly,
                             'table': table,
-                            'sunrise': _hhmm_from_iso(jsun.get('sunrise')),
-                            'sunset': _hhmm_from_iso(jsun.get('sunset')),
+                            'sunrise': sr_hm,
+                            'sunset': ss_hm,
                             'moonrise': _hhmm_from_iso(jmoon.get('moonrise')),
                             'moonset': _hhmm_from_iso(jmoon.get('moonset')),
                             'moon_phase': str(mp0.get('name') or '') or fb_pname,
-                            'moon_illum': int(float(mp0.get('illumination') or 0)) if str(mp0.get('illumination') or '').replace('.', '', 1).isdigit() else fb_illum,
-                            'moon_value': round(float(mp0.get('value') or 0.0), 3) if str(mp0.get('value') or '').replace('.', '', 1).isdigit() else fb_pval,
+                            'moon_illum': max(0, min(100, int(round(raw_mi)))) if raw_mi is not None else fb_illum,
+                            'moon_value': max(0.0, min(1.0, round(raw_mv, 3))) if raw_mv is not None else fb_pval,
                             'weather': wx_now,
                             'offline': False,
                             'source': '和风海洋潮汐',
@@ -11075,13 +13293,24 @@ def make_app(inbox=None, countdowns=None):
                 except Exception:
                     payload = None
 
+            old = tide_data_cache.get(ckey) if payload is None else None
+            if old and not old[2].get('offline'):
+                # 2026-12-23 Claude r108：潮汐表是提前算好的，几小时前取到的同一天照样准。这次没刷新成功就接着用，10 分钟后再试
+                # （原来满 6 小时那次没连上，准的表就被离线估算顶掉）
+                kept = dict(old[2])
+                kept['weather'] = wx_now
+                tide_data_cache[ckey] = (time.monotonic(), _TIDE_KEEP_TTL, kept)
+                return kept
             if payload is None:
                 payload = _offline_tide_payload(st, day_obj, lu_info)
                 if day_obj == today and loc_ll:
-                    payload['weather'] = await _tide_fetch_wx_now(request.app.get(SESSION), '', None, sid, loc_ll, now_m, force=force)
+                    if not has_qw:
+                        wx_now = await _tide_fetch_wx_now(request.app.get(SESSION), '', None, sid, loc_ll, now_m, force=force)
+                    payload['weather'] = wx_now
             _enrich_tide_metrics(payload, lu_info['lunar_day'])
             body_out = {
                 'station': st,
+                'utc_off': off_min,
                 'date': date_iso,
                 'weekday': ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][day_obj.weekday()],
                 'lunar': lu_info['lunar_str'],
@@ -11090,13 +13319,13 @@ def make_app(inbox=None, countdowns=None):
                 **payload,
             }
             ttl = _TIDE_LIVE_TTL if not payload.get('offline') else (_TIDE_OFFLINE_ERR_TTL if has_qw else _TIDE_OFFLINE_NOCRED_TTL)
-            if len(tide_data_cache) >= 48:
-                tide_data_cache.clear()
+            if len(tide_data_cache) >= 48 and ckey not in tide_data_cache:
+                tide_data_cache.pop(next(iter(tide_data_cache)), None)
             tide_data_cache[ckey] = (time.monotonic(), ttl, body_out)
             return body_out
 
         # Coalesce concurrent requests for the same (station, date) to avoid duplicate QWeather bursts
-        inflight = None if force else tide_inflight.get(ckey)
+        inflight = tide_inflight.get(ckey)
         if inflight is None or inflight.done():
             inflight = asyncio.create_task(_compute_tide())
             tide_inflight[ckey] = inflight
@@ -11113,7 +13342,9 @@ def make_app(inbox=None, countdowns=None):
 
     # ---- Digital Photo Frame APIs (shared storage via thinksmart_photos) ----
     photo_sum_memo = {'sig': None, 'val': {'count': 0, 'rev': 1, 'fit_mode': 'collage', 'interval': 15, 'active_album': ''}}
-    photo_cmd_box = {'seq': 0, 'action': '', 'album': '', 'at': 0.0}
+    # The sequence starts at the clock: when it began at 0 after a restart of this service, the pages on the
+    # screen (which remember the last number they obeyed) ignored the next commands.
+    photo_cmd_box = {'seq': int(time.time()), 'action': '', 'album': '', 'at': float('-inf')}
 
     async def _photos_summary_fast_async():
         if _ts_photos is None:
@@ -11221,6 +13452,8 @@ def make_app(inbox=None, countdowns=None):
             res = await _io(lambda: _ts_photos.update_photos([pid], {'favorite': fav}, home_state=STATE))
         except _ts_photos.PhotoError as e:
             return web.json_response({'ok': False, 'error': e.message}, status=e.status)
+        if int(res.get('updated') or 0) == 0:
+            return web.json_response({'ok': False, 'error': '照片不存在或已删除'}, status=404)
         _forget_state()
         return web.json_response({'ok': True, 'id': pid, 'favorite': fav, 'rev': res.get('rev')})
 
@@ -11236,6 +13469,8 @@ def make_app(inbox=None, countdowns=None):
             res = await _io(lambda: _ts_photos.update_photos([pid], {'hidden': hid}, home_state=STATE))
         except _ts_photos.PhotoError as e:
             return web.json_response({'ok': False, 'error': e.message}, status=e.status)
+        if int(res.get('updated') or 0) == 0:
+            return web.json_response({'ok': False, 'error': '照片不存在或已删除'}, status=404)
         _forget_state()
         return web.json_response({'ok': True, 'id': pid, 'hidden': hid, 'rev': res.get('rev')})
 
@@ -11301,6 +13536,12 @@ def make_app(inbox=None, countdowns=None):
                     return web.json_response({'ok': False, 'text': f'没有找到叫「{alb_q}」的相册，目前有：{avail}。'})
                 chosen_album = match['id']
                 chosen_label = match['name']
+            # Do not switch to an empty album: the choice is saved, the frame and the screensaver would stay without photos.
+            if chosen_album:
+                n_in = int(lib.get('favorite_count') or 0) if chosen_album == '__fav__' else int(match.get('count') or 0)
+                if n_in <= 0:
+                    return web.json_response({'ok': False, 'text': '还没有收藏的照片。看照片时点一下屏幕，再点收藏就有了。' if chosen_album == '__fav__'
+                                              else f'「{chosen_label}」里还没有照片，先不切换。'})
             try:
                 await _io(lambda: _ts_photos.update_settings({'active_album': chosen_album}, home_state=STATE))
             except _ts_photos.PhotoError as e:
@@ -11308,6 +13549,8 @@ def make_app(inbox=None, countdowns=None):
 
         if act not in ('open', 'close', 'next', 'prev', 'pause', 'resume', 'album'):
             return web.json_response({'ok': False, 'text': f'不支持的相框操作：{raw_act}'}, status=400)
+        if act in ('next', 'prev') and len(lib.get('photos') or []) < 2:
+            return web.json_response({'ok': False, 'text': '现在放的相册里只有一张照片，没有可以换的。' if lib.get('photos') else '现在放的相册里还没有照片。'})
 
         photo_cmd_box['seq'] += 1
         photo_cmd_box['action'] = 'open' if act == 'album' else act
@@ -11361,8 +13604,8 @@ def make_app(inbox=None, countdowns=None):
                     if (now_m - last_nas_check) >= 600.0:
                         last_nas_check = now_m
                         with contextlib.suppress(Exception):
-                            lib = await _photo_bg_io(lambda: _ts_photos.list_library(STATE, redact_nas=False))
-                            nas = lib.get('nas') or {}
+                            snap = await _photo_bg_io(lambda: _ts_photos.get_nas_poll_state(STATE))
+                            nas = snap.get('nas') or {}
                             hrs = int(nas.get('auto_sync_hours') or 0)
                             if nas.get('enabled') and nas.get('host') and hrs > 0:
                                 last_at = int(nas.get('last_sync_at') or 0)
@@ -11383,20 +13626,70 @@ def make_app(inbox=None, countdowns=None):
     app.on_startup.append(_boot_nas_photo_sync)
     app.on_cleanup.append(_stop_nas_photo_sync)
 
+    immich_auto_task = {'t': None}
+
+    async def _boot_immich_sync(_app_inst):
+        if _ts_photos is None or STATE != Path('/var/lib/thinksmart-home'):
+            return
+
+        def _run(loop, finished):
+            with contextlib.suppress(Exception):
+                _ts_photos.sync_immich(STATE, automatic=True, keep_going=lambda: _plg_on('photos'))
+            with contextlib.suppress(RuntimeError):     # the loop is closed when the service is stopping
+                loop.call_soon_threadsafe(finished.set)
+
+        async def _immich_loop():
+            # Apart from the NAS loop: the first sync of a big album takes half an hour. The thread is a daemon so
+            # that it cannot hold up a restart; what it has saved by then stays, the next run fetches the rest.
+            await asyncio.sleep(20.0)
+            while True:
+                with contextlib.suppress(Exception):
+                    if _plg_on('photos') and await _io(lambda: _ts_photos.immich_due(STATE)):
+                        finished = asyncio.Event()
+                        threading.Thread(target=_run, args=(asyncio.get_running_loop(), finished), name='home-immich', daemon=True).start()
+                        await finished.wait()
+                        _forget_state()
+                await asyncio.sleep(30.0)
+        immich_auto_task['t'] = asyncio.create_task(_immich_loop())
+
+    async def _stop_immich_sync(_app_inst):
+        t = immich_auto_task.get('t')
+        if t is not None:
+            t.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+
+    app.on_startup.append(_boot_immich_sync)
+    app.on_cleanup.append(_stop_immich_sync)
+
     async def post_photo_sync(request):
         internal(request)
-        if not _plg_on('photos') or _ts_photos is None:
+        if _ts_photos is None:
+            return web.json_response({'ok': False, 'error': '电子相框模块未安装'}, status=503)
+        if not _plg_on('photos'):
             return web.json_response({'ok': False, 'plugin_disabled': 'photos', 'error': '电子相框插件未开启'}, status=409)
+        cur_st = await _io(lambda: _ts_photos.get_sync_status(STATE))
+        if isinstance(cur_st, dict) and cur_st.get('running'):
+            return web.json_response({'ok': False, 'busy': True, 'error': 'NAS 正在同步中，请稍候'}, status=409)
         try:
-            res = await _photo_bg_io(lambda: _ts_photos.sync_nas_blocking(STATE, prefetch_after=False))
+            # Run on _PHOTO_POOL (not single-worker _PHOTO_BG_POOL) so background tasks never head-of-line block
+            # incoming sync calls; sync_nas_blocking() enforces cross-process mutual exclusion via non-blocking flock.
+            res = await _photo_io(lambda: _ts_photos.sync_nas_blocking(STATE, prefetch_after=False))
             _forget_state()
-            return web.json_response({
-                'ok': bool(res.get('ok', True)) if isinstance(res, dict) else True,
+            ok_sync = bool(res.get('ok', True)) if isinstance(res, dict) else True
+            msg_sync = str((res or {}).get('message') or ('NAS 照片同步完成' if ok_sync else 'NAS 照片同步未完全成功')) if isinstance(res, dict) else 'NAS 照片同步完成'
+            payload: dict[str, object] = {
+                'ok': ok_sync,
                 'added': int((res or {}).get('added', 0)) if isinstance(res, dict) else 0,
                 'removed': int((res or {}).get('pruned', (res or {}).get('removed', 0))) if isinstance(res, dict) else 0,
                 'total': int((res or {}).get('total', 0)) if isinstance(res, dict) else 0,
-                'message': str((res or {}).get('message') or 'NAS 照片同步完成') if isinstance(res, dict) else 'NAS 照片同步完成',
-            })
+                'message': msg_sync,
+            }
+            if not ok_sync:
+                payload['error'] = msg_sync
+                st_fail = 507 if ('上限' in msg_sync or '空间' in msg_sync) else 502
+                return web.json_response(payload, status=st_fail)
+            return web.json_response(payload)
         except Exception as exc:
             st_err = int(getattr(exc, 'status', 502) or 502)
             if not (400 <= st_err < 600):
@@ -11424,7 +13717,7 @@ def make_app(inbox=None, countdowns=None):
         '/api/home/config', '/api/home/cities/search', '/api/home/state', '/api/home/weather', '/api/home/weather/detail', '/api/home/alarms',
         '/api/home/countdowns', '/api/home/countdowns/convert', '/api/home/dict', '/api/home/fx', '/api/home/vocab', '/api/home/schedules', '/api/home/worldclock', '/api/home/tide/config', '/api/home/tide/stations', '/api/home/tide/data', '/api/home/checkins',
         '/api/home/photos', '/api/home/photos/prefetch', '/api/home/photos/favorite', '/api/home/photos/hide', '/api/home/photos/settings',
-        '/api/home/muse/card/action',
+        '/api/home/muse/card/action', '/api/home/muse/family',
     ):
         app.router.add_route('OPTIONS', path, preflight)
     return app

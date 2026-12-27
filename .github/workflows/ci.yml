@@ -19,12 +19,17 @@ jobs:
           node-version: '24'
       - name: Install pure-Python test dependencies
         run: python -B -m pip install --no-cache-dir aiohttp cryptography numpy pillow pyyaml
+      # 新版 ubuntu-latest 镜像带了一个不让进的 /home/ubuntu。屏幕的家目录也在这个位置，代码查路径时会直接报错。
+      # 放开读取后，就和没有这个目录时一样。
+      - name: Make the image's private /home/ubuntu readable
+        run: if sudo test -d /home/ubuntu; then sudo chmod -R a+rX /home/ubuntu; fi
       - name: Run static AST & repo policy checks
         run: python -B tools/sync_device.py --check
       - name: Run cross-platform unit test suites
         run: |
           python -B -m unittest \
             device.tests.test_r62_agent_policy_and_contracts \
+            device.tests.test_ssh_guard \
             device.tests.test_r38_custom_wakeword_antigravity_20261208 \
             device.tests.test_nas_fnmusic_smb \
             device.tests.test_r53_ota_compare_smb_zip_20261211 \
@@ -41,10 +46,69 @@ jobs:
             device.tests.test_r72_clash_subscription_import_antigravity_20261215 \
             device.tests.test_r73_theme_store_dock_order_antigravity_20261215 \
             device.tests.test_r75_digital_photo_frame_antigravity_20261215 \
+            device.tests.test_photo_immich \
             device.tests.test_r76_adsp_resilience_antigravity_20261216 \
             device.tests.test_r77_round4_deep_audit_antigravity_20261216 \
             device.tests.test_r78_dual_hardware_ota_and_vpn_ports_antigravity_20261216 \
             device.tests.test_r79_nas_fastseek_and_search_antigravity_20261216 \
             device.tests.test_r80_study_dual_mode_local_cv_antigravity_20261216 \
             device.tests.test_r81_ambient_noise_and_admin_reboot_20261217 \
+            device.tests.test_r82_free_weather_fallback_20261217 \
+            device.tests.test_free_weather \
+            device.tests.test_weather_budget \
+            device.tests.test_idle_schedule \
+            device.tests.test_r83_muse_ops_extended_20261217 \
+            device.tests.test_r84_gallery_theme_claude_20261217 \
+            device.tests.test_r85_buddy_theme_claude_20261217 \
+            device.tests.test_r89_gallery_wx_photos_claude_20261218 \
+            device.tests.test_r91_sdx501f_speaker_guard_claude_20261218 \
+            device.tests.test_r93_airplay_switch_claude_20261219 \
+            device.tests.test_r94_weston_frametime_claude_20261219 \
+            device.tests.test_r102_model_list_claude_20261222 \
+            device.tests.test_r103_nas_on_songs_page_claude_20261222 \
+            device.tests.test_r104_muse_gaps_claude_20261222 \
+            device.tests.test_r105_monitor_claude_20261222 \
+            device.tests.test_r106_xiaozhi_claude_20261222 \
+            device.tests.test_r107_music_claude_20261222 \
+            device.tests.test_r108_modules_claude_20261223 \
+            device.tests.test_r108_pages_claude_20261223 \
+            device.tests.test_r108_voice_claude_20261223 \
+            device.tests.test_r109_memory_claude_20261223 \
+            device.tests.test_r110_audio_revive_claude_20261223 \
+            device.tests.test_r111_wake_levels_claude_20261223 \
+            device.tests.test_r112_sleep_sounds_claude_20261223 \
+            device.tests.test_market_board \
+            device.tests.test_r114_family_list_claude_20261223 \
+            device.tests.test_r114_photo_frame_deep_audit_antigravity_20261224 \
+            device.tests.test_r117_vista_theme_claude_20261224 \
+            device.tests.test_r120_market_themes_claude_20261224 \
+            device.tests.test_r121_photo_batch_claude_20261224 \
+            device.tests.test_r122_market_deep_audit_antigravity_20261224 \
+            device.tests.test_r123_music_deep_audit_antigravity_20261224 \
+            device.tests.test_r123_server_monitor_deep_audit_antigravity_20261224 \
+            device.tests.test_r124_weather_deep_audit_antigravity_20261224 \
+            device.tests.test_r125_intercom_messages_deep_audit_antigravity_20261224 \
+            device.tests.test_r126_remote_mic_deep_audit_antigravity_20261224 \
+            device.tests.test_r127_fx_worldclock_tide_deep_audit_antigravity_20261224 \
+            device.tests.test_r128_sched_dict_calc_deep_audit_antigravity_20261224 \
+            device.tests.test_r129_focus_sleep_deep_audit_antigravity_20261224 \
+            device.tests.test_r130_batch_repairs_claude_20261224 \
+            device.tests.test_r131_bubbles_search_claude_20261224 \
+            device.tests.test_r132_bubbles_search_deep_audit_antigravity_20261225 \
+            device.tests.test_r133_bubble_touch_and_search_words_claude_20261225 \
+            device.tests.test_r134_bubble_above_the_phone_keyboard_claude_20261225 \
+            device.tests.test_r134_unified_dock_antigravity_20261225 \
+            device.tests.test_r138_slim_device_claude_20261225 \
+            device.tests.test_r140_wifi_box_claude_20261226 \
+            device.tests.test_r141_reader_reports_claude_20261226 \
+            device.tests.test_monitor_kuma \
+            device.tests.test_muse_family \
+            device.tests.test_muse_inbox \
+            device.tests.test_muse_link_state \
+            device.tests.test_muse_phone_cards \
+            device.tests.test_muse_sdk_upgrade \
+            device.tests.test_muse_storage \
+            device.tests.test_spectrum_layer \
+            device.tests.test_spectrum_theme \
+            device.tests.test_worldclock \
             device.tests.test_tide

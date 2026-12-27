@@ -558,33 +558,125 @@ $('orientSeg').addEventListener('click', e => {
 });
 addEventListener('ts-ui-sync', renderBright);
 
-/* ---- settings: screensaver (two-stage with screen-off) ----
-   svSwitch is the main switch: it only sends `enabled`. The look (大时钟 / 翻页时钟 / 纯黑) is svStyleSeg's alone. */
+/* Screen power and saver have separate rules, both relative to the last input. */
+const idlePeriod = s => s.scheduled ? s.start + ' 至 ' + (s.end < s.start ? '次日 ' : '') + s.end : '全天';
+function closeIdleEditor(p) {
+  $(p+'Editor').hidden = true;
+  $(p+'Edit').setAttribute('aria-expanded', 'false');
+}
+function renderIdleWindow(p, s) {
+  const sw = $(p+'Schedule');
+  sw.setAttribute('aria-checked', String(s.scheduled));
+  sw.disabled = !s.enabled;
+  $(p+'ScheduleRow').classList.toggle('off', !s.enabled);
+  $(p+'ScheduleNote').textContent = !s.enabled ? '已停用，保留时段设置' : s.scheduled ? '按设备当地时间生效' : '全天生效';
+  $(p+'Window').hidden = !s.enabled || !s.scheduled;
+  if ($(p+'Window').hidden) closeIdleEditor(p);
+  $(p+'Start').textContent = s.start;
+  $(p+'End').textContent = (s.end < s.start ? '次日 ' : '') + s.end;
+}
+function bindIdleWindow(p, get, save) {
+  const box = $(p+'Editor');
+  $(p+'Schedule').addEventListener('click', () => save({ scheduled: !get().scheduled }));
+  $(p+'Edit').addEventListener('click', () => {
+    if (!box.hidden) return closeIdleEditor(p);
+    closeIdleEditor(p === 'sv' ? 'off' : 'sv');
+    const s = get(), digits = (s.start + ':' + s.end).split(':').map(Number);
+    const cols = ['开始时', '开始分', '结束时', '结束分'].map((name, i) =>
+      '<div><span>'+name+'</span><button type="button" data-i="'+i+'" data-step="1" aria-label="增加'+name+'">＋</button>'+
+      '<b></b><button type="button" data-i="'+i+'" data-step="-1" aria-label="减少'+name+'">−</button></div>');
+    cols.splice(2, 0, '<span>至</span>');
+    box.innerHTML = '<div class="idle-numbers">'+cols.join('')+'</div><div class="idle-actions"><small aria-live="polite"></small>'+
+      '<button type="button" class="bt">取消</button><button type="button" class="bt solid">保存时段</button></div>';
+    const [cancel, ok] = box.querySelectorAll('.idle-actions button');
+    const values = () => ({start: pad(digits[0])+':'+pad(digits[1]), end: pad(digits[2])+':'+pad(digits[3])});
+    function refresh() {
+      box.querySelectorAll('b').forEach((b,i)=>{ b.textContent = pad(digits[i]); });
+      const { start, end } = values();
+      ok.disabled = start === end;
+      box.querySelector('small').textContent = ok.disabled ? '开始和结束不能相同' : (end < start ? '次日结束' : '当天结束');
+    }
+    for (const b of box.querySelectorAll('[data-step]')) {
+      const i = Number(b.dataset.i), size = i % 2 ? 60 : 24;
+      const step = () => { digits[i] = (digits[i]+Number(b.dataset.step)+size)%size; refresh(); };
+      let repeat, repeated = false;
+      const stop = () => clearTimeout(repeat);
+      b.onpointerdown = e => {
+        repeated = false;
+        b.setPointerCapture(e.pointerId);
+        const more = () => {
+          if (box.hidden || !b.isConnected || !b.hasPointerCapture(e.pointerId)) return;
+          repeated = true; step(); repeat = setTimeout(more, 115);
+        };
+        repeat = setTimeout(more, 480);
+      };
+      b.onpointerup = b.onlostpointercapture = b.onpointercancel = stop;
+      b.onclick = e => { if (!repeated || !e.detail) step(); };
+    }
+    cancel.onclick = () => closeIdleEditor(p);
+    ok.onclick = () => {
+      if (ok.disabled) return;
+      const edit = values(), latest = get();
+      // Keep a time changed in the web admin while this editor was open.
+      for (const k of ['start','end']) if (edit[k] === s[k]) delete edit[k];
+      if ((edit.start ?? latest.start) === (edit.end ?? latest.end)) {
+        toast('时段已更新，开始和结束不能相同', 'error'); return;
+      }
+      if (Object.keys(edit).length) save(edit);
+      closeIdleEditor(p);
+    };
+    refresh();
+    box.hidden = false;
+    $(p+'Edit').setAttribute('aria-expanded','true');
+    box.scrollIntoView({block:'nearest'});
+  });
+}
+const saverLevel = value => {
+  $('svLevel').value = value;
+  setBarPos($('svLevel'),value);
+  $('svLevelVal').textContent = value + '%';
+};
 const svEdit = {};
 function svSetting() {
-  return Object.assign({ enabled: true, minutes: 2, style: 'flip', night_skip: true }, ui.status.screensaver || {}, svEdit);
+  return Object.assign({ enabled: true, minutes: 2, style: 'flip', scheduled:false, start:'06:30', end:'23:00', brightness_mode:'style', brightness:20 }, ui.status.screensaver || {}, svEdit);
 }
 let _lastSvSig = '';
+// 屏保样式总是两行：看得见几个就平分成两行。一行最多竖屏 4 个、横屏 6 个，再加样式才会有第三行，名字不会挤在一起
+function svStyleGrid() {
+  const box = $('svStyleSeg'), n = [...box.children].filter(b => !b.hidden).length, half = Math.max(2, Math.ceil(n / 2));
+  box.style.setProperty('--np', Math.min(half, 4));
+  box.style.setProperty('--nl', Math.min(half, 6));
+}
+svStyleGrid();
+const svPhotosOn = () => window.__tsPlugins?.photos !== false, svMuseOn = () => window.__tsPlugins?.muse !== false;
+// 存着的样式要是属于关掉的插件，实际用的是翻页时钟；高亮的那一格和「预览」都按这个来
+const svStyleNow = s => ((!svPhotosOn() && s.style === 'photo') || (!svMuseOn() && s.style === 'muse') || (s.style === 'market' && !window.__tsPlugins?.market) ? 'flip' : s.style);
 function renderScreensaver() {
   const s = svSetting();
-  const photosOn = !(window.__tsPlugins && window.__tsPlugins.photos === false);
-  const effStyle = (!photosOn && s.style === 'photo') ? 'flip' : s.style;
-  const sig = `${s.enabled?1:0}|${s.minutes}|${effStyle}|${s.night_skip?1:0}|${photosOn?1:0}`;
+  const photosOn = svPhotosOn(), museOn = svMuseOn(), effStyle = svStyleNow(s);
+  const sig = JSON.stringify([s,effStyle,photosOn,museOn]);
   if (sig === _lastSvSig) return;
   _lastSvSig = sig;
   $('svSwitch').setAttribute('aria-checked', String(!!s.enabled));
   $('svStyleRow').classList.toggle('off', !s.enabled);
   $('svMinutesRow').classList.toggle('off', !s.enabled);
   $('svMinutes').classList.toggle('off', !s.enabled);
-  $('svNightRow').classList.toggle('off', !s.enabled);
+  $('svLightRow').classList.toggle('off', !s.enabled);
   $('svPreviewBtn').disabled = !s.enabled;
   for (const b of $('svStyleSeg').children) b.classList.toggle('on', b.dataset.svStyle === effStyle);
   for (const b of $('svMinutes').children) b.classList.toggle('on', Number(b.dataset.m) === s.minutes);
-  $('svNightSwitch').setAttribute('aria-checked', String(!!s.night_skip));
-  $('svNightSwitch').disabled = !s.enabled;
-  $('svNote').textContent = s.enabled
-    ? (effStyle === 'black' ? `${s.minutes} 分钟无操作进入纯黑屏保并同步熄屏` : `${s.minutes} 分钟无操作进入${effStyle === 'classic' ? '大时钟' : (effStyle === 'photo' ? '电子相框' : '翻页时钟')}`)
-    : '已关闭，无操作将按下方设置直接熄屏';
+  renderIdleWindow('sv',s);
+  for (const b of $('svLightMode').children) {
+    b.classList.toggle('on',b.dataset.mode === s.brightness_mode);
+    b.disabled = !s.enabled;
+  }
+  $('svLevelBar').hidden = s.brightness_mode !== 'custom';
+  $('svLevel').disabled = !s.enabled;
+  $('svLightNote').textContent = s.brightness_mode === 'style' ? '时钟、Muse 和纯黑用最低亮度，相框和行情跟随系统' :
+    s.brightness_mode === 'system' ? '与桌面保持一致' : '只在屏保期间使用，不改变桌面亮度';
+  saverLevel(s.brightness);
+  const label = {classic:'大时钟',flip:'翻页时钟',black:'纯黑',muse:'Muse 桌面',market:'行情看板',photo:'电子相框'}[effStyle];
+  $('svNote').textContent = s.enabled ? idlePeriod(s) + ' · 空闲 '+s.minutes+' 分钟后显示'+label : '已关闭，保留样式和时间';
 }
 let svSaveQueue = null, svSaveProm = null;
 function sendScreensaver(changes) {
@@ -605,7 +697,10 @@ function sendScreensaver(changes) {
             body: JSON.stringify(batch),
           })).json();
           if (r.ok === false) toast(r.error || '没保存上', 'error');
-          else if (r.screensaver && !svSaveQueue) ui.status.screensaver = r.screensaver;
+          else if (r.screensaver) {
+            ui.status.screensaver = r.screensaver;
+            if (r.pending) toast('已保存，正在重试同步到屏幕');
+          }
         } catch (e) {
           toast('没保存上：客户端没有响应', 'error');
         }
@@ -620,7 +715,10 @@ function sendScreensaver(changes) {
   return svSaveProm;
 }
 $('svSwitch').addEventListener('click', () => sendScreensaver({ enabled: !svSetting().enabled }));
-$('svNightSwitch').addEventListener('click', () => sendScreensaver({ night_skip: !svSetting().night_skip }));
+bindIdleWindow('sv', svSetting, sendScreensaver);
+for (const b of $('svLightMode').children) b.addEventListener('click', () => sendScreensaver({brightness_mode:b.dataset.mode}));
+bindSmartSlider($('svLevel'), saverLevel, brightness => sendScreensaver({brightness}));
+$('svLevel').addEventListener('change', e => sendScreensaver({brightness:Number(e.target.value)}));
 $('svStyleSeg').addEventListener('click', e => {
   const t = elTarget(e), b = t && t.closest && t.closest('button[data-sv-style]');
   if (!b || b.hidden || !svSetting().enabled) return;
@@ -636,9 +734,7 @@ $('svPreviewBtn').addEventListener('click', async () => {
   blurSheetInput();
   if (svSaveProm) { try { await svSaveProm; } catch (e) {} }
   if (!svSetting().enabled) return;
-  const s0 = svSetting();
-  const photosOn = !(window.__tsPlugins && window.__tsPlugins.photos === false);
-  const style = (!photosOn && s0.style === 'photo') ? 'flip' : s0.style;
+  const style = svStyleNow(svSetting());
   const request = ++svPreviewRequest;
   const revision = screenRevision;
   const phase = ui.status.screen_phase;
@@ -662,25 +758,45 @@ $('svPreviewBtn').addEventListener('click', async () => {
 /* ---- settings: auto screen-off (the client hints the system's screen blanker) ---- */
 const offEdit = {};   // a change on its way
 function offSetting() {
-  return Object.assign({ enabled: true, minutes: 5 }, ui.status.screen_off || {}, offEdit);
+  return Object.assign({ enabled: true, minutes: 5, scheduled:false, start:'23:00', end:'06:30', wake_at_end:true }, ui.status.screen_off || {}, offEdit);
 }
 let _lastOffSig = '';
+function idleTimingNote(sv, off) {
+  if (!off.enabled) return sv.enabled ?
+    (sv.style === 'black' ? '纯黑屏保仍有背光。若要关闭背光，请开启自动息屏。' :
+      '只显示屏保，不会自动息屏。') : '两项都已关闭，空闲时保留当前画面。';
+  if ([sv, off].some(s => s.enabled && s.scheduled && (!s.start || !s.end || s.start === s.end)))
+    return '请检查时段，开始和结束时间不能相同。';
+  if (!sv.enabled) {
+    if (!off.scheduled) return '空闲后直接息屏，轻触屏幕即可唤醒。';
+    return '到 ' + off.start + ' 时，若已空闲满 ' + off.minutes + ' 分钟，会立即息屏。' +
+      (off.wake_at_end ? '手动关屏不会定时亮起。' : '时段结束后保持息屏。');
+  }
+  // Local times are zero-padded HH:MM. Touching endpoints do not overlap.
+  const covers = (s, t) => s.start < s.end ? s.start <= t && t < s.end : s.start <= t || t < s.end;
+  if (sv.scheduled && off.scheduled && !covers(sv, off.start) && !covers(off, sv.start))
+    return '两个时段不重叠。空闲时间从最后一次操作算起，切换时段不重新计时。';
+  const when = sv.scheduled || off.scheduled ? '两个时段重叠时，' : '';
+  if (off.minutes <= sv.minutes) return when + '空闲满 ' + off.minutes + ' 分钟直接息屏，跳过屏保。';
+  return when + '从最后一次操作算起，满 ' + sv.minutes + ' 分钟显示屏保，满 ' + off.minutes + ' 分钟息屏。';
+}
 function renderScreenOff() {
   const s = offSetting();
   const sv = svSetting();
-  const svOn = !!sv.enabled;
-  const svBlack = svOn && sv.style === 'black';
-  const sig = `${s.enabled?1:0}|${s.minutes}|${svOn?1:0}|${svBlack?1:0}`;
+  const sig = JSON.stringify([s,sv]);
   if (sig === _lastOffSig) return;
   _lastOffSig = sig;
   $('offSwitch').setAttribute('aria-checked', String(s.enabled));
-  $('offMinutes').classList.toggle('off', !s.enabled);
-  for (const b of $('offMinutes').children) b.classList.toggle('on', Number(b.dataset.m) === s.minutes);
-  $('offNote').textContent = svBlack
-    ? '当前为纯黑屏保，进入屏保即同步熄屏（无亮光）'
-    : svOn
-      ? (s.enabled ? `进入屏保后再过 ${s.minutes} 分钟自动进一步压暗熄屏` : '屏保保持当前亮度，开启后可进一步压暗熄屏')
-      : (s.enabled ? `${s.minutes} 分钟没人碰、也没在对话就熄屏` : '屏幕一直亮着');
+  $('offMinutesRow').classList.toggle('off', !s.enabled);
+  for (const b of $('offMinutes').children) {
+    b.classList.toggle('on', Number(b.dataset.m) === s.minutes);
+    b.disabled = !s.enabled;
+  }
+  renderIdleWindow('off',s);
+  $('offWakeRow').hidden = !s.enabled || !s.scheduled;
+  $('offWake').setAttribute('aria-checked', String(s.wake_at_end));
+  $('offNote').textContent = s.enabled ? idlePeriod(s)+' · 空闲 '+s.minutes+' 分钟后息屏' : '已关闭，空闲时保持亮屏';
+  $('idleSummary').textContent = idleTimingNote(sv, s) + '音乐继续播放。';
 }
 let offSaveQueue = null, offSaveProm = null;
 function sendScreenOff(changes) {
@@ -697,6 +813,10 @@ function sendScreenOff(changes) {
           const r = await (await fetch('/api/screen-off', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                                             body: JSON.stringify(batch) })).json();
           if (r.ok === false) toast(r.error || '没保存上', 'error');
+          else if (r.screen_off) {
+            ui.status.screen_off = r.screen_off;
+            if (r.pending) toast('已保存，正在重试同步到屏幕');
+          }
         } catch (e) {
           toast('没保存上：客户端没有响应', 'error');
         }
@@ -709,6 +829,8 @@ function sendScreenOff(changes) {
   })();
   return offSaveProm;
 }
+bindIdleWindow('off', offSetting, sendScreenOff);
+$('offWake').addEventListener('click', () => sendScreenOff({wake_at_end: !offSetting().wake_at_end}));
 $('offSwitch').addEventListener('click', () => sendScreenOff({ enabled: !offSetting().enabled }));
 for (const b of $('offMinutes').children) b.addEventListener('click', () => sendScreenOff({ minutes: Number(b.dataset.m) }));
 
@@ -744,19 +866,21 @@ function slider(id, numId, get, send, onVal) {
     if (wait === 0 && !busy) fire();
     else timer = setTimeout(fire, wait || 50);
   }
-  bindSmartSlider(el, v => {
-    edit = v;
-    el.value = v;
-    render();
-    pump(v);
-  }, v => {
+  const commit = v => {
     clearTimeout(timer);
     queued = null;
     edit = v;
     el.value = v;
     render();
-    Promise.resolve(send(v)).then(() => { if (edit === v) edit = null; render(); });
-  });
+    return Promise.resolve(send(v)).then(r => { if (edit === v) edit = null; render(); return r; });
+  };
+  bindSmartSlider(el, v => {
+    edit = v;
+    el.value = v;
+    render();
+    pump(v);
+  }, commit);
+  render.set = commit;   // 旁边的快捷档位也走这里：没保存上，滑条会自己回到原来的位置
   return render;
 }
 async function postJson(path, body) {
@@ -782,12 +906,7 @@ const renderVol = slider('volRange', 'volNum', () => ui.status.volume,
 $('volPresets').addEventListener('click', async e => {
   const t = elTarget(e), b = t && t.closest && t.closest('button[data-vol]');
   if (!b) return;
-  const lv = Number(b.dataset.vol);
-  $('volRange').value = lv;
-  $('volNum').textContent = lv + '%';
-  setBarPos($('volRange'), lv);
-  syncVolPresets(lv);
-  const r = await postJson('/api/volume', { volume: lv });
+  const r = await renderVol.set(Number(b.dataset.vol));
   if (r && r.ok !== false) {
     try { window.dispatchEvent(new CustomEvent('ts-settings-save', { detail: 'ok' })); } catch (err) {}
   }
@@ -815,14 +934,30 @@ function renderRing() {
   const r = ui.alarms.ringing;
   if (!r) return;
   const items = r.items || [];
-  $('ringKind').textContent = [...new Set(items.map(v => v.type))].join('、') || '闹钟';
-  $('ringLabel').textContent = items.map(v => v.label).filter(Boolean).join('、');
+  // 吃药提醒：说清楚是谁的什么药，「吃过了」一下就停铃又打勾，不用再去翻页面
+  const isMed = v => String(v.label || '').startsWith('吃药提醒 · '), med = items.some(isMed);
+  $('ringKind').textContent = [...new Set(items.map(v => isMed(v) ? '吃药提醒' : v.type))].join('、') || '闹钟';
+  const names = items.map(v => isMed(v) ? v.label.slice(7) : v.label).filter(Boolean);
+  const len = names.join('').length, rows = med || names.length > 1 && len > 20;   // 几种药、几条长名字一起到点：一条一行，不会看串
+  $('ringLabel').textContent = (names.length > 8 ? [...names.slice(0, 7), `还有 ${names.length - 7} 条`] : names).join(rows ? '\n' : '、');
+  $('ringLabel').classList.toggle('many', rows && (names.length > 2 || len > 44));
+  $('ring').classList.toggle('full', rows && (names.length > 4 || len > 80));   // 横屏放不下时先收起铃铛，按钮永远留在屏幕里
   $('ringNote').textContent = (r.notes || []).join('；');
+  $('ringTaken').style.display = med ? '' : 'none';
+  $('ringStop').classList.toggle('sub', med);
+  $('ringSnooze').textContent = med || items.some(v => v.kind !== 'alarm') ? '10 分钟后再响' : '再睡 10 分钟';
+  $('ringHint').textContent = med ? '也可以说「你好小智，药吃过了」' : '也可以喊「你好小智」停下';
 }
 $('openChatSecBtn').addEventListener('click', () => showSection('chat'));
-$('openNetSecBtn').addEventListener('click', () => showSection('net'));
-$('openBackupHintBtn').addEventListener('click', () => showSection('net'));
+$('openNetSecBtn').addEventListener('click', showAdminAddr);
+$('openBackupHintBtn').addEventListener('click', showAdminAddr);
 $('ringStop').addEventListener('click', () => post('/api/alarms/stop'));
+$('ringTaken').addEventListener('click', () => {
+  const b = $('ringTaken');
+  if (b.disabled) return;
+  b.disabled = true;
+  postJson('/api/alarms/taken').then(r => { if (r.ok) toast(`已打勾：${(r.punched || []).join('、')}`); }).finally(() => { b.disabled = false; });
+});
 $('ringSnooze').addEventListener('click', () => {
   postJson('/api/alarms/snooze').then(r => { if (r.ok) toast('好的，10 分钟后再叫你'); });   // postJson shows the error
 });
@@ -883,10 +1018,27 @@ async function renderIp() {
   let ip = null;
   try { ip = (await (await fetch('/api/network')).json()).ip; } catch (e) { /* shown as not connected */ }
   const url = ip ? `http://${ip}:18091/admin/` : '';
+  $('admUrl').textContent = url;
+  $('admAddr').hidden = !url;
   if (ip && (!wifiDetail || !wifiDetail.ip) && $('netMetaIp') && !$('netCurMeta')?.hidden) {
     $('netMetaIp').textContent = ip;
   }
   try { window.dispatchEvent(new CustomEvent('ts-admin-url', { detail: url })); } catch (e) { /* no settings.js */ }
+}
+// 「看地址」：到「网络」页最下面的「网页后台」。上面的 Wi-Fi 列表还在一条条出来，跟着它往下走一小会儿，手一碰就停
+async function showAdminAddr() {
+  showSection('net');
+  const panel = $('settingsPanel'), until = Date.now() + 6000;
+  let touched = false;
+  const stop = () => { touched = true; };
+  panel.addEventListener('pointerdown', stop, { capture: true, once: true });
+  await renderIp();
+  if ($('admAddr').hidden) toast('现在没有联网，先在下面连上 Wi-Fi，就有地址了');
+  else while (!touched && setSection === 'net' && $('settings').classList.contains('on') && Date.now() < until) {
+    panel.scrollTop = panel.scrollHeight;
+    await new Promise(r => setTimeout(r, 150));
+  }
+  panel.removeEventListener('pointerdown', stop, { capture: true });
 }
 // section: 'display', 'alarm', ... opens there; true: from the top (the home dock, a page's header button)
 let setSection = 'display';
@@ -903,6 +1055,8 @@ function showSection(name) {
   if (!activeNav) return;
   if (name !== 'chat') cancelMicHold();
   setSection = name;
+  closeIdleEditor('sv');
+  closeIdleEditor('off');
   stopSheetScroll(true);
   blurSheetInput();
   for (const b of $('setNav').children) b.classList.toggle('on', b === activeNav);
@@ -920,7 +1074,7 @@ function showSection(name) {
     else if (Date.now() - wifiLastScanAt > 45000) wifiScan();
     else renderNets();
   }
-  if (name === 'chat') scrollDown(true);
+  if (name === 'chat') { refreshDays(); scrollDown(true); }
   try { window.dispatchEvent(new CustomEvent('ts-settings-section', { detail: name })); } catch (e) { /* no settings.js */ }
 }
 function openSettingsSheet(section) {
@@ -1125,6 +1279,7 @@ function closeWifi() {
   syncSheetOpenClass();
   renderWifiCard();
   renderIp();
+  renderNets();
   if (!wifi.nets.length || Date.now() - wifiLastScanAt > 25000) wifiScan();
 }
 function wifiPane(id) {
@@ -1141,10 +1296,7 @@ async function wifiPrimeCached() {
   try {
     const r = await fetch('/api/wifi?cmd=scan&rescan=0', { cache: 'no-store' });
     const j = await r.json().catch(() => null);
-    if (j && j.ok && Array.isArray(j.networks) && j.networks.length && !wifi.nets.length) {
-      wifi.nets = j.networks;
-      renderNets();
-    }
+    if (j && j.ok && Array.isArray(j.networks) && j.networks.length && !wifi.nets.length) wifi.nets = j.networks;
   } catch (e) {}
 }
 async function wifiScan() {
@@ -1153,12 +1305,10 @@ async function wifiScan() {
   $('wScan').classList.add('spin');
   $('netWifiScanBtn').disabled = true;
   $('netWifiScanBtn').textContent = '搜索中…';
-  if (!wifi.nets.length) {
-    $('wNets').innerHTML = '<div class="w-empty">正在搜索附近的 Wi-Fi…</div>';
-    $('netWifiList').innerHTML = '<div class="w-empty">正在搜索附近的 Wi-Fi…</div>';
-  }
+  renderNets();
   try {
     const r = await shellCall('scan');
+    wifiScanBusy = false;
     if (r.ok) wifiLastScanAt = Date.now();
     wifi.nets = r.ok ? r.networks : [];
     renderNets(r.ok ? '' : '搜索失败，点刷新再试');
@@ -1176,11 +1326,14 @@ function bars(signal) {
 }
 const LOCK = '<svg class="w-lock" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>';
 function renderNets(error) {
-  $('netWifiCount').textContent = error ? '搜索失败' : !wifi.nets.length ? '暂未发现可用网络' : `附近共 ${wifi.nets.length} 个可用网络`;
+  // 搜完之前手上只有正连着的那一个，别当成搜到的总数
+  $('netWifiCount').textContent = error ? '搜索失败' : wifiScanBusy ? '正在搜索附近的网络…'
+    : !wifi.nets.length ? '暂未发现可用网络' : `附近共 ${wifi.nets.length} 个可用网络`;
   const html = (error || !wifi.nets.length)
-    ? `<div class="w-empty">${esc(error || '附近没有搜到 Wi-Fi，可点「手动添加」输入名称和密码')}</div>`
+    ? `<div class="w-empty">${esc(error || (wifiScanBusy ? '正在搜索附近的 Wi-Fi…' : '附近没有搜到 Wi-Fi，可点「手动添加」输入名称和密码'))}</div>`
     : wifi.nets.map((n, i) =>
         `<button type="button" class="w-net${n.active ? ' cur' : ''}" data-i="${i}">${bars(n.signal)}<span class="name">${esc(n.ssid)}</span>` +
+        (n.band ? `<span class="band">${esc(n.band)}</span>` : '') +
         (n.active ? '<span class="meta">已连接</span>' : n.saved ? '<span class="meta saved">已保存</span>' : '<span class="meta saved">选我连接</span>') +
         (n.secure ? LOCK : '') + '</button>').join('');
   $('wNets').innerHTML = html;
@@ -1306,6 +1459,7 @@ async function wifiConnect() {
       return Object.assign({}, n, { active: n.ssid === targetSsid, saved: n.ssid === targetSsid ? true : n.saved });
     });
     if (!found) wifi.nets.unshift({ ssid: targetSsid, signal: 80, secure: t.secure, active: true, saved: true });
+    renderNets();   // 列表按序号点选，也写着哪个「已连接」：数据变了就要马上重画
     renderWifiCard();
     renderIp();
     clearWifiPaneTimer();
@@ -1318,11 +1472,11 @@ async function wifiConnect() {
     }, 1500);
     return;
   }
-  // whatever went wrong (the shell already went back to the previous network), let the user type a password next
+  // whatever went wrong, let the user type a password next (`back`: the client is rejoining the previous network by itself)
   if (t.secure) t.mode = 'type';
   if (r.reason === 'password') wifi.pw = '';
-  wifiMsg(usingSaved && r.reason === 'password' ? '保存的密码已失效，请重新输入'
-    : WIFI_REASONS[r.reason] || ('连接失败' + (r.detail ? '：' + r.detail : '')) + '，已连回原来的网络', 'bad');
+  wifiMsg((usingSaved && r.reason === 'password' ? '保存的密码已失效，请重新输入'
+    : WIFI_REASONS[r.reason] || ('连接失败' + (r.detail ? '：' + r.detail : ''))) + (r.back ? '。正在连回原来的网络' : ''), 'bad');
   renderJoin();
   wifiFocus();
 }
@@ -1362,6 +1516,7 @@ async function wifiForget() {
   wifiMsg(`已忘记 ${ssid}，下次连接需要重新输入密码`, 'ok');
   renderJoin();
   wifi.nets = wifi.nets.map(n => n.ssid === ssid ? Object.assign({}, n, { saved: false, active: false }) : n);
+  renderNets();
   renderWifiCard();
   renderIp();
   clearWifiPaneTimer();
@@ -1988,6 +2143,7 @@ function renderAirplay() {
   const devName = ap.name || 'ThinkSmart';
   if (!ap.available) noteEl.textContent = '未检测到投屏组件（uxplay）';
   else if (!on) noteEl.textContent = '已关闭 · 打开后苹果设备可无线投屏画面或隔空播放音频';
+  else if (ap.running === false) noteEl.textContent = '已开启 · 投屏服务正在启动…';
   else if (ap.mirroring) noteEl.textContent = `正在投屏画面 · 设备名「${devName}」`;
   else if (ap.streaming) noteEl.textContent = `正在隔空播放音频 · 设备名「${devName}」`;
   else noteEl.textContent = `已开启 · iPhone / iPad 控制中心点「屏幕镜像」选「${devName}」即可连接`;
@@ -2037,6 +2193,7 @@ function renderPower() {
   $('powerBtn').classList.toggle('armed', Date.now() - powerArmed < 5000);
 }
 $('powerBtn').addEventListener('click', async () => {
+  if (window.__tsOtaBusy) return toast('正在装更新，等它装完再关机', 'error');
   if (Date.now() - powerArmed > 5000) {
     powerArmed = Date.now();
     renderPower();
@@ -2171,8 +2328,13 @@ const dayKey = t => { const d = new Date(t * 1000); return `${d.getFullYear()}-$
 function dayEl(t) {
   const el = document.createElement('div');
   el.className = 'day';
+  el.dataset.t = t;
   el.textContent = dayText(t);
   return el;
+}
+// 这一页一开就是好几天：昨天写上的「今天」要改成「昨天」。新的一天有话时、打开「对话」时重写一遍
+function refreshDays() {
+  for (const el of $('messages').querySelectorAll('.day')) el.textContent = dayText(+el.dataset.t);
 }
 
 let liveMsgEl = null;
@@ -2213,7 +2375,7 @@ function upsertMessage(m) {
     }
   } else {
     const last = ui.thread.messages[ui.thread.messages.length - 1];
-    if (m.time && (!last || !last.time || dayKey(last.time) !== dayKey(m.time))) box.insertBefore(dayEl(m.time), $('pending'));
+    if (m.time && (!last || !last.time || dayKey(last.time) !== dayKey(m.time))) { refreshDays(); box.insertBefore(dayEl(m.time), $('pending')); }
     ui.thread.messages.push(m);
     const end = chatOn() && (box.scrollHeight - box.scrollTop - box.clientHeight < 260);
     box.insertBefore(msgEl(m), $('pending'));
@@ -2286,14 +2448,7 @@ function renderPending() {
 }
 
 /* ---- overlays ---- */
-let toastTimer = null;
-function toast(text, kind) {
-  const t = $('toast');
-  t.textContent = text;
-  t.className = 'toast on' + (kind === 'error' ? ' error' : '');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.className = 'toast' + (kind === 'error' ? ' error' : ''); }, kind === 'error' ? 4500 : 2500);
-}
+function toast(text, kind) { tsBubble(text, { kind }); }      // kind：'error'、'info'，不写就按文字认
 
 let hudTimer = null;
 function showVolume(v) {
@@ -2327,6 +2482,9 @@ function restoreBotTools(msgs) {
   }
 }
 const handlers = {
+  muse_card() {
+    window.dispatchEvent(new CustomEvent('ts-muse-card'));
+  },
   snapshot(s) {
     if (ui.build && s.build && s.build !== ui.build) return location.reload();   // client restarted (deployed)
     ui.build = s.build;
@@ -2451,6 +2609,32 @@ const handlers = {
     }
     if (brightEdit === null) renderBright();
   },
+  remote_input({key, token}) {
+    const home = document.querySelector('#tsHomeLayer iframe')?.contentWindow;
+    if (!home || document.hidden) return;
+    // A per-press reply port keeps unsent speech out of the shared event stream.
+    const {port1, port2} = new MessageChannel();
+    const timeout = setTimeout(() => port1.close(), 1250);
+    port1.onmessage = async ({data:mode}) => {
+      clearTimeout(timeout);
+      port1.onmessage = null;
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), key === 'voice' ? 51000 : 1800);
+      let result = {ok:false, error:'录入中断，请重试'};
+      try {
+        const r = await fetch('/api/remote-input', {
+          method:'POST', headers:{'Content-Type':'application/json', 'X-Remote-Input':'1'},
+          body:JSON.stringify({token, mode}), signal:ctl.signal, cache:'no-store'
+        });
+        if (r.ok) result = await r.json();
+      } catch (_) {} finally {
+        clearTimeout(timer);
+        port1.postMessage(result);
+        port1.close();
+      }
+    };
+    home.postMessage({ts:'home', remoteInput:key}, 'http://127.0.0.1:8095', [port2]);
+  },
   navigate(n) {
     if (!n || !n.page || document.body.classList.contains('ringing')) return;
     if (typeof window.__tsNavigate === 'function') {
@@ -2544,6 +2728,11 @@ function applySettingsPluginVisibility(flags) {
   }
   const svPhotoBtn = $('svStyleSeg')?.querySelector('button[data-sv-style="photo"]');
   if (svPhotoBtn) svPhotoBtn.hidden = f.photos === false;
+  const svMuseBtn = $('svStyleSeg')?.querySelector('button[data-sv-style="muse"]');
+  if (svMuseBtn) svMuseBtn.hidden = f.muse === false;
+  const svMarketBtn = $('svStyleSeg')?.querySelector('button[data-sv-style="market"]');
+  if (svMarketBtn) svMarketBtn.hidden = !f.market;
+  svStyleGrid();
   _lastSvSig = '';
   if (typeof renderScreensaver === 'function') renderScreensaver();
   if ($('settings')?.classList.contains('on')) {

@@ -120,7 +120,8 @@ async def startToChat(conn: "ConnectionHandler", text, gen=None, route=None):
     if effective_route == "muse":
         from core.agent import muse_bridge
 
-        conn._wake_route = "default"
+        if not getattr(conn, "_client_listening", False):
+            conn._wake_route = "default"
         conn.client_abort = False
         prev_task = getattr(conn, "_muse_task", None)
         if prev_task is not None and not prev_task.done():
@@ -223,7 +224,7 @@ async def no_voice_close_connect(conn: "ConnectionHandler", have_voice):
                 return
             prompt = end_prompt.get("prompt")
             if not prompt:
-                prompt = "请你以```时间过得真快```未来头，用富有感情、依依不舍的话来结束这场对话吧。！"
+                prompt = "请你以```时间过得真快```来开头，用富有感情、依依不舍的话来结束这场对话吧。！"
             conn._wake_route = "default"
             await startToChat(conn, prompt)
 

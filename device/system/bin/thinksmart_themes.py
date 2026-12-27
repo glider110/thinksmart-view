@@ -1,26 +1,31 @@
-"""Extensible Home Theme Store catalog & per-theme dock ordering helpers for ThinkSmart View.
+"""Extensible Home Theme Store catalog & unified dock ordering helpers for ThinkSmart View.
 
 Shared single source of truth between thinksmart-home (port 8090/8095) and thinksmart-admin (:8097).
-Theme selections and per-theme customizations are persisted inside `/var/lib/thinksmart-home/config.json`
+Theme selections and customizations are persisted inside `/var/lib/thinksmart-home/config.json`
 so existing whole-system backup/restore and live mtime-based state sync work automatically with zero
 new files or services.
 
 To add a new theme in the future, append its descriptor (with its own `dock_slots` and `capabilities`)
 to `HOME_THEMES_CATALOG` and implement its layout on the homepage.
 
-2026-12-17 Claude r86: every theme with `dock_order` also keeps `dock_hidden` — the dock buttons the user switched
-off in the theme store (saved per theme like the order, only written when not empty). They vanish from the
-screen's dock and take no room; at least one button always stays.
+2026-12-25: Unified single dock scheme across all themes — `dock_order` and `dock_hidden` are shared
+globally across every dock-capable theme (stored at top-level and mirrored into `themes[tid]` for
+backward compatibility), so switching themes always preserves the user's arranged dock. In addition,
+when newly added dock slots are merged into a saved order that already ends with `'settings'`, they
+are inserted right before `'settings'` so `'settings'` stays at the rightmost position by default.
 """
 from __future__ import annotations
 
+import json
+import os
+import stat
+import time
 from typing import Any
 
 DEFAULT_THEME_ID = 'classic'
-DEFAULT_OFF_PLUGINS = frozenset({'muse'})
+DEFAULT_OFF_PLUGINS = frozenset({'muse', 'market'})
 
-# 2026-12-17 Claude r84: the dock buttons are the same in every theme (画报 shows the dock after a tap), so the
-# themes share one tuple; each theme still keeps its own saved order.
+# All themes share one dock button list and one unified user order/hidden scheme.
 _SHARED_DOCK_SLOTS: tuple[dict[str, Any], ...] = (
     {'id': 'xiaozhi', 'title': '小智', 'color': '#7c8cff', 'desc': '语音助手对话入口', 'plugin_dep': None},
     {'id': 'muse', 'title': 'Muse', 'color': '#1677ff', 'desc': 'Muse 云电脑与实时语音通话', 'plugin_dep': 'muse'},
@@ -30,6 +35,7 @@ _SHARED_DOCK_SLOTS: tuple[dict[str, Any], ...] = (
     {'id': 'tools', 'title': '工具箱', 'color': '#22c3d6', 'desc': '计算器 / 词典 / 课程表 / 汇率 / 世界时钟', 'plugin_dep': ('calc', 'dict', 'schedule', 'fx', 'worldclock')},
     {'id': 'messages', 'title': '闹钟留言', 'color': '#f5c04a', 'desc': '闹钟 / 家庭留言 / 吃药提醒', 'plugin_dep': None},
     {'id': 'server', 'title': '服务器', 'color': '#5ab8ff', 'desc': '哪吒探针服务器监控', 'plugin_dep': 'monitor'},
+    {'id': 'market', 'title': '行情', 'color': '#22ada3', 'desc': '自选价格和走势', 'plugin_dep': 'market'},
     {'id': 'tutor', 'title': 'AI讲题', 'color': '#a78bfa', 'desc': '拍照识题分步讲解', 'plugin_dep': 'tutor'},
     {'id': 'settings', 'title': '设置', 'color': '#a3aec2', 'desc': '亮度、主题、网络与音量', 'plugin_dep': None},
 )
@@ -54,7 +60,7 @@ HOME_THEMES_CATALOG: tuple[dict[str, Any], ...] = (
         'name': '画报',
         'en_name': 'Gallery',
         'version': '1.0',
-        'badge': '新主题',
+        'badge': '',
         'summary': '平时照片铺满屏幕，只留远处也看得清的大字时间、天气和「接下来」；点一下浮出日历、音乐、留言和底栏，8 秒没碰又收起。没有照片时换成跟着天气和早晚变化的「天气画报」，夜里 0:00–6:30 只剩一个暗暖色时钟。',
         'tags': ('照片铺满', '点一下展开', '天气画报', '夜里暗钟', '横竖屏自适应'),
         'preview_style': 'gallery',
@@ -74,7 +80,7 @@ HOME_THEMES_CATALOG: tuple[dict[str, Any], ...] = (
         'name': '小伙伴',
         'en_name': 'Buddy',
         'version': '1.0',
-        'badge': '新主题',
+        'badge': '',
         'summary': '黑底中间住着会动的小球「球球」（和 ESP32 小智屏幕上那个一样）：平时东张西望、眨眨眼；叫小智时睁大眼睛听，想问题时头顶转一圈光环，回答时嘴巴跟着声音一张一合，说到好笑的会笑、被夸会冒爱心；放歌跟着摇，夜里 0:00–6:30 犯困。戳它会眨眼，连戳会害羞。左上角一直有时间和天气，点空白处浮出经典桌面，8 秒没碰又回到球球。',
         'tags': ('会动的球球', '跟着说话变表情', '戳一戳', '点一下展开', '横竖屏自适应'),
         'preview_style': 'buddy',
@@ -83,9 +89,64 @@ HOME_THEMES_CATALOG: tuple[dict[str, Any], ...] = (
         },
         'dock_slots': _SHARED_DOCK_SLOTS,
     },
+    {
+        'id': 'spectrum',
+        'name': '光谱',
+        'en_name': 'Spectrum',
+        'version': '1.0',
+        'badge': '',
+        'summary': '让桌面音响的光环跟着音乐起伏。点光环沉浸听歌，点歌名看逐句歌词，点时间变成桌钟。右上角打开全部应用。',
+        'tags': ('实时频谱', '六套光色', '全屏歌词', '沉浸桌钟', '横竖屏自适应'),
+        'preview_style': 'spectrum',
+        'capabilities': {'dock_order': True},
+        'dock_slots': tuple(dict(s, plugin_dep='qqmusic') if s['id'] == 'music' else s
+                            for s in _SHARED_DOCK_SLOTS),
+        'app_extras': ('weather', 'calendar'),
+    },
+    {
+        # 2026-12-23 Claude r116: 第五套主题。换的是整台大屏的样子：主页（home/web/vista.js + vista.css）和每个页面自己的一段样式
+        'id': 'vista',
+        'name': '窗景',
+        'en_name': 'Vista',
+        'version': '1.0',
+        'badge': '新主题',
+        'summary': '一张安静的风景照铺满屏幕，时间和天气直接写在上面，其余内容放在磨砂玻璃上。照片跟着天气和早晚换，天气、日历、音乐、讲题、设置这些页面也一起换上。',
+        'tags': ('全部页面', '跟着天气换景', '磨砂玻璃', '深浅色双模式', '横竖屏自适应'),
+        'preview_style': 'vista',
+        'capabilities': {'dock_order': True},
+        'dock_slots': _SHARED_DOCK_SLOTS,
+    },
 )
 
 _THEME_MAP: dict[str, dict[str, Any]] = {t['id']: t for t in HOME_THEMES_CATALOG}
+
+
+_look_cache: tuple[float, str] = (0.0, '')
+
+
+def page_look() -> str:
+    """The theme that restyles whole pages ('spectrum', 'vista') or ''. For standalone pages, which do not
+    receive the kiosk theme broadcast. One small file read, kept for 1.5 s."""
+    global _look_cache
+    now = time.monotonic()
+    if now < _look_cache[0]:
+        return _look_cache[1]
+    look = ''
+    try:
+        fd = os.open('/var/lib/thinksmart-home/config.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as cfg:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raw = json.loads(cfg.read(1024 * 1024))
+                look = raw.get('active_theme') if isinstance(raw, dict) else ''
+    except (OSError, ValueError, RecursionError):
+        pass
+    look = look if look in ('spectrum', 'vista') else ''
+    _look_cache = now + 1.5, look
+    return look
+
+
+def spectrum_active() -> bool:
+    return page_look() == 'spectrum'
 
 
 def list_theme_ids() -> tuple[str, ...]:
@@ -120,12 +181,22 @@ def normalize_backdrop(theme_id: object, raw: object) -> str | None:
     return cand if cand in ids else ids[0]
 
 
+def _dock_theme_ids() -> tuple[str, ...]:
+    """Return all theme IDs that participate in the unified bottom dock scheme."""
+    return tuple(
+        t['id'] for t in HOME_THEMES_CATALOG
+        if (t.get('capabilities') or {}).get('dock_order')
+    )
+
+
 def normalize_dock_order(theme_id: str, raw_order: object) -> list[str]:
     """Return a clean, deduplicated dock button order strictly matching `theme_id`'s valid slots.
 
     Any unknown or duplicate IDs are discarded; any valid slots omitted from `raw_order` (e.g. newly
-    added features after an OTA update) are appended in the theme's default order so no button can
-    ever disappear.
+    added features after an OTA update) are filled in the theme's default order so no button can
+    ever disappear. When `raw_order` already places `'settings'` at the rightmost position (matching
+    the default layout), missing slots are inserted right before `'settings'` so `'settings'` stays
+    at the rightmost end automatically.
     """
     defaults = default_dock_order(theme_id)
     valid_set = set(defaults)
@@ -139,10 +210,20 @@ def normalize_dock_order(theme_id: str, raw_order: object) -> list[str]:
             if sid in valid_set and sid not in seen:
                 out.append(sid)
                 seen.add(sid)
-    for sid in defaults:
-        if sid not in seen:
-            out.append(sid)
-            seen.add(sid)
+    missing = [sid for sid in defaults if sid not in seen]
+    if missing:
+        if (
+            out
+            and defaults
+            and out[0] == defaults[0]
+            and out[-1] == defaults[-1]
+            and out == [sid for sid in defaults if sid in seen]
+        ):
+            return list(defaults)
+        if out and defaults and out[-1] == 'settings' and defaults[-1] == 'settings':
+            out = out[:-1] + missing + ['settings']
+        else:
+            out.extend(missing)
     return out
 
 
@@ -176,38 +257,69 @@ def slot_visible_for_plugins(slot: dict[str, Any], plugin_flags: dict[str, Any] 
 
 
 def extract_theme_store_state(raw_home_cfg: object) -> dict[str, Any]:
-    """Extract normalized `{active_theme, themes}` from raw `/var/lib/thinksmart-home/config.json`."""
+    """Extract normalized `{active_theme, dock_order, dock_hidden, themes}` from raw `/var/lib/thinksmart-home/config.json`.
+
+    All dock-capable themes share a single unified `dock_order` and `dock_hidden` scheme.
+    When reading legacy per-theme configs that lack top-level `dock_order`/`dock_hidden`,
+    the currently active theme's arrangement is promoted as the unified dock so upgrading
+    never disrupts what is currently displayed on screen.
+    """
     raw = raw_home_cfg if isinstance(raw_home_cfg, dict) else {}
     raw_active = raw.get('active_theme')
     active_id = raw_active.strip() if isinstance(raw_active, str) and raw_active.strip() in _THEME_MAP else DEFAULT_THEME_ID
     raw_themes = raw.get('themes') if isinstance(raw.get('themes'), dict) else {}
-    # Backward compatibility if legacy top-level dock_order ever existed
-    legacy_dock = raw.get('dock_order') if isinstance(raw.get('dock_order'), list) else None
+
+    # 1. Resolve canonical shared dock_order
+    raw_shared_order: object = raw.get('dock_order') if isinstance(raw.get('dock_order'), list) else None
+    if raw_shared_order is None:
+        active_raw = raw_themes.get(active_id)
+        if isinstance(active_raw, dict) and isinstance(active_raw.get('dock_order'), list):
+            raw_shared_order = active_raw.get('dock_order')
+    if raw_shared_order is None:
+        for tdef in HOME_THEMES_CATALOG:
+            t_raw = raw_themes.get(tdef['id'])
+            if isinstance(t_raw, dict) and isinstance(t_raw.get('dock_order'), list):
+                raw_shared_order = t_raw.get('dock_order')
+                break
+    shared_order = normalize_dock_order(DEFAULT_THEME_ID, raw_shared_order)
+
+    # 2. Resolve canonical shared dock_hidden
+    # 2026-12-26 Claude: only together with a shared dock_order. After a rollback the old release drops the shared
+    # dock_order when the dock is changed but does not know the shared dock_hidden: that leftover must not win later.
+    if isinstance(raw.get('dock_order'), list) and isinstance(raw.get('dock_hidden'), (list, tuple)):
+        raw_shared_hidden: object = raw.get('dock_hidden')
+    else:
+        active_raw = raw_themes.get(active_id)
+        if isinstance(active_raw, dict) and isinstance(active_raw.get('dock_hidden'), (list, tuple)):
+            raw_shared_hidden = active_raw.get('dock_hidden')
+        else:
+            raw_shared_hidden = None
+    shared_hidden = normalize_dock_hidden(DEFAULT_THEME_ID, raw_shared_hidden)
 
     themes_out: dict[str, dict[str, Any]] = {}
-    # Preserve unknown/future theme dicts verbatim so downgrades or Theme #2/#3 configs are never lost
+    # Preserve unknown/future theme dicts verbatim so downgrades or custom theme configs are never lost
     for raw_tid, raw_val in raw_themes.items():
         if isinstance(raw_tid, str) and raw_tid not in _THEME_MAP and isinstance(raw_val, dict):
             themes_out[raw_tid] = dict(raw_val)
     for tdef in HOME_THEMES_CATALOG:
         tid = tdef['id']
         t_raw = raw_themes.get(tid) if isinstance(raw_themes.get(tid), dict) else {}
-        cand_order = t_raw.get('dock_order')
-        if cand_order is None and tid == DEFAULT_THEME_ID and legacy_dock is not None:
-            cand_order = legacy_dock
         merged_t = dict(t_raw)
-        merged_t['dock_order'] = normalize_dock_order(tid, cand_order)
-        hid = normalize_dock_hidden(tid, t_raw.get('dock_hidden'))
-        if hid:
-            merged_t['dock_hidden'] = hid
-        else:
-            merged_t.pop('dock_hidden', None)
+        if (tdef.get('capabilities') or {}).get('dock_order'):
+            merged_t['dock_order'] = normalize_dock_order(tid, shared_order)
+            hid = normalize_dock_hidden(tid, shared_hidden)
+            if hid:
+                merged_t['dock_hidden'] = hid
+            else:
+                merged_t.pop('dock_hidden', None)
         bd = normalize_backdrop(tid, t_raw.get('backdrop'))
         if bd is not None:
             merged_t['backdrop'] = bd
         themes_out[tid] = merged_t
     return {
         'active_theme': active_id,
+        'dock_order': list(shared_order),
+        'dock_hidden': list(shared_hidden),
         'themes': themes_out,
     }
 
@@ -272,6 +384,8 @@ def build_admin_themes_response(
             'is_default_order': cur_order == defaults,
             'dock_hidden': cur_hidden,
             'dock_slots': ordered_slots,
+            **({'app_extras': [pid for pid in tdef['app_extras'] if _plugin_on(plugin_flags, pid)]}
+               if 'app_extras' in tdef else {}),
             **({
                 'backdrop': normalize_backdrop(tid, st['themes'][tid].get('backdrop')),
                 'backdrops': [{'id': str(b['id']), 'title': str(b['title']), 'desc': str(b.get('desc') or '')} for b in tdef_bd],
@@ -280,6 +394,8 @@ def build_admin_themes_response(
     return {
         'ok': True,
         'active_theme': active_id,
+        'dock_order': list(st['dock_order']),
+        'dock_hidden': list(st['dock_hidden']),
         'themes': items,
     }
 
@@ -288,10 +404,10 @@ def apply_theme_update(
     raw_home_cfg: object,
     patch: object,
 ) -> tuple[dict[str, Any] | None, str | None, str]:
-    """Validate and apply a theme switch and/or per-theme dock_order update onto home config dict.
+    """Validate and apply a theme switch, unified dock update, and/or backdrop update onto home config dict.
 
     Returns `(updated_cfg, error_message, success_message)`.
-    Never discards existing keys (`city`, `extra_cities`, `city_ids`, or other themes' settings).
+    Never discards existing keys (`city`, `extra_cities`, `city_ids`, or per-theme settings like `backdrop`).
     """
     if not isinstance(patch, dict) or not patch:
         return None, '缺少有效的主题设置内容', ''
@@ -304,7 +420,19 @@ def apply_theme_update(
     cfg = dict(raw_home_cfg) if isinstance(raw_home_cfg, dict) else {}
     cur_store = extract_theme_store_state(cfg)
     active_id = cur_store['active_theme']
+    shared_order = list(cur_store['dock_order'])
+    shared_hidden = list(cur_store['dock_hidden'])
     themes_map = {tid: dict(val) for tid, val in cur_store['themes'].items()}
+    dock_tids = _dock_theme_ids()
+
+    def _sync_shared_dock(order: list[str], hidden: list[str]) -> None:
+        for dtid in dock_tids:
+            themes_map[dtid]['dock_order'] = normalize_dock_order(dtid, order)
+            dh = normalize_dock_hidden(dtid, hidden)
+            if dh:
+                themes_map[dtid]['dock_hidden'] = dh
+            else:
+                themes_map[dtid].pop('dock_hidden', None)
 
     msgs: list[str] = []
 
@@ -330,10 +458,12 @@ def apply_theme_update(
         tdef = _THEME_MAP[target_tid]
         if not (tdef.get('capabilities') or {}).get('dock_order'):
             return None, f'主题「{tdef["name"]}」不支持底栏按钮排序', ''
-        themes_map[target_tid]['dock_order'] = default_dock_order(target_tid)
-        # 2026-12-17 Claude r86: 恢复默认 = 默认顺序 + 按钮全部显示
-        had_hidden = bool(themes_map[target_tid].pop('dock_hidden', None))
-        msgs.append(f'已恢复「{tdef["name"]}」默认按钮顺序' + ('，隐藏的按钮也都放回来了' if had_hidden else ''))
+        # 恢复默认 = 默认顺序（设置位于最右边）+ 全部显示，所有主题同步生效
+        had_hidden = bool(shared_hidden)
+        shared_order = default_dock_order(DEFAULT_THEME_ID)
+        shared_hidden = []
+        _sync_shared_dock(shared_order, shared_hidden)
+        msgs.append('已恢复默认底栏顺序（所有主题共用）' + ('，隐藏的按钮也都放回来了' if had_hidden else '') + '，大屏即将自动刷新')
     elif 'dock_order' in patch:
         tdef = _THEME_MAP[target_tid]
         if not (tdef.get('capabilities') or {}).get('dock_order'):
@@ -345,13 +475,12 @@ def apply_theme_update(
         bad_ids = [x.strip() for x in raw_ord if x.strip() not in valid_ids]
         if bad_ids:
             return None, f'包含该主题不支持的功能按钮：{", ".join(bad_ids[:5])}', ''
-        themes_map[target_tid]['dock_order'] = normalize_dock_order(target_tid, raw_ord)
-        # 2026-12-17 Claude r84: 有两套主题以后，改的不一定是大屏正在用的那套
+        shared_order = normalize_dock_order(target_tid, raw_ord)
+        _sync_shared_dock(shared_order, shared_hidden)
         if 'dock_hidden' not in patch:
-            msgs.append(f'已保存「{tdef["name"]}」功能按钮顺序，' + ('大屏即将自动刷新' if target_tid == active_id else '换上这个主题后生效'))
+            msgs.append('已保存底栏顺序（所有主题共用），大屏即将自动刷新')
 
     if 'dock_hidden' in patch:
-        # 2026-12-17 Claude r86: 主题商店里每个底栏按钮的显示开关（关掉的按钮在大屏上不显示、不占位置）
         tdef = _THEME_MAP[target_tid]
         if not (tdef.get('capabilities') or {}).get('dock_order'):
             return None, f'主题「{tdef["name"]}」不支持调整底栏按钮', ''
@@ -366,12 +495,9 @@ def apply_theme_update(
         hid = [sid for sid in valid_ids if sid in want]
         if len(hid) >= len(valid_ids):
             return None, '底栏至少要留一个按钮', ''
-        if hid:
-            themes_map[target_tid]['dock_hidden'] = hid
-        else:
-            themes_map[target_tid].pop('dock_hidden', None)
-        msgs.append(f'已保存「{tdef["name"]}」的底栏' + (f'（{len(hid)} 个按钮不显示）' if hid else '（按钮全部显示）') + '，'
-                    + ('大屏即将自动刷新' if target_tid == active_id else '换上这个主题后生效'))
+        shared_hidden = hid
+        _sync_shared_dock(shared_order, shared_hidden)
+        msgs.append('已保存底栏设置（所有主题共用，' + (f'{len(hid)} 个按钮不显示' if hid else '按钮全部显示') + '），大屏即将自动刷新')
 
     if 'backdrop' in patch:
         tdef = _THEME_MAP[target_tid]
@@ -389,6 +515,10 @@ def apply_theme_update(
         return None, '没有检测到可保存的主题变更', ''
 
     cfg['active_theme'] = active_id
+    cfg['dock_order'] = list(shared_order)
+    if shared_hidden:
+        cfg['dock_hidden'] = list(shared_hidden)
+    else:
+        cfg.pop('dock_hidden', None)
     cfg['themes'] = themes_map
-    cfg.pop('dock_order', None)
     return cfg, None, '；'.join(msgs)

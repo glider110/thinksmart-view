@@ -149,47 +149,57 @@
     return dataLoading;
   }
 
-  async function ensureVocab() {
-    if (stTool.vocabLoaded) return;
-    stTool.vocabLoaded = true;
-    try {
-      const r = await apiGetCached('/api/home/vocab');
-      if (r && Array.isArray(r.items)) stTool.vocab = r.items.slice();
-    } catch (e) { stTool.vocabLoaded = false; }
+  let vocabLoading = null, vocabToggleBusy = false;
+  async function ensureVocab(recheck = false) {
+    if (stTool.vocabLoaded && !recheck) return;
+    if (!vocabLoading) {
+      vocabLoading = apiGetCached('/api/home/vocab')
+        .then(r => {
+          if (r && Array.isArray(r.items)) {
+            stTool.vocab = r.items.slice();
+            stTool.vocabLoaded = true;
+          }
+          vocabLoading = null;
+        })
+        .catch(() => { vocabLoading = null; });
+    }
+    return vocabLoading;
+  }
+
+  // 2026-12-23 Claude r108：课表连同放假、调休的日子一起收下。跟正显示的一样就回 false，不用重画：
+  // 自己改一格也会让版本号加一，过几秒再拉一次，重画会把正在打的自定义课名冲掉
+  let schedDrawnDay = '', schedWriting = null, schedReadSeq = 0, clearTimer = 0;
+  const schedDrafts = new Map();
+  function disarmClear() {
+    clearTimeout(clearTimer);
+    stTool.scClrArm = false;
+    const button = $('scClearGrid');
+    if (button) { button.classList.remove('arm'); button.textContent = '清空整张课表'; }
+  }
+  function takeSchedules(j) {
+    if (!j || !Array.isArray(j.kids)) return false;
+    const next = { version: j.version || 2, kids: JSON.parse(JSON.stringify(j.kids)), off: Object.assign({}, j.off), work: Array.isArray(j.work) ? j.work.slice() : [] };
+    const same = JSON.stringify(stTool.schedData) === JSON.stringify(next) && schedDrawnDay === new Date().toDateString();
+    stTool.schedData = next;
+    window.__tsSchedKids = next.kids.map(k => k.name).filter(Boolean);
+    return !same;
   }
 
   async function ensureSchedules(force = false) {
-    if (stTool.schedData && !force) {
-      if (!schedLoading) {
-        schedLoading = apiGetCached('/api/home/schedules')
-          .then(j => {
-            if (j && Array.isArray(j.kids)) {
-              stTool.schedData = { version: j.version || 2, kids: JSON.parse(JSON.stringify(j.kids)) };
-              window.__tsSchedKids = j.kids.map(k => k.name).filter(Boolean);
-              if (tlOpen() && $('toolPage') && $('toolPage').dataset.tool === 'sched' && typeof renderSchedPane === 'function') {
-                renderSchedPane({ keep: true });
-              }
-            }
-            schedLoading = null;
-            return stTool.schedData;
-          })
-          .catch(() => { schedLoading = null; return stTool.schedData; });
-      }
-      return stTool.schedData;
-    }
+    if (schedWriting) return stTool.schedData;
+    const background = !!stTool.schedData && !force;
     if (!schedLoading || force) {
-      schedLoading = apiGetCached('/api/home/schedules')
-        .then(j => {
-          if (j && Array.isArray(j.kids)) {
-            stTool.schedData = { version: j.version || 2, kids: JSON.parse(JSON.stringify(j.kids)) };
-            window.__tsSchedKids = j.kids.map(k => k.name).filter(Boolean);
-          }
-          schedLoading = null;
-          return stTool.schedData;
-        })
-        .catch(() => { schedLoading = null; return stTool.schedData || null; });
+      const read = ++schedReadSeq;
+      schedLoading = apiGetCached('/api/home/schedules').then(j => {
+        if (read === schedReadSeq && takeSchedules(j) && background && tlOpen() && $('toolPage').dataset.tool === 'sched') {
+          renderSchedPane({ keep: true });
+        }
+        return stTool.schedData;
+      }).catch(() => stTool.schedData || null).finally(() => {
+        if (read === schedReadSeq) schedLoading = null;
+      });
     }
-    return schedLoading;
+    return background ? stTool.schedData : schedLoading;
   }
 
   function loadHist() {
@@ -421,6 +431,7 @@
     const seq = ttsPlaySeq;
     if (btn) btn.classList.add('on');
     const r0 = await playTtsUrl(ipaUrlFor(item.id));
+    if (seq === ttsPlaySeq && r0 === 'err') toast('音标音频读取失败');
     if (seq === ttsPlaySeq && r0 === 'ok') {
       const wUrls = (item.words || []).map(w => ttsUrlFor(w[0], 1)).filter(Boolean);
       for (let i = 0; i < wUrls.length; i++) {
@@ -439,20 +450,25 @@
     stopDictAudio();
     const seq = ttsPlaySeq;
     if (btn) btn.classList.add('on');
-    const r1 = await playTtsUrl(ipaUrlFor(idA));
+    let r1 = await playTtsUrl(ipaUrlFor(idA));
     if (seq === ttsPlaySeq && r1 === 'ok') {
       await new Promise(r => { ttsQueueTimer = setTimeout(r, 240); });
-      if (seq === ttsPlaySeq) await playTtsUrl(ipaUrlFor(idB));
+      if (seq === ttsPlaySeq) r1 = await playTtsUrl(ipaUrlFor(idB));
     }
+    if (seq === ttsPlaySeq && r1 === 'err') toast('音标音频读取失败');
     if (btn && seq === ttsPlaySeq) btn.classList.remove('on');
   }
 
+  // 2026-12-23 Claude r108：「was/were」「burnt/burned」两种都读（以前只读斜杠前面那个，be 少读一个 were）；read 的过去式和过去分词读 /red/
+  const verbForms = (iv, f) => (iv.v === 'read' && f !== 'v' ? ['red'] : (f === 'v' ? [iv.v] : String(iv[f] || '').split('/')));
+
   // 不规则动词三态连读：依次朗读原形 → 过去式 → 过去分词（点击播放中的按钮可随时停止）
-  async function speakVerbThree(iv, btn) {
-    if (!iv) return;
+  function speakVerbThree(iv, btn) {
+    return iv ? speakForms(['v', 'pt', 'pp'].flatMap(f => verbForms(iv, f)), btn) : undefined;
+  }
+  async function speakForms(words, btn = null) {
     if (btn && btn.classList.contains('on')) { stopDictAudio(); return; }
-    const isRead = iv.v === 'read';
-    const forms = [iv.v, isRead ? 'red' : iv.pt, isRead ? 'red' : iv.pp].map(s => ttsUrlFor(s, 2)).filter(Boolean);
+    const forms = words.map(s => ttsUrlFor(s, 2)).filter(Boolean);
     if (!forms.length) return;
     stopDictAudio();
     const seq = ttsPlaySeq;
@@ -487,17 +503,20 @@
   }
 
   async function toggleVocabWord(entry) {
-    if (!entry || !entry.w) return;
+    if (!entry || !entry.w || vocabToggleBusy) return;
+    vocabToggleBusy = true;
     const tr0 = (entry.trs && entry.trs[0]) ? `${entry.trs[0].pos || ''} ${entry.trs[0].tran || ''}`.trim() : '';
     try {
       const j = await api('/api/home/vocab', { action: 'toggle', w: entry.w, ph: entry.us || entry.uk || '', m: tr0.slice(0, 120) });
       tlGetEtags.delete('/api/home/vocab');
       if (j && Array.isArray(j.items)) {
         stTool.vocab = j.items;
-        toast(j.saved ? `已加入生词本：${entry.w}` : `已移出生词本：${entry.w}`);
+        if (j.dropped) toast(`已加入：${entry.w}。生词本满 ${j.items.length} 个了，最早收的「${j.dropped}」已移出`, 4200);
+        else toast(j.saved ? `已加入生词本：${entry.w}` : `已移出生词本：${entry.w}`);
         syncVocabUi();
       }
     } catch (e) { toast('保存生词失败'); }
+    finally { vocabToggleBusy = false; }
   }
 
   /* ==================== 1. 英语快查词典 + 48国际音标点读 + 不规则动词 + 生词本 ==================== */
@@ -646,7 +665,7 @@
           setCurWord(mergeLocal(j.entry), pushBack);
           if (immediate) pushHist(j.entry.w || q, j.entry);
         } else if (immediate && !j.entry) {
-          if (j.offline) toast('没联网，只能查本地词库');
+          if (j.offline) toast('在线词典没连上，先看本地词库里的');
           else {
             if (!stTool.typos.length && !fuzzyLocalMatches(q).length) toast('未查到该词，请检查拼写');
             renderDictDetail();
@@ -657,7 +676,7 @@
         if (seq !== stTool.lookupSeq) return;
         stTool.offline = true;
         renderDictSugs();
-        if (immediate) toast('没联网，只能查本地词库');
+        if (immediate) toast('在线词典没连上，先看本地词库里的');
       }
     };
     if (immediate) run();
@@ -665,12 +684,13 @@
   }
 
   function selectDictWord(w, fromJump = false) {
+    if (dcIme && dcIme.py) setDictPy('');
     const word = cleanWordToken(w);
     if (!word) return;
     if (fromJump) {
       stTool.q = word;
       const qt = $('dcQTxt');
-      if (qt) { qt.textContent = word; qt.classList.remove('ph'); }
+      if (qt) { qt.textContent = word; qt.classList.remove('ph'); dictTail(qt, false); }
       syncInpClearBtn();
     }
     const loc = localEntry(word.toLowerCase());
@@ -682,6 +702,11 @@
     renderDictBankBar();
     renderDictSugs();
     triggerOnlineLookup(word, true, fromJump);
+  }
+
+  function dictTail(qt, typing) {   // 正在输的词组比框长时要看得见末尾；点进来的词从开头看
+    qt.classList.toggle('tail', typing && !!stTool.q);
+    qt.scrollLeft = typing && stTool.q ? qt.scrollWidth : 0;
   }
 
   function syncInpClearBtn() {
@@ -736,7 +761,7 @@
       html += `<div class="dc-sug-hd">拼写纠错 · 是不是要查：</div>${typos.slice(0, 4).map(t => chip(t, ' typo')).join('')}`;
     }
     html += merged.slice(0, 12).map(s => chip(s)).join('');
-    if (stTool.offline) html += '<div class="dc-note">没联网：先显示本地词库（考纲核心词与不规则动词）里的词</div>';
+    if (stTool.offline) html += '<div class="dc-note">在线词典没连上：先显示本地词库（考纲核心词与不规则动词）里的词</div>';
     box.innerHTML = html || '<div class="dc-note">没有匹配的词，检查一下拼写或按「查词」联网搜</div>';
   }
 
@@ -976,7 +1001,7 @@
     else if (k === ' ' && (!stTool.q || stTool.q.endsWith(' '))) return;
     else if (stTool.q.length + k.length <= 36) { stTool.q += k; stTool.typos = []; }
     const qt = $('dcQTxt');
-    if (qt) { qt.textContent = stTool.q || dcPh(); qt.classList.toggle('ph', !stTool.q); }
+    if (qt) { qt.textContent = stTool.q || dcPh(); qt.classList.toggle('ph', !stTool.q); dictTail(qt, true); }
     syncInpClearBtn();
     renderDictBankBar();
     const loc = offlineMatches(stTool.q);
@@ -1010,7 +1035,7 @@
   }
 
   function rollIpaQuiz(autoSpeak = true) {
-    const pool = ipaFiltered();
+    const pool = ipaFiltered().filter(x => x.id !== stTool.ipaQTarget);   // 不连着考同一个音
     if (pool.length < 4) return;
     const target = pool[Math.floor(Math.random() * pool.length)];
     const sameMajor = ipaList().filter(x => x.id !== target.id && x.cat[0] === target.cat[0]);
@@ -1185,7 +1210,7 @@
           if (prev) {
             stTool.q = prev.w || '';
             const qt = $('dcQTxt');
-            if (qt) { qt.textContent = stTool.q || dcPh(); qt.classList.toggle('ph', !stTool.q); }
+            if (qt) { qt.textContent = stTool.q || dcPh(); qt.classList.toggle('ph', !stTool.q); dictTail(qt, false); }
             syncInpClearBtn();
             renderDictBankBar();
             setCurWord(prev, false);
@@ -1407,7 +1432,7 @@
           stTool.verbRevealed.add(key);
           const iv = DATA.irregular_verbs.find(x => x.v === v);
           if (iv && (f === 'pt' || f === 'pp')) {
-            speakWord(v === 'read' ? 'red' : iv[f], 2);
+            speakForms(verbForms(iv, f));
             if (!hadAny) {
               renderDictPane({ keep: true });
             } else {
@@ -1470,23 +1495,28 @@
       renderDictPane();
     });
     if ($('vcResetRev')) bindFastPress($('vcResetRev'), () => { stTool.vcRev.clear(); renderDictPane({ keep: true }); });
+    let vocabDelBusy = false;
     $('vcList').addEventListener('click', async e => {
       const tb = e.target.closest('[data-vctts]');
       if (tb) { speakWord(tb.dataset.vctts, 2, tb); return; }
       const db = e.target.closest('[data-vcdel]');
       if (db) {
+        if (vocabDelBusy) return;
         if (!db.classList.contains('arm')) {
           db.classList.add('arm'); db.textContent = '确认移除';
           clearTimeout(db._armT);
-          db._armT = setTimeout(() => { db.classList.remove('arm'); db.textContent = '移除'; }, 3000);
+          db._armT = setTimeout(() => { if (db.isConnected) { db.classList.remove('arm'); db.textContent = '移除'; } }, 3000);
           return;
         }
         clearTimeout(db._armT);
-        const w = db.dataset.vcdel;
-        const j = await api('/api/home/vocab', { action: 'remove', w }).catch(() => null);
-        tlGetEtags.delete('/api/home/vocab');
-        if (j && Array.isArray(j.items)) { stTool.vocab = j.items; stTool.vcRev.delete(w); toast(`已移出生词本：${w}`); renderDictPane({ keep: true }); }
-        else toast('移除失败');
+        vocabDelBusy = true;
+        try {
+          const w = db.dataset.vcdel;
+          const j = await api('/api/home/vocab', { action: 'remove', w }).catch(() => null);
+          tlGetEtags.delete('/api/home/vocab');
+          if (j && Array.isArray(j.items)) { stTool.vocab = j.items; stTool.vcRev.delete(w); toast(`已移出生词本：${w}`); renderDictPane({ keep: true }); }
+          else toast('移除失败');
+        } finally { vocabDelBusy = false; }
         return;
       }
       const rb = e.target.closest('[data-vcrev]');
@@ -1555,24 +1585,25 @@
     return hints.slice(0, 2);
   }
 
+  // 2026-12-23 Claude r108：下一个上课的日子。放假的跳过去（以前放假前一天还写「明日共 7 节课」），
+  // 调休上班的周末上哪天的课由学校定，只提醒一句
   function computeSchedDays(kid) {
-    const now = new Date();
-    const jsDay = now.getDay(); // 0=Sun .. 6=Sat
-    const todayDow = jsDay === 0 ? 7 : jsDay;
+    const now = new Date(), data = stTool.schedData || {}, off = data.off || {}, work = data.work || [];
+    const at = n => new Date(now.getFullYear(), now.getMonth(), now.getDate() + n);
+    const isoOf = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const todayDow = now.getDay() || 7, tmrIso = isoOf(at(1));
     const satHasClass = !!(kid.has_sat && (kid.grid['6'] || []).slice(0, kid.periods).some(Boolean));
-    let tmrDow = 1, tmrLabel = '明日';
-    if (todayDow >= 1 && todayDow <= 4) {
-      tmrDow = todayDow + 1;
-      tmrLabel = '明日';
-    } else if (todayDow === 5) {
-      if (satHasClass) { tmrDow = 6; tmrLabel = '明日'; }
-      else { tmrDow = 1; tmrLabel = '下周一'; }
-    } else if (todayDow === 6) {
-      tmrDow = 1; tmrLabel = '下周一';
-    } else {
-      tmrDow = 1; tmrLabel = '明日';
+    const days = { todayDow, todayOff: isoOf(now) in off, tmrDow: 1, tmrLabel: '下周一', note: '' };
+    if (tmrIso in off) days.note = `明天${off[tmrIso] || ''}放假`;
+    else if (work.includes(tmrIso)) days.note = '明天调休上课·看学校通知';
+    for (let i = 1; i <= 32; i++) {
+      const d = at(i), dow = d.getDay() || 7;
+      if (dow === 7 || (dow === 6 && !satHasClass) || isoOf(d) in off) continue;
+      days.tmrDow = dow;
+      days.tmrLabel = i === 1 ? '明日' : (dow === 1 && i <= 3 && !days.todayOff && !days.note ? '下周一' : `${d.getMonth() + 1}月${d.getDate()}日`);
+      break;
     }
-    return { todayDow, tmrDow, tmrLabel };
+    return days;
   }
 
   // 课名长的换小一号字：4 个字 20px，5 个字以上 18px 排两行，不挤出格子（画格子和点格子就地更新都用它）
@@ -1604,20 +1635,45 @@
   async function saveSchedAction(payload, keepScroll = true, rerender = true) {
     const targetKid = stTool.scKid === 'kid2' ? 'kid2' : 'kid1';
     const seq = ++schedSaveSeq;
-    tlGetEtags.delete('/api/home/schedules');
+    const url = '/api/home/schedules';
+    ++schedReadSeq;
+    schedLoading = null;
+    tlGetEtags.delete(url);
+    // Paint each tap immediately, but never let an earlier write overtake a later one.
+    const body = { ...payload, kid: targetKid };
+    const pending = schedWriting || Promise.resolve();
+    const request = pending.then(() => api(url, body));
+    schedWriting = request.catch(() => {});
     try {
-      const j = await api('/api/home/schedules', Object.assign({ kid: targetKid }, payload));
+      const j = await request;
+      if (!j?.ok || !Array.isArray(j.kids)) throw new Error('schedule');
       if (seq !== schedSaveSeq) return true;
-      if (j && Array.isArray(j.kids)) {
-        stTool.schedData = { version: j.version || 2, kids: JSON.parse(JSON.stringify(j.kids)) };
-        window.__tsSchedKids = j.kids.map(k => k.name).filter(Boolean);
-        if (rerender && tlOpen() && $('toolPage').dataset.tool === 'sched') renderSchedPane({ keep: keepScroll });
-      }
+      const changed = takeSchedules(j);
+      if ((rerender || changed) && tlOpen() && $('toolPage').dataset.tool === 'sched') renderSchedPane({ keep: keepScroll });
       return true;
     } catch (e) {
-      if (seq === schedSaveSeq) toast((e && e.message) || '保存课表失败');
+      toast('这一下没存上，课表没有改，请再试一次');
       return false;
+    } finally {
+      if (seq === schedSaveSeq) schedWriting = null;
     }
+  }
+
+  // 称呼、节数、周六：先在屏上变，再存；没存上就读回原来的
+  function patchSchedKid(kid, patch, okMsg) {
+    disarmClear();
+    const target = stTool.schedData.kids.find(k => k.id === kid.id) || kid;
+    const before = { ...target };
+    const draft = schedDrafts.get(kid.id);
+    Object.assign(target, patch);
+    renderSchedPane({ keep: true });
+    saveSchedAction(Object.assign({ action: 'update_kid' }, patch), true, false).then(ok => {
+      if (ok) { if (okMsg) toast(okMsg); return; }
+      if (patch.name && target.name === patch.name && draft && draft.name === undefined) draft.name = patch.name;
+      for (const key of Object.keys(patch)) if (target[key] === patch[key]) target[key] = before[key];
+      if (schedWriting) return;
+      ensureSchedules(true).then(() => { if (tlOpen() && $('toolPage').dataset.tool === 'sched') renderSchedPane({ keep: true }); });
+    });
   }
 
   function buildKidTableHtml(kid, days, editable) {
@@ -1628,7 +1684,7 @@
       ${cols.map(d => {
         const isTmr = d === days.tmrDow;
         const isToday = d === days.todayDow;
-        const badge = isTmr ? `<em>${esc(days.tmrLabel)}</em>` : (isToday ? '<em>今日</em>' : '');
+        const badge = isTmr ? `<em>${esc(days.tmrLabel)}</em>` : (isToday ? `<em>${days.todayOff ? '放假' : '今日'}</em>` : '');
         return `<div class="sc-dh${isTmr ? ' tmr' : ''}${isToday ? ' today' : ''}"><span>${DOW_ZH[d]}</span>${badge}</div>`;
       }).join('')}
     </div>`;
@@ -1658,6 +1714,7 @@
     const kids = stTool.schedData.kids;
     const kIdx = stTool.scKid === 'kid2' ? 1 : 0;
     const kid = kids[kIdx] || kids[0];
+    schedDrawnDay = new Date().toDateString();
 
     const subBarHtml = `
       <div class="tl-subbar" id="scSubBar">
@@ -1670,16 +1727,21 @@
     const am = Math.min(Math.max(3, Number(kid.am_periods) || 4), kid.periods - 1);
     const tmrTitle = days.tmrLabel.includes('周') ? days.tmrLabel : `${days.tmrLabel}·${DOW_ZH[days.tmrDow]}`;
     const tmrSubjs = (kid.grid[String(days.tmrDow)] || []).slice(0, kid.periods).map(x => String(x || '').trim()).filter(Boolean);
-    const gearHtml = detectGearHints(tmrSubjs).map(g => `<span class="sc-gear-tag">${esc(g)}</span>`).join('');
-    const sumTxt = tmrSubjs.length
-      ? `${kid.name}${tmrTitle}共 ${tmrSubjs.length} 节课：${tmrSubjs.join(' · ')}`
-      : `${kid.name}${tmrTitle}暂未填课，点右上角「编辑排课」即可录入`;
+    // 没填过的是出厂示例：说清楚，不报「共几节课」，也不提醒带东西
+    const isSample = kid.sample === 'all';
+    const tags = isSample ? [] : [days.note, kid.sample === 'most' ? '多数格子还是示例' : ''].filter(Boolean).concat(detectGearHints(tmrSubjs)).slice(0, 2);
+    const gearHtml = tags.map(g => `<span class="sc-gear-tag">${esc(g)}</span>`).join('');
+    const sumTxt = isSample
+      ? `下面是示例，不是${kid.name}的课。点「编辑排课」换成真的`
+      : (tmrSubjs.length
+        ? `${kid.name}共 ${tmrSubjs.length} 节课：${tmrSubjs.join(' · ')}`   // 哪一天左边的绿牌子写了，这里不再重复
+        : `${kid.name}这天还没填课，点右上角「编辑排课」就能填`);
 
     if (!stTool.scEdit) {
       paint(pane, subBarHtml + `
         <section class="tl-card sc-card-fit">
           <div class="sc-sum-bar">
-            <span class="sc-sum-pill">${esc(tmrTitle)}</span>
+            <span class="sc-sum-pill">${esc(isSample ? '示例课表' : tmrTitle)}</span>
             <span class="sc-sum-txt">${esc(sumTxt)}</span>
             ${gearHtml ? `<span class="sc-gear-tags">${gearHtml}</span>` : ''}
           </div>
@@ -1701,6 +1763,8 @@
       return;
     }
 
+    if (!schedDrafts.has(kid.id)) schedDrafts.set(kid.id, {});
+    const draft = schedDrafts.get(kid.id);
     const isCustomBrush = Boolean(stTool.scBrush && !SUBJ_BRUSHES.includes(stTool.scBrush));
     const extraBrushes = schedCustomSubjects(kid, kids);
     if (isCustomBrush && !extraBrushes.includes(stTool.scBrush)) extraBrushes.unshift(stTool.scBrush);
@@ -1710,18 +1774,15 @@
       <div class="sc-edit-split">
         <section class="tl-card sc-card-fit sc-main-card">
           <div class="tl-hrow">
-            <span class="sc-top-hint">正在排「${esc(kid.name)}」课表 · 当前画笔：「${esc(stTool.scBrush || '橡皮擦')}」（点格子填入，再点同科清空）</span>
+            <span class="sc-top-hint">${isSample ? '现在还是示例，先点「清空整张课表」再填' : `正在排「${esc(kid.name)}」课表`} · 当前画笔：「${esc(stTool.scBrush || '橡皮擦')}」（点格子填入，再点同科清空）</span>
           </div>
           <div class="sc-tbl-wrap" id="scTblWrap" data-sk="sctbl">${buildKidTableHtml(kid, days, true)}</div>
         </section>
         <aside class="tl-card sc-pal-card" id="scEditBox">
           <div class="sc-pal-lbl"><span>孩子称呼与节数</span></div>
           <div class="sc-edit-row">
-            <input type="text" class="sc-inp" id="scNameInp" maxlength="10" data-kb-lang="zh" enterkeyhint="done" value="${esc(kid.name)}" placeholder="孩子称呼">
+            <input type="text" class="sc-inp" id="scNameInp" maxlength="10" data-kb-lang="zh" enterkeyhint="done" value="${esc(draft.name ?? kid.name)}" placeholder="孩子称呼">
             <button type="button" class="tl-tag sc-on" id="scSaveName">保存</button>
-          </div>
-          <div class="sc-edit-names">
-            ${['大宝', '二宝', '哥哥', '姐姐', '弟弟', '妹妹'].map(n => `<button type="button" class="tl-tag${kid.name === n ? ' sc-on' : ''}" data-scpreset="${n}">${n}</button>`).join('')}
           </div>
           <div class="sc-edit-row">
             <span class="sc-step"><button type="button" class="sc-step-b" id="scPerMinus" aria-label="减少总节数">−</button><span class="num">共${kid.periods}节</span><button type="button" class="sc-step-b" id="scPerPlus" aria-label="增加总节数">+</button></span>
@@ -1730,7 +1791,7 @@
           </div>
           <div class="sc-pal-lbl"><span>点选科目画笔，再点课表格子填入</span></div>
           <div class="sc-edit-row">
-            <input type="text" class="sc-inp" id="scCustomInp" maxlength="6" data-kb-lang="zh" enterkeyhint="done" value="${isCustomBrush ? esc(stTool.scBrush) : ''}" placeholder="自定义课名（如舞蹈/晚托）">
+            <input type="text" class="sc-inp" id="scCustomInp" maxlength="6" data-kb-lang="zh" enterkeyhint="done" value="${esc(draft.subject ?? (isCustomBrush ? stTool.scBrush : ''))}" placeholder="自定义课名（如舞蹈/晚托）">
             <button type="button" class="tl-tag" id="scCustomBtn">用作画笔</button>
           </div>
           <div class="sc-brushes" id="scBrushes">
@@ -1746,72 +1807,88 @@
       </div>`, opt);
 
     fastTap($('scSubBar'), '[data-sckid]', el => {
+      disarmClear();
       stTool.scKid = el.dataset.sckid;
-      stTool.scClrArm = false;
       renderSchedPane();
     });
-    const exitEdit = () => { stTool.scEdit = false; stTool.scClrArm = false; renderSchedPane({ keep: true }); };
+    const exitEdit = () => { disarmClear(); stTool.scEdit = false; renderSchedPane({ keep: true }); };
     if ($('scEditToggle')) bindFastPress($('scEditToggle'), exitEdit);
     if ($('scDoneBtn')) bindFastPress($('scDoneBtn'), exitEdit);
 
+    $('scNameInp').oninput = e => { disarmClear(); draft.name = e.target.value; };
+    $('scCustomInp').oninput = e => { disarmClear(); draft.subject = e.target.value; };
     if ($('scSaveName')) $('scSaveName').addEventListener('click', () => {
       const v = ($('scNameInp') && $('scNameInp').value || '').trim();
       if (!v) { toast('请输入孩子称呼'); return; }
-      saveSchedAction({ action: 'update_kid', name: v });
-      toast(`已保存称呼：${v}`);
+      delete draft.name;
+      patchSchedKid(kid, { name: v }, `已保存称呼：${v}`);
     });
-    const enterTo = (inp, btn) => { if ($(inp) && $(btn)) $(inp).addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $(btn).click(); } }); };
+    const enterTo = (inp, btn) => { if ($(inp) && $(btn)) $(inp).addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); $(btn).click(); } }); };
     enterTo('scNameInp', 'scSaveName');
     enterTo('scCustomInp', 'scCustomBtn');
     if ($('scCustomBtn')) $('scCustomBtn').addEventListener('click', () => {
       const v = ($('scCustomInp') && $('scCustomInp').value || '').trim().slice(0, 6);
       if (!v) { toast('请先输入自定义课名'); return; }
+      delete draft.subject;
+      disarmClear();
       stTool.scBrush = v;
       renderSchedPane({ keep: true });
       toast(`当前画笔已切换为「${v}」`);
     });
     $('scEditBox').addEventListener('click', e => {
-      const pre = e.target.closest('[data-scpreset]');
-      if (pre) { saveSchedAction({ action: 'update_kid', name: pre.dataset.scpreset }); return; }
       const br = e.target.closest('[data-scb]');
-      if (br) { stTool.scBrush = br.dataset.scb; renderSchedPane({ keep: true }); }
+      if (br) { disarmClear(); stTool.scBrush = br.dataset.scb; renderSchedPane({ keep: true }); }
     });
     if ($('scPerMinus')) bindFastPress($('scPerMinus'), () => {
-      if (kid.periods > 5) saveSchedAction({ action: 'update_kid', periods: kid.periods - 1 });
+      if (kid.periods > 5) patchSchedKid(kid, { periods: kid.periods - 1, am_periods: Math.min(am, kid.periods - 2) });
     });
     if ($('scPerPlus')) bindFastPress($('scPerPlus'), () => {
-      if (kid.periods < 9) saveSchedAction({ action: 'update_kid', periods: kid.periods + 1 });
+      if (kid.periods < 9) patchSchedKid(kid, { periods: kid.periods + 1 });
     });
     if ($('scAmMinus')) bindFastPress($('scAmMinus'), () => {
-      if (am > 3) saveSchedAction({ action: 'update_kid', am_periods: am - 1 });
+      if (am > 3) patchSchedKid(kid, { am_periods: am - 1 });
     });
     if ($('scAmPlus')) bindFastPress($('scAmPlus'), () => {
-      if (am < Math.min(5, kid.periods - 1)) saveSchedAction({ action: 'update_kid', am_periods: am + 1 });
+      if (am < Math.min(5, kid.periods - 1)) patchSchedKid(kid, { am_periods: am + 1 });
     });
     if ($('scSatBtn')) bindFastPress($('scSatBtn'), () => {
-      saveSchedAction({ action: 'update_kid', has_sat: !kid.has_sat });
+      patchSchedKid(kid, { has_sat: !kid.has_sat });
     });
     if ($('scClearGrid')) $('scClearGrid').addEventListener('click', () => {
       if (!stTool.scClrArm) {
+        clearTimeout(clearTimer);
         stTool.scClrArm = true;
-        renderSchedPane({ keep: true });
-        setTimeout(() => { if (stTool.scClrArm) { stTool.scClrArm = false; if (tlOpen()) renderSchedPane({ keep: true }); } }, 3800);
+        $('scClearGrid').classList.add('arm');
+        $('scClearGrid').textContent = '再点确认清空';
+        clearTimer = setTimeout(disarmClear, 3800);
         return;
       }
-      stTool.scClrArm = false;
-      saveSchedAction({ action: 'clear_grid' });
-      toast(`已清空${kid.name}的课表，可点涂录入新课表`);
+      disarmClear();
+      const live = stTool.schedData.kids.find(k => k.id === kid.id);
+      if (!live) return;
+      const previous = live.grid;
+      live.grid = Object.fromEntries(Object.keys(previous).map(day => [day, Array(9).fill('')]));
+      renderSchedPane({ keep: true });
+      saveSchedAction({ action: 'clear_grid' }).then(ok => {
+        if (ok) return toast(`已清空${kid.name}的课表，选一门课再点格子填`);
+        if (!schedWriting) {
+          live.grid = previous;
+          ensureSchedules(true).then(() => { if (tlOpen() && $('toolPage').dataset.tool === 'sched') renderSchedPane({ keep: true }); });
+        }
+      });
     });
 
     $('scTblWrap').addEventListener('click', e => {
       const cell = e.target.closest('[data-sccell]');
       if (!cell) return;
+      disarmClear();
       const liveKids = stTool.schedData && stTool.schedData.kids;
       const liveKid = (liveKids && (liveKids[stTool.scKid === 'kid2' ? 1 : 0] || liveKids[0])) || kid;
       const [dStr, pStr] = cell.dataset.sccell.split(',');
       const p = +pStr;
       const curVal = String((liveKid.grid[dStr] || [])[p] || '').trim();
       const nextVal = (stTool.scBrush && curVal === stTool.scBrush) ? '' : stTool.scBrush;
+      if (!Array.isArray(liveKid.grid[dStr])) liveKid.grid[dStr] = Array(9).fill('');
       liveKid.grid[dStr][p] = nextVal;
       const isTmr = +dStr === days.tmrDow;
       const paintCell = val => {
@@ -1821,12 +1898,12 @@
       paintCell(nextVal);
       saveSchedAction({ action: 'set_cell', day: dStr, period: p, subject: nextVal }, true, false).then(ok => {
         const curKids = stTool.schedData && stTool.schedData.kids;
-        const curKid = (curKids && (curKids[stTool.scKid === 'kid2' ? 1 : 0] || curKids[0])) || liveKid;
-        if (!ok && String((curKid.grid[dStr] || [])[p] || '').trim() === nextVal) {
-          curKid.grid[dStr][p] = curVal;
+        const curKid = (curKids && (curKids.find(k => k.id === liveKid.id))) || liveKid;
+        if (ok) return;
+        if (String((curKid.grid[dStr] || [])[p] || '').trim() === nextVal) curKid.grid[dStr][p] = curVal;
+        if (!schedWriting) ensureSchedules(true).then(() => {
           if (tlOpen() && $('toolPage').dataset.tool === 'sched') renderSchedPane({ keep: true });
-          else paintCell(curVal);
-        }
+        });
       });
     });
   }
@@ -1879,10 +1956,9 @@
 
   function fxNumToInput(v) {
     if (!Number.isFinite(v) || v <= 0) return '0';
+    if (v >= 1e13) return v.toFixed(0);      // 很大的数整个写出来，显示屏自己缩字（以前只留前 13 位，数就错了）
     let s = v >= 1000 ? v.toFixed(2) : (v >= 1 ? v.toFixed(4) : (v >= 0.0001 ? v.toFixed(6) : v.toFixed(8)));
     if (s.includes('.')) s = s.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
-    const intLen = s.split('.')[0].length;
-    if (intLen > 13) s = s.slice(0, 13);
     return s || '0';
   }
 
@@ -1896,8 +1972,10 @@
 
   function fxFmtAmount(v, dec = 2) {
     if (!Number.isFinite(v) || v <= 0) return '0';
+    if (v >= 1e13) return `${fxFmtAmount(v / 1e12)} 万亿`;      // 再长卡片就放不下了
     let s;
-    if (v >= 1000) s = v.toFixed(Math.min(dec, 2));
+    if (v >= 1e10) s = v.toFixed(0);      // 上百亿就不写角分了，写了放不下
+    else if (v >= 1000) s = v.toFixed(Math.min(dec, 2));
     else if (v >= 1) s = v.toFixed(Math.max(dec, 2));
     else if (v >= 0.01) s = v.toFixed(4);
     else if (v >= 0.0001) s = v.toFixed(6);
@@ -1925,7 +2003,8 @@
     const oneToPeer = rPeer / rBase;
     const per100Base = 100 * oneToPeer;
     const oneFromPeer = rBase / rPeer;
-    return `实时参考：1 ${base.code} (${base.zh}) = ${fxFmtRatio(oneToPeer)} ${peer.code} ｜ 100 ${base.code} = ${fxFmtAmount(per100Base, peer.dec)} ${peer.zh} ｜ 1 ${peer.code} = ${fxFmtRatio(oneFromPeer)} ${base.code}`;
+    const live = stTool.fxRates && !stTool.fxMeta.offline ? '实时参考' : '参考';
+    return `${live}：1 ${base.code} (${base.zh}) = ${fxFmtRatio(oneToPeer)} ${peer.code} ｜ 100 ${base.code} = ${fxFmtAmount(per100Base, peer.dec)} ${peer.zh} ｜ 1 ${peer.code} = ${fxFmtRatio(oneFromPeer)} ${base.code}`;
   }
 
   function fxTimeShort(ts, fallback) {
@@ -1941,9 +2020,10 @@
     const m = stTool.fxMeta;
     if (m.loading && !stTool.fxRates) return '正在获取实时汇率…';
     if (!stTool.fxRates) return '参考汇率';
+    if (m.builtin) return '没连上网 · 先用内置的参考价，和真实汇率会有出入';
     const t = fxTimeShort(m.updated_at, m.quote_time);
     return m.offline
-      ? `离线缓存 ${t || ''}`.trim()
+      ? `没连上网 · 用的是 ${t || '上次'} 的汇率`
       : `更新 ${t || '实时'} · 12h自动 · ${m.source || '新浪财经实时'}`.trim();
   }
 
@@ -1955,6 +2035,7 @@
     const cnyVal = curFxCny();
     const lcd = $('fxValTxt');
     if (lcd) lcd.textContent = fxFmtInput(stTool.fxVal);
+    fxFitLcd();
     const tip = $('fxTipTxt');
     if (tip) tip.textContent = fxTipText();
     const stat = $('fxStatTxt');
@@ -1969,6 +2050,16 @@
         unitEl.textContent = c === base.code ? '当前输入货币' : `1 ${base.code} = ${fxFmtRatio(ratio)} ${c}`;
       }
     });
+  }
+
+  // 数太长就换小一号字，别用省略号把后面几位藏掉
+  function fxFitLcd() {
+    const lcd = $('fxValTxt');
+    if (!lcd || !lcd.clientWidth) return;
+    for (const c of ['num', 'num m', 'num s']) {
+      lcd.className = c;
+      if (lcd.scrollWidth <= lcd.clientWidth + 1) break;
+    }
   }
 
   function fxKey(k) {
@@ -1999,27 +2090,35 @@
     fxUpdate();
   }
 
+  let fxRefreshPending = false;
   async function loadFxRates(force = false) {
-    if (stTool.fxMeta.loading) return;
+    if (stTool.fxMeta.loading) {
+      if (force) fxRefreshPending = true;
+      return;
+    }
     stTool.fxMeta.loading = true;
     const rb = $('fxRefreshBtn');
-    if (rb) rb.textContent = '更新中…';
+    if (rb) { rb.textContent = '更新中…'; rb.disabled = true; }
     try {
       const j = force ? await api('/api/home/fx?refresh=1') : await apiGetCached('/api/home/fx');
       if (force) tlGetEtags.delete('/api/home/fx');
       if (j && j.rates) {
         stTool.fxRates = j.rates;
         stTool.fxCny = null;
-        stTool.fxMeta = { source: j.source || '', quote_time: j.quote_time || '', updated_at: Number(j.updated_at) || 0, offline: !!j.offline, loading: false };
+        stTool.fxMeta = { source: j.source || '', quote_time: j.quote_time || '', updated_at: Number(j.updated_at) || 0, offline: !!j.offline, builtin: !!j.builtin, loading: false };
         if (tlOpen() && $('toolPage').dataset.tool === 'fx') fxUpdate();
-        if (force) toast(j.offline ? '当前未联网，已使用最近缓存汇率' : `汇率已更新（${fxTimeShort(stTool.fxMeta.updated_at, j.quote_time) || '实时'}）`);
+        if (force) toast(j.offline ? `没连上网，${j.builtin ? '先用内置的参考价' : '先用上次取到的汇率'}` : `汇率已更新（${fxTimeShort(stTool.fxMeta.updated_at, j.quote_time) || '实时'}）`);
       }
     } catch (e) {
       if (force) toast('汇率更新失败，暂用参考汇率');
     } finally {
       stTool.fxMeta.loading = false;
       const btn = $('fxRefreshBtn');
-      if (btn) btn.textContent = '立即刷新';
+      if (btn) { btn.textContent = '立即刷新'; btn.disabled = false; }
+      if (fxRefreshPending) {
+        fxRefreshPending = false;
+        if (tlOpen() && $('toolPage').dataset.tool === 'fx') loadFxRates(true);
+      }
     }
   }
 
@@ -2029,10 +2128,12 @@
 
   function startFxTimer() {
     stopFxTimer();
+    // 每分钟看一眼：没连上网的接着试（以前要等 12 小时或自己点刷新），正常的满 12 小时再取
     stTool.fxTimer = setInterval(() => {
-      if (tlOpen() && $('toolPage').dataset.tool === 'fx') loadFxRates(false);
-      else stopFxTimer();
-    }, 12 * 3600 * 1000);
+      if (!tlOpen() || $('toolPage').dataset.tool !== 'fx') { stopFxTimer(); return; }
+      const m = stTool.fxMeta;
+      if (m.offline || !stTool.fxRates || Date.now() / 1000 - m.updated_at >= 12 * 3600) loadFxRates(false);
+    }, 60000);
   }
 
   function renderFxPane(opt) {
@@ -2082,6 +2183,7 @@
         </section>
       </div>`, opt);
 
+    fxFitLcd();
     fastTap($('fxTopBar'), '[data-fxg]', el => { stTool.fxGrp = el.dataset.fxg; renderFxPane(); });
     if ($('fxRefreshBtn')) bindFastPress($('fxRefreshBtn'), () => loadFxRates(true));
     fastTap($('fxPreBar'), '[data-fxp]', el => { stTool.fxVal = el.dataset.fxp; stTool.fxCny = null; stTool.fxFresh = true; fxUpdate(); });
@@ -2106,7 +2208,7 @@
     { tz: 'Asia/Shanghai', zh: '北京 / 上海', en: 'Beijing / Shanghai', country: '中国', grp: 'hot asia', ll: [39.9, 116.4], py: 'beijing shanghai zhongguo bj sh shenzhen guangzhou hangzhou chengdu chongqing wuhan nanjing xian suzhou tianjin 深圳 广州 杭州 成都 重庆 武汉 南京 西安 苏州 天津' },
     { tz: 'Asia/Hong_Kong', zh: '香港', en: 'Hong Kong', country: '中国香港', grp: 'hot asia', ll: [22.3, 114.2], py: 'xianggang hk 澳门 aomen macau' },
     { tz: 'Asia/Taipei', zh: '台北', en: 'Taipei', country: '中国台湾', grp: 'asia', ll: [25, 121.5], py: 'taibei tw 高雄 gaoxiong 台中 taizhong' },
-    { tz: 'Asia/Urumqi', zh: '乌鲁木齐', en: 'Urumqi', country: '中国新疆', grp: 'asia', ll: [43.8, 87.6], py: 'wulumuqi xinjiang 新疆' },
+    { tz: 'Asia/Urumqi', zh: '乌鲁木齐', en: 'Urumqi', country: '新疆时间', grp: 'asia', ll: [43.8, 87.6], py: 'wulumuqi xinjiang 新疆' },
     { tz: 'Asia/Tokyo', zh: '东京', en: 'Tokyo', country: '日本', grp: 'hot asia', ll: [35.7, 139.7], py: 'dongjing riben jp osaka kyoto yokohama sapporo nagoya fukuoka 大阪 京都 横滨 札幌 名古屋 福冈' },
     { tz: 'Asia/Seoul', zh: '首尔', en: 'Seoul', country: '韩国', grp: 'hot asia', ll: [37.6, 127], py: 'shouer hanguo kr busan incheon 釜山 仁川' },
     { tz: 'Asia/Singapore', zh: '新加坡', en: 'Singapore', country: '新加坡', grp: 'hot asia', ll: [1.3, 103.8], py: 'xinjiapo sg' },
@@ -2114,11 +2216,11 @@
     { tz: 'Asia/Kuala_Lumpur', zh: '吉隆坡', en: 'Kuala Lumpur', country: '马来西亚', grp: 'asia', ll: [3.1, 101.7], py: 'jilongpo malaixiya my penang 槟城' },
     { tz: 'Asia/Jakarta', zh: '雅加达', en: 'Jakarta', country: '印度尼西亚', grp: 'asia', ll: [-6.2, 106.8], py: 'yajiada yinni id bali 巴厘岛' },
     { tz: 'Asia/Manila', zh: '马尼拉', en: 'Manila', country: '菲律宾', grp: 'asia', ll: [14.6, 121], py: 'manila feilvbin ph cebu 宿务' },
-    { tz: 'Asia/Ho_Chi_Minh', zh: '胡志明市', en: 'Ho Chi Minh', country: '越南', grp: 'asia', ll: [10.8, 106.7], py: 'huzhiming yuenan vn hanoi 河内 西贡' },
-    { tz: 'Asia/Yangon', zh: '仰光', en: 'Yangon', country: '缅甸', grp: 'asia', ll: [16.8, 96.2], py: 'yangguang miandian mm' },
+    { tz: 'Asia/Ho_Chi_Minh', zh: '胡志明市', en: 'Ho Chi Minh', country: '越南', grp: 'asia', ll: [10.8, 106.7], py: 'huzhiming yuenan vn hanoi saigon 河内 西贡' },
+    { tz: 'Asia/Yangon', zh: '仰光', en: 'Yangon', country: '缅甸', grp: 'asia', ll: [16.8, 96.2], py: 'yangguang miandian mm rangoon burma' },
     { tz: 'Asia/Dhaka', zh: '达卡', en: 'Dhaka', country: '孟加拉国', grp: 'asia', ll: [23.8, 90.4], py: 'daka mengjiala bd' },
-    { tz: 'Asia/Kathmandu', zh: '加德满都', en: 'Kathmandu', country: '尼泊尔', grp: 'asia', ll: [27.7, 85.3], py: 'jiademandu niboer np' },
-    { tz: 'Asia/Kolkata', zh: '新德里 / 孟买', en: 'New Delhi / Mumbai', country: '印度', grp: 'asia', ll: [28.6, 77.2], py: 'xindeli mengmai yindu in bangalore bengaluru chennai 班加罗尔 加尔各答' },
+    { tz: 'Asia/Kathmandu', zh: '加德满都', en: 'Kathmandu', country: '尼泊尔', grp: 'asia', ll: [27.7, 85.3], py: 'jiademandu niboer np katmandu' },
+    { tz: 'Asia/Kolkata', zh: '新德里 / 孟买', en: 'New Delhi / Mumbai', country: '印度', grp: 'asia', ll: [28.6, 77.2], py: 'xindeli mengmai yindu in bangalore bengaluru chennai calcutta 班加罗尔 加尔各答' },
     { tz: 'Asia/Colombo', zh: '科伦坡', en: 'Colombo', country: '斯里兰卡', grp: 'asia', ll: [6.9, 79.9], py: 'kelunpo sililanka lk' },
     { tz: 'Asia/Karachi', zh: '卡拉奇', en: 'Karachi', country: '巴基斯坦', grp: 'asia', ll: [24.9, 67], py: 'kalaqi bajisitan pk islamabad lahore 伊斯兰堡 拉合尔' },
     { tz: 'Asia/Almaty', zh: '阿拉木图', en: 'Almaty', country: '哈萨克斯坦', grp: 'asia', ll: [43.2, 76.9], py: 'alamutu hasakesitan kz astana 阿斯塔纳' },
@@ -2184,9 +2286,18 @@
     { tz: 'Africa/Casablanca', zh: '卡萨布兰卡', en: 'Casablanca', country: '摩洛哥', grp: 'other', ll: [33.6, -7.6], py: 'kasabulanka moluoge ma' },
   ];
   const WC_MAP = new Map(WC_CITIES.map(c => [c.tz, c]));
+  // 大屏的浏览器还在用旧时区名，系统不认：换成正式名。不然搜「saigon」「kiev」搜得到却加不上，加尔各答还会出现两次
+  const WC_OLD_TZ = {
+    'Africa/Asmera': 'Africa/Asmara', 'America/Buenos_Aires': 'America/Argentina/Buenos_Aires', 'America/Catamarca': 'America/Argentina/Catamarca',
+    'America/Cordoba': 'America/Argentina/Cordoba', 'America/Godthab': 'America/Nuuk', 'America/Indianapolis': 'America/Indiana/Indianapolis',
+    'America/Jujuy': 'America/Argentina/Jujuy', 'America/Louisville': 'America/Kentucky/Louisville', 'America/Mendoza': 'America/Argentina/Mendoza',
+    'Asia/Calcutta': 'Asia/Kolkata', 'Asia/Katmandu': 'Asia/Kathmandu', 'Asia/Rangoon': 'Asia/Yangon', 'Asia/Saigon': 'Asia/Ho_Chi_Minh',
+    'Atlantic/Faeroe': 'Atlantic/Faroe', 'Europe/Kiev': 'Europe/Kyiv', 'Pacific/Enderbury': 'Pacific/Kanton', 'Pacific/Ponape': 'Pacific/Pohnpei', 'Pacific/Truk': 'Pacific/Chuuk',
+  };
   const WC_ALL_IANA = (() => {
-    try { return typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : []; } catch (e) { return []; }
+    try { return typeof Intl.supportedValuesOf === 'function' ? [...new Set(Intl.supportedValuesOf('timeZone').map(z => WC_OLD_TZ[z] || z))] : []; } catch (e) { return []; }
   })();
+  const WC_HOME6 = ['Asia/Shanghai', 'Asia/Tokyo', 'America/New_York', 'America/Los_Angeles', 'Europe/London', 'Europe/Paris'];      // 和服务端的默认名单一样
   const WC_LOCAL_TZ = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) { return ''; } })();
   const wcLocalTz = () => stTool.wcServerLocalTz || WC_LOCAL_TZ || 'Asia/Shanghai';
   const wcFmtCache = new Map();
@@ -2283,7 +2394,12 @@
   }
 
   const wcSkyCache = new Map();
-  const wcDayNum = d => Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
+  // 卡片、日界和时间轴都用设备时区。手机浏览器可能在另一个时区。
+  const wcLocalParts = d => wcParts(d, wcLocalTz()) || {
+    dayNum: Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000),
+    h: d.getHours(), mi: d.getMinutes(), offsetMin: -d.getTimezoneOffset(),
+  };
+  const wcDayNum = d => wcLocalParts(d).dayNum;
   // 当地这一天：太阳最高的钟点 noon、白天的一半 half、连天蒙蒙亮的一半 twi（都是分钟）。没有坐标的时区按 6 点到 18 点算
   function wcSkyAt(tz, dayNum, offMin) {
     const key = `${tz}|${dayNum}|${offMin}`;
@@ -2394,9 +2510,15 @@
   }
   // 上一个 / 下一个整点（按本地钟面）
   function wcStepHour(dir) {
-    const cur = stTool.wcAt || Date.now(), off = -new Date(cur).getTimezoneOffset() * 60000, H = 3600000;
-    const t = (dir > 0 ? Math.floor((cur + off) / H) + 1 : Math.ceil((cur + off) / H) - 1) * H - off;
-    if (Math.abs(t - wcBase()) <= WC_HALF_DAY) wcSetAt(t);
+    const cur = stTool.wcAt || Date.now(), base = wcBase(), step = dir > 0 ? 1 : -1;
+    // 从实际时间向前或向后找整点，兼顾 30/45 分时差和夏令时切换。
+    let i = step > 0 ? Math.floor(cur / WC_QUARTER) : Math.ceil(cur / WC_QUARTER);
+    for (let n = 0; n < 8; n++) {
+      i += step;
+      const t = i * WC_QUARTER;
+      if (Math.abs(t - base) > WC_HALF_DAY) return;
+      if (wcLocalParts(new Date(t)).mi === 0) { wcSetAt(t); return; }
+    }
   }
 
   // ---- 各城市天气：接天气插件，本地那张和主页是同一份。页面开着才要，10 分钟问一次本机（服务端自己有缓存） ----
@@ -2428,15 +2550,22 @@
       if (j && j.on === false) stTool.wcWx = {};
       else if (j && j.items) stTool.wcWx = j.items;
       reqCities.forEach(tz => wcWxTried.add(tz));
-    } catch (e) { stTool.wcWxAt -= 540000; }      // 没拿到：一分钟后再试
-    wcWxBusy = false;
+    } catch (e) {
+      stTool.wcWxAt -= 540000;      // 没拿到：一分钟后再试
+    } finally {
+      wcWxBusy = false;
+    }
     if (wcSyncActivePage()) updateWcTimes();
   }
 
   // 那个时刻的天气：现在用实况，换算到后面的时间用逐小时预报；已经过去的时间没有，返回 null
   function wcWeatherAt(w, ms, live) {
     if (!w) return null;
-    if (live && w.now) return w.now;
+    if (live && w.now && (w.now.at == null || (ms / 1000 - w.now.at >= -300 && ms / 1000 - w.now.at < 7200))) return w.now;
+    if (w.interval === 10800) {
+      const period = (w.hours || []).find(h => h[0] <= ms / 1000 && ms / 1000 < h[0] + w.interval);
+      return period ? { temp: period[1], icon: period[2], text: period[3] } : null;
+    }
     let best = null;
     for (const h of w.hours || []) if (!best || Math.abs(h[0] - ms / 1000) < Math.abs(best[0] - ms / 1000)) best = h;
     return best && Math.abs(best[0] - ms / 1000) <= (live ? 3600 : 2700) ? { temp: best[1], icon: best[2], text: best[3] } : null;
@@ -2445,13 +2574,13 @@
   function wcScrubText() {
     if (!stTool.wcAt) return ['现在', '拖动滑块，换算别的时间'];
     const at = new Date(stTool.wcAt), mins = Math.round((stTool.wcAt - Math.floor(Date.now() / 60000) * 60000) / 60000);
-    const x = wcCompute(at, wcLocalTz(), stTool.wcHour12, wcDayNum(new Date()), -at.getTimezoneOffset(), false);
+    const x = wcCompute(at, wcLocalTz(), stTool.wcHour12, wcDayNum(new Date()), wcLocalParts(at).offsetMin, false);
     const when = x ? `本地${x.rel} ${x.ampm ? `${x.ampm} ` : ''}${x.hm}` : '换算中';
     return [when, mins ? `比现在${mins > 0 ? '晚' : '早'} ${wcFmtHours(mins)}` : '就是现在'];
   }
 
-  async function ensureWorldClock() {
-    if (stTool.wcLoaded) return;
+  async function ensureWorldClock(recheck = false) {
+    if (stTool.wcLoaded && !recheck) return;
     if (!wcLoading) {
       const seq0 = wcSaveSeq;
       wcLoading = apiGetCached('/api/home/worldclock')
@@ -2487,7 +2616,7 @@
       }
       return r;
     } catch (e) {
-      if (seq === wcSaveSeq) toast((e && e.message) || '保存世界时钟失败');
+      if (seq === wcSaveSeq) toast((e && e.message) || '保存世界时钟失败', 'error');
       return null;
     }
   }
@@ -2511,12 +2640,9 @@
   }
 
   function wcLocalRef(nowReal, refTarget) {
-    const ltz = wcLocalTz();
-    const nowP = wcParts(nowReal, ltz);
-    const refP = wcParts(refTarget || nowReal, ltz);
-    const localDayNum = nowP ? nowP.dayNum : Math.floor(Date.UTC(nowReal.getFullYear(), nowReal.getMonth(), nowReal.getDate()) / 86400000);
-    const localOffMin = refP ? refP.offsetMin : -(refTarget || nowReal).getTimezoneOffset();
-    return { localDayNum, localOffMin };
+    const nowP = wcLocalParts(nowReal);
+    const refP = refTarget && refTarget !== nowReal ? wcLocalParts(refTarget) : nowP;
+    return { localDayNum: nowP.dayNum, localOffMin: refP.offsetMin };
   }
 
   // ---- 昼夜地图：陆地点阵 144×55，每格 2.5°，左上角是西经 30°、北纬 80°（自己照经纬度描的轮廓） ----
@@ -2524,7 +2650,11 @@
   const WC_MAP_PAL = {
     dark: { sea: [[10, 16, 30], [22, 50, 76]], land: [[58, 74, 108], [244, 205, 118]], line: 'rgba(180,191,212,.8)', pin: '#84eefb', ring: '#0a101c' },
     light: { sea: [[150, 165, 194], [222, 236, 240]], land: [[78, 94, 132], [190, 132, 34]], line: 'rgba(40,44,52,.65)', pin: '#085c69', ring: '#ffffff' },
+    // 窗景：不要蓝，海和卡片一个调子，只有白天的陆地是暖色
+    vdark: { sea: [[24, 29, 46], [40, 47, 68]], land: [[86, 98, 128], [255, 212, 138]], line: 'rgba(214,220,234,.8)', pin: '#ffffff', ring: '#161a28' },
+    vlight: { sea: [[204, 212, 222], [238, 242, 247]], land: [[128, 142, 160], [201, 132, 30]], line: 'rgba(40,52,64,.65)', pin: '#12212f', ring: '#ffffff' },
   };
+  const wcMapLook = light => (document.documentElement.dataset.homeTheme === 'vista' ? 'v' : '') + (light ? 'light' : 'dark');
   let wcMapImg = null, wcPins = [];
 
   function wcMapXy(ll, W) {
@@ -2574,10 +2704,10 @@
 
   // 全是黑夜、全是白天的两张底图先画好留着：拖滑块时只算哪里是白天，把白天那张按深浅叠上去（一个个点重画要三百多毫秒）
   function wcMapLayers(cell, light) {
-    const { w, h, rows } = WC_LAND, W = cell * w, H = cell * h, sig = `${cell}|${light}`;
+    const { w, h, rows } = WC_LAND, W = cell * w, H = cell * h, sig = `${cell}|${wcMapLook(light)}`;
     if (wcMapImg && wcMapImg.sig === sig) return wcMapImg;
     const mk = (a, b) => { const c = document.createElement('canvas'); c.width = a; c.height = b; return c; };
-    const land = mk(w, h), lg = land.getContext('2d'), px = lg.createImageData(w, h), pal = light ? WC_MAP_PAL.light : WC_MAP_PAL.dark;
+    const land = mk(w, h), lg = land.getContext('2d'), px = lg.createImageData(w, h), pal = WC_MAP_PAL[wcMapLook(light)];
     for (let i = 0; i < w * h; i++) px.data[i * 4 + 3] = parseInt(rows[i >> 2], 16) >> (3 - (i & 3)) & 1 ? 255 : 0;
     lg.putImageData(px, 0, 0);
     const paint = k => {
@@ -2600,7 +2730,7 @@
     if (!cv || !cv.clientWidth) return;
     const { w, h, lon, lat, step } = WC_LAND, cell = Math.max(1, Math.floor(cv.clientWidth / w)), W = cell * w, H = cell * h;
     if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
-    const light = document.documentElement.dataset.theme === 'light', pal = light ? WC_MAP_PAL.light : WC_MAP_PAL.dark;
+    const light = document.documentElement.dataset.theme === 'light', pal = WC_MAP_PAL[wcMapLook(light)];
     const { night, day, mix, mask } = wcMapLayers(cell, light);
     const sun = wcSunPos(ms), R = Math.PI / 180, sd = Math.sin(sun.dec * R), cd = Math.cos(sun.dec * R);
     const cosH = [], sg = mask.getContext('2d'), img = sg.createImageData(w, h);
@@ -2664,8 +2794,10 @@
     if (!box) return;
     const n = wcWeatherAt(w, date.getTime(), !stTool.wcAt), range = n ? wcDayRange(w, x.ymd, n.temp) : '';
     const none = { day: '白天', twi: x.mins < sky.noon ? '天蒙蒙亮' : '天快黑了', night: '夜里' }[phase];
-    const more = n && n.feels !== undefined && n.feels !== null ? `体感 ${n.feels}° · 湿度 ${n.humidity}%` : '';
-    const key = n ? `${n.icon}|${n.temp}|${n.text}|${range}|${more}` : phase + none;
+    const more = n ? [n.feels != null ? `体感 ${n.feels}°` : '', n.humidity != null ? `湿度 ${n.humidity}%` : ''].filter(Boolean).join(' · ') : '';
+    const forecast = n && (n !== w.now || n.source === 'met_no' || n.source === 'seven_timer');
+    const label = n ? (forecast ? '预报 · ' : '') + (n.text || '--') : none;
+    const key = n ? `${n.icon}|${n.temp}|${label}|${range}|${more}` : phase + none;
     if (box._k === key) return;
     box._k = key;
     box.classList.toggle('none', !n);
@@ -2675,7 +2807,7 @@
       box.querySelector('.wc-wx-i').innerHTML = n ? wIcon(n.icon) : { day: ICO_SUN, twi: ICO_TWI, night: ICO_MOON }[phase];
     }
     wcPut(box, '.wc-wx-t', n ? `${n.temp}°` : '');
-    wcPut(box, '.wc-wx-d', n ? n.text : none);
+    wcPut(box, '.wc-wx-d', label);
     wcPut(box, '.wc-wx-r', range);
     wcPut(box, '.wc-wx-x', more);
   }
@@ -2731,14 +2863,17 @@
     $('tlWcPane').classList.toggle('wc-away', on);
     const v = String(on ? Math.round((stTool.wcAt - base) / WC_QUARTER) * 15 : 0);
     if (sld.value !== v) sld.value = v;
-    const key = `${base}|${stTool.wcHour12}`;
+    const key = `${base}|${stTool.wcHour12}|${wcLocalTz()}`;
     if (ruler.dataset.k === key) return;
     ruler.dataset.k = key;
-    const off = -new Date(base).getTimezoneOffset() * 60000, t0 = base - WC_HALF_DAY, today = wcDayNum(new Date());
+    const t0 = base - WC_HALF_DAY, today = wcDayNum(new Date());
     let html = '<i class="now" style="left:50%"></i>';
-    for (let t = Math.ceil((t0 + off) / 3600000) * 3600000; t <= t0 + off + 86400000; t += 3600000) {
-      const h = Math.round(t / 3600000) % 24, pos = (t - t0 - off) / 864000, big = h % 3 === 0;
-      const day = Math.floor(t / 86400000) - today;
+    for (let t = t0; t <= t0 + 86400000;) {
+      const { h, mi, dayNum } = wcLocalParts(new Date(t));
+      const pos = (t - t0) / 864000, big = h % 3 === 0;
+      t += (60 - mi) * 60000;
+      if (mi !== 0) continue;
+      const day = dayNum - today;
       const txt = !h ? (day > 0 ? '明天' : '今天') : (stTool.wcHour12 ? (h === 12 ? '中午' : `${h < 12 ? '上午' : '下午'}${h % 12}点`) : `${h}:00`);
       html += `<i class="${big ? 'big' : ''}" style="left:${pos.toFixed(2)}%"></i>`;
       if (big && pos > 2.5 && pos < 97.5) html += `<b class="${h ? '' : 'day'}" style="left:${pos.toFixed(2)}%">${txt}</b>`;
@@ -2982,6 +3117,15 @@
       });
       if ($('wcResetBtn')) bindFastPress($('wcResetBtn'), async () => {
         blurSearch();
+        // 自己排过的城市一点就全没了，所以要点两下
+        const mine = stTool.wcCities.some(tz => !WC_HOME6.includes(tz)) || stTool.wcCities.some((tz, i) => tz !== WC_HOME6[i]);
+        const btn = $('wcResetBtn');
+        if (stTool.wcCities.length && mine && !wcResetArmTimer) {
+          btn.textContent = `再点一下，换掉现在的 ${stTool.wcCities.length} 个`;
+          wcResetArmTimer = setTimeout(() => { wcResetArmTimer = 0; if (btn.isConnected) btn.textContent = '恢复默认 6 城'; }, 3000);
+          return;
+        }
+        clearTimeout(wcResetArmTimer); wcResetArmTimer = 0;
         const r = await postWorldClock({ action: 'reset' });
         if (r && wcSyncActivePage()) { toast('已恢复默认 6 个城市'); renderWcPane({ keep: true }); }
       });
@@ -2993,22 +3137,27 @@
         if (inp) inp.value = '';
         refreshPick();
       });
+      let wcPickBusy = false;
       if ($('wcPickWrap')) $('wcPickWrap').addEventListener('click', async e => {
+        if (wcPickBusy) return;
         const btn = e.target.closest('[data-wcpick]');
         if (!btn) return;
         const tz = btn.dataset.wcpick;
         const exists = stTool.wcCities.includes(tz);
         if (!exists && stTool.wcCities.length >= 16) { toast('最多添加 16 个城市'); return; }
-        const r = await postWorldClock({ action: exists ? 'remove' : 'add', tz });
-        if (!r || !wcSyncActivePage()) return;
-        toast(exists ? `已移除 ${wcCityMeta(tz).zh}` : `已添加 ${wcCityMeta(tz).zh}`);
-        if (stTool.wcView !== 'add') {
-          renderWcPane({ keep: true });
-          return;
-        }
-        refreshPick();
-        const tabBtn = document.querySelector('#wcTopBar [data-wcv="clocks"]');
-        if (tabBtn) tabBtn.textContent = `我的时钟 (${stTool.wcCities.length})`;
+        wcPickBusy = true;
+        try {
+          const r = await postWorldClock({ action: exists ? 'remove' : 'add', tz });
+          if (!r || !wcSyncActivePage()) return;
+          toast(exists ? `已移除 ${wcCityMeta(tz).zh}` : `已添加 ${wcCityMeta(tz).zh}`);
+          if (stTool.wcView !== 'add') {
+            renderWcPane({ keep: true });
+            return;
+          }
+          refreshPick();
+          const tabBtn = document.querySelector('#wcTopBar [data-wcv="clocks"]');
+          if (tabBtn) tabBtn.textContent = `我的时钟 (${stTool.wcCities.length})`;
+        } finally { wcPickBusy = false; }
       });
       return;
     }
@@ -3108,6 +3257,13 @@
 
   window.resetWorldClockPreview = () => {
     stTool.wcAt = 0;
+    schedDrafts.clear();
+    disarmClear();
+    stTool.scEdit = false;   // 离开工具箱就退出排课，下次进来碰一下格子不会改到课表
+    // 潮汐也一样：离开工具箱就回到今天、现在（在工具箱里换标签再回来还留着）
+    stTool.tdScrubMin = null;
+    const today = tdIsoDate(0);
+    if (stTool.tdDate && stTool.tdDate !== today) { stTool.tdDate = today; stTool.tdData = null; }
   };
   window.syncWorldClockTheme = () => {
     wcMapImg = null;
@@ -3124,15 +3280,23 @@
     if (dcIme && dcIme.py) { setDictPy(''); return true; }
     return false;
   };
+  let wcResetArmTimer = 0;
   window.stopStudyAudio = stopDictAudio;
   window.stopStudyTools = () => {
     if (dcIme && dcIme.py) setDictPy('');
+    clearTimeout(dictTimer);
+    dictTimer = 0;
+    stTool.lookupSeq++;
+    disarmClear();
     stopDictAudio(true);
     stopFxTimer();
     stopWcTimer();
     stopTideTimer();
     clearTimeout(tideSearchTimer);
     tideSearchTimer = 0;
+    clearTimeout(wcResetArmTimer);
+    wcResetArmTimer = 0;
+    if (wcRaf) { cancelAnimationFrame(wcRaf); wcRaf = 0; }
     if (tideDragRaf) { cancelAnimationFrame(tideDragRaf); tideDragRaf = 0; }
     wcMapImg = null;
   };
@@ -3141,19 +3305,17 @@
     const tool = $('toolPage').dataset.tool;
     if (tool === 'tide') {
       startTideTimer();
-      const todayIso = tdIsoDate(0);
-      if (stTool.tdTodayIso && stTool.tdTodayIso !== todayIso) {
-        stTool.tdTodayIso = todayIso;
-        stTool.tdDate = todayIso;
-        stTool.tdScrubMin = null;
-        stTool.tdData = null;
-        tdClientCache.clear();
-        loadTideData(false);
-      } else if (!stTool.tdData) {
-        loadTideData(false);
-      } else if (stTool.tdScrubMin === null) {
-        updateTideCursorDom(true);
-      }
+      const prevSig = JSON.stringify([stTool.tdActive, stTool.tdStations]);
+      ensureTideConfig(true).then(() => {
+        if (!tlOpen() || $('toolPage').dataset.tool !== 'tide') return;
+        const changed = JSON.stringify([stTool.tdActive, stTool.tdStations]) !== prevSig;
+        if (changed) stTool.tdData = null;
+        if (changed || tdRollDay() || !stTool.tdData) {
+          loadTideData(false);
+        } else if (stTool.tdScrubMin === null) {
+          updateTideCursorDom(true);
+        }
+      });
       return;
     }
     if (tool === 'worldclock') {
@@ -3161,13 +3323,14 @@
       updateWcTimes();
       wcLoadWeather();
       const seq0 = wcSaveSeq;
-      const prevSig = JSON.stringify([stTool.wcHour12, stTool.wcCities]);
+      const prevSig = JSON.stringify([stTool.wcHour12, stTool.wcCities, stTool.wcServerLocalTz || '']);
       apiGetCached('/api/home/worldclock').then(j => {
         if (seq0 !== wcSaveSeq || !j || !Array.isArray(j.cities)) return;
         stTool.wcCities = j.cities.slice();
         stTool.wcHour12 = !!j.hour12;
+        if (j.local_tz) stTool.wcServerLocalTz = j.local_tz;
         stTool.wcLoaded = true;
-        if (wcSyncActivePage() && JSON.stringify([stTool.wcHour12, stTool.wcCities]) !== prevSig) {
+        if (wcSyncActivePage() && JSON.stringify([stTool.wcHour12, stTool.wcCities, stTool.wcServerLocalTz || '']) !== prevSig) {
           if (stTool.wcView === 'add' && $('wcSearchInp') && document.activeElement === $('wcSearchInp')) {
             const tabBtn = document.querySelector('#wcTopBar [data-wcv="clocks"]');
             if (tabBtn) tabBtn.textContent = `我的时钟 (${stTool.wcCities.length})`;
@@ -3179,26 +3342,86 @@
       return;
     }
     if (tool === 'sched') {
-      const seq0 = schedSaveSeq;
-      apiGetCached('/api/home/schedules').then(j => {
-        if (seq0 !== schedSaveSeq) return;
-        if (j && Array.isArray(j.kids)) {
-          stTool.schedData = { version: j.version || 2, kids: JSON.parse(JSON.stringify(j.kids)) };
-          window.__tsSchedKids = j.kids.map(k => k.name).filter(Boolean);
-          if (tlOpen() && $('toolPage').dataset.tool === 'sched') renderSchedPane({ keep: true });
+      ensureSchedules();
+      return;
+    }
+    if (tool === 'dict') {
+      const prevVc = JSON.stringify(stTool.vocab);
+      ensureVocab(true).then(() => {
+        if (!tlOpen() || $('toolPage').dataset.tool !== 'dict') return;
+        if (JSON.stringify(stTool.vocab) !== prevVc) {
+          if (stTool.dictTab === 'vocab') renderDictPane({ keep: true });
+          else syncVocabUi();
         }
-      }).catch(() => {});
+      });
       return;
     }
     if (tool !== 'fx') return;
     startFxTimer();
     const ageSec = stTool.fxMeta.updated_at ? (Date.now() / 1000 - stTool.fxMeta.updated_at) : 999999;
-    if (!stTool.fxRates || ageSec >= 12 * 3600) loadFxRates(false);
+    if (!stTool.fxRates || stTool.fxMeta.offline || ageSec >= 12 * 3600) loadFxRates(false);
   };
 
   /* ---------- 潮汐预报（24h 可拖动准星曲线 · 涨落速率 · 高低潮表 · 月相 · 海边气象） ---------- */
-  let tideCfgLoading = null, tideSearchTimer = 0, tideFetchSeq = 0, tideSearchSeq = 0, tideDragRaf = 0, tideTickT = 0, tideRt = null;
+  let tideCfgLoading = null, tideCfgSeq = 0, tideSearchTimer = 0, tideFetchSeq = 0, tideSearchSeq = 0, tideDragRaf = 0, tideTickT = 0, tideRt = null;
   const tdClientCache = new Map(); // "sid|date" -> { at, data }
+
+  // 2026-12-23 Claude r108：潮汐表按站点当地写，「今天」「现在」也按站点算（国内沿海都是北京时间）。
+  // 大屏切到别的时区时，原来拿大屏的日期去查，差一天就查不到，整页变成离线估算，准星也指着错的钟点。
+  function tdOffMin() {
+    const st = stTool.tdStations.find(s => s.id === stTool.tdActive) || (stTool.tdData && stTool.tdData.station) || {};
+    const hasLat = st.lat !== '' && st.lat != null, hasLon = st.lon !== '' && st.lon != null;
+    const lat = Number(st.lat), lon = Number(st.lon), known = hasLat && hasLon && Number.isFinite(lat) && Number.isFinite(lon);
+    return !known || (lat >= 3 && lat <= 54 && lon >= 73 && lon <= 136) ? 480 : -new Date().getTimezoneOffset();
+  }
+  function tdNow(offsetDays = 0) {
+    const d = new Date(), shift = tdOffMin() + d.getTimezoneOffset();
+    if (shift) d.setTime(d.getTime() + shift * 60000);
+    if (offsetDays) d.setDate(d.getDate() + offsetDays);
+    return d;
+  }
+  // 站点换了一天（页面开着过零点，或者隔天再打开）：回到今天，昨天的日期和数据不留在页面上
+  function tdRollDay() {
+    const todayIso = tdIsoDate(0), rolled = !!stTool.tdTodayIso && stTool.tdTodayIso !== todayIso;
+    stTool.tdTodayIso = todayIso;
+    if (!rolled && stTool.tdDate && stTool.tdDate >= todayIso) return false;
+    stTool.tdDate = todayIso;
+    stTool.tdScrubMin = null;
+    stTool.tdData = null;
+    if (rolled) tdClientCache.clear();
+    return rolled;
+  }
+  // 最后一个高低潮过去以后，接着说第二天的头一个（和这一天的数据一样走服务端缓存，只多取一次）
+  let tdPeekKey = '', tdPeekFailAt = 0;
+  function tdNextDayFirst() {
+    const d0 = stTool.tdData;
+    if (!d0 || d0.offline || !d0.date) return null;
+    const p = String(d0.date).split('-').map(Number), n = new Date(p[0], p[1] - 1, p[2] + 1);
+    const iso = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}-${String(n.getDate()).padStart(2, '0')}`;
+    const sid = d0.station && d0.station.id, key = `${sid}|${iso}`, hit = tdClientCache.get(key);
+    if (hit) {
+      const f = (hit.data.table || []).map(x => ({ m: tdParseHm(x && x.time), t: x && x.type, tm: x && x.time })).filter(x => x.m !== null).sort((a, b) => a.m - b.m)[0];
+      return f || null;
+    }
+    if (tdPeekKey !== key && Date.now() - tdPeekFailAt >= 60000 && d0.date === tdIsoDate(0)) {
+      tdPeekKey = key;
+      api(`/api/home/tide/data?station=${encodeURIComponent(sid)}&date=${iso}`).then(j => {
+        if (!j || j.offline) {
+          if (tdPeekKey === key) tdPeekKey = '';
+          tdPeekFailAt = Date.now();
+          return;
+        }
+        tdPeekFailAt = 0;
+        if (tdClientCache.size >= 16) tdClientCache.delete(tdClientCache.keys().next().value);
+        tdClientCache.set(key, { at: Date.now(), data: j });
+        if (tlOpen() && $('toolPage').dataset.tool === 'tide' && stTool.tdView === 'chart' && stTool.tdData === d0) updateTideCursorDom(true);
+      }).catch(() => {
+        if (tdPeekKey === key) tdPeekKey = '';
+        tdPeekFailAt = Date.now();
+      });
+    }
+    return null;
+  }
 
   function stopTideTimer() {
     if (tideTickT) { clearInterval(tideTickT); tideTickT = 0; }
@@ -3208,16 +3431,7 @@
     stopTideTimer();
     tideTickT = setInterval(() => {
       if (!tlOpen() || $('toolPage').dataset.tool !== 'tide' || document.hidden) return;
-      const todayIso = tdIsoDate(0);
-      if (stTool.tdTodayIso && stTool.tdTodayIso !== todayIso) {
-        stTool.tdTodayIso = todayIso;
-        stTool.tdDate = todayIso;
-        stTool.tdScrubMin = null;
-        stTool.tdData = null;
-        tdClientCache.clear();
-        loadTideData(false);
-        return;
-      }
+      if (tdRollDay()) { loadTideData(false); return; }
       if (stTool.tdView === 'chart' && stTool.tdData && stTool.tdScrubMin === null) {
         updateTideCursorDom(false);
       }
@@ -3225,8 +3439,7 @@
   }
 
   function tdIsoDate(offsetDays = 0) {
-    const d = new Date();
-    d.setDate(d.getDate() + offsetDays);
+    const d = tdNow(offsetDays);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
 
@@ -3235,8 +3448,7 @@
     const out = [];
     // QWeather /v7/ocean/tide covers today through +9 days; show today + next 6 days (all 7 live)
     for (let i = 0; i <= 6; i++) {
-      const d = new Date();
-      d.setDate(d.getDate() + i);
+      const d = tdNow(i);
       const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
       const lbl = i === 0 ? '今天' : (i === 1 ? '明天' : (i === 2 ? '后天' : wks[d.getDay()]));
       out.push({ iso, day: d.getDate(), lbl });
@@ -3252,12 +3464,13 @@
     return hh * 60 + mm;
   }
 
-  async function ensureTideConfig() {
-    if (stTool.tdLoaded) return;
+  async function ensureTideConfig(recheck = false) {
+    if (stTool.tdLoaded && !recheck) return;
     if (!tideCfgLoading) {
+      const seq0 = tideCfgSeq;
       tideCfgLoading = apiGetCached('/api/home/tide/config')
         .then(j => {
-          if (j && Array.isArray(j.stations)) {
+          if (seq0 === tideCfgSeq && j && Array.isArray(j.stations)) {
             stTool.tdStations = j.stations.slice();
             stTool.tdActive = j.active || (j.stations[0] && j.stations[0].id) || 'P2951';
             stTool.tdLoaded = true;
@@ -3270,9 +3483,11 @@
   }
 
   async function postTideConfig(payload) {
+    const seq = ++tideCfgSeq;
     try {
       const r = await api('/api/home/tide/config', payload);
       tlGetEtags.delete('/api/home/tide/config');
+      if (seq !== tideCfgSeq) return null;
       if (r && Array.isArray(r.stations)) {
         stTool.tdStations = r.stations.slice();
         stTool.tdActive = r.active || (r.stations[0] && r.stations[0].id) || stTool.tdActive;
@@ -3280,18 +3495,19 @@
       }
       return r;
     } catch (e) {
-      toast((e && e.message) || '保存潮汐站点失败');
+      if (seq === tideCfgSeq) toast((e && e.message) || '保存潮汐站点失败', 'error');
       return null;
     }
   }
 
   async function loadTideData(force = false) {
-    const todayIso = tdIsoDate(0);
-    stTool.tdTodayIso = todayIso;
-    if (!stTool.tdDate) stTool.tdDate = todayIso;
+    tdRollDay();
     const ckey = `${stTool.tdActive}|${stTool.tdDate}`;
-    if (force) tdClientCache.delete(ckey);
-    else {
+    if (force) {
+      tdClientCache.delete(ckey);
+      tdPeekKey = '';
+      tdPeekFailAt = 0;
+    } else {
       const hit = tdClientCache.get(ckey);
       if (hit && (Date.now() - hit.at) < 300000) {
         stTool.tdData = hit.data;
@@ -3304,6 +3520,8 @@
     const seq = ++tideFetchSeq;
     stTool.tdLoading = true;
     stTool.tdErr = '';
+    const refBtn = $('tdRefBtn');
+    if (force && refBtn) { refBtn.textContent = '刷新中…'; refBtn.disabled = true; }
     if (tlOpen() && $('toolPage').dataset.tool === 'tide' && stTool.tdView === 'chart' && !stTool.tdData) renderTidePane();
     try {
       const q = `station=${encodeURIComponent(stTool.tdActive)}&date=${encodeURIComponent(stTool.tdDate)}${force ? '&refresh=1' : ''}`;
@@ -3321,6 +3539,11 @@
       stTool.tdLoading = false;
       stTool.tdErr = (e && e.message) || '潮汐数据加载失败';
       if (tlOpen() && $('toolPage').dataset.tool === 'tide' && stTool.tdView === 'chart') renderTidePane();
+    } finally {
+      if (seq === tideFetchSeq) {
+        const b = $('tdRefBtn');
+        if (b) { b.textContent = '刷新'; b.disabled = false; }
+      }
     }
   }
 
@@ -3365,12 +3588,18 @@
       .map(x => ({ m: tdParseHm(x && x.time), t: x && x.type, tm: x && x.time }))
       .filter(x => x.m !== null)
       .sort((a, b) => a.m - b.m);
-    const nxt = list.find(x => x.m > curM);
-    if (!nxt) return list.length ? '本日高低潮已全部结束' : '';
+    let nxt = list.find(x => x.m > curM), late = '';
+    if (!nxt && list.length) {
+      const f = tdNextDayFirst();
+      if (!f) return '本日高低潮已全部结束';
+      nxt = { ...f, m: f.m + 1440 };
+      late = stTool.tdDate === tdIsoDate(0) ? '明天 ' : '第二天 ';
+    }
+    if (!nxt) return '';
     const diff = nxt.m - curM;
     const hh = Math.floor(diff / 60), mm = diff % 60;
     const dur = hh > 0 ? (mm > 0 ? `${hh}小时${mm}分` : `${hh}小时`) : `${mm}分钟`;
-    return `距下次${nxt.t === 'H' ? '满潮' : '干潮'} ${nxt.tm} 还有 ${dur}`;
+    return `距下次${nxt.t === 'H' ? '满潮' : '干潮'} ${late}${nxt.tm} 还有 ${dur}`;
   }
 
   function tdEvalAt(pts, minute) {
@@ -3401,7 +3630,7 @@
   function tdActiveMin() {
     if (stTool.tdScrubMin !== null) return stTool.tdScrubMin;
     if (stTool.tdDate === tdIsoDate(0)) {
-      const now = new Date();
+      const now = tdNow();
       return now.getHours() * 60 + now.getMinutes();
     }
     return 12 * 60;
@@ -3692,7 +3921,7 @@
     const hFull = `${hStr}米`;
     if (last.hTxt !== hFull) {
       last.hTxt = hFull;
-      if (rt.nowH) rt.nowH.textContent = hFull;
+      if (rt.nowH) rt.nowH.innerHTML = `${hStr}<i>米</i>`;
     }
 
     const ar = Math.abs(curEv.rate);
@@ -3778,7 +4007,7 @@
   function renderTidePane(opt) {
     const pane = $('tlTidePane');
     if (!pane) return;
-    if (!stTool.tdDate) stTool.tdDate = tdIsoDate(0);
+    tdRollDay();
 
     const stPills = stTool.tdStations.map(s =>
       `<button type="button" class="tl-subpill${stTool.tdView === 'chart' && stTool.tdActive === s.id ? ' td-on' : ''}" data-tdst="${esc(s.id)}">${esc(s.name)}</button>`
@@ -3821,41 +4050,46 @@
         }
       };
       if ($('tdBackChart')) bindFastPress($('tdBackChart'), backToChart);
+      let tdPickBusy = false;
       if ($('tdPickWrap')) $('tdPickWrap').addEventListener('click', async e => {
+        if (tdPickBusy) return;
         const btn = e.target.closest('[data-tdpick]');
         if (!btn) return;
         const sid = btn.dataset.tdpick;
         const exists = stTool.tdStations.some(s => s.id === sid);
-        if (exists) {
-          if (stTool.tdStations.length <= 1) { toast('至少保留 1 个潮汐站点'); return; }
-          const r = await postTideConfig({ action: 'remove', id: sid });
-          if (r) {
-            toast('已取消收藏');
-            const stBar = $('tdStBar');
-            if (stBar) {
-              stBar.innerHTML = stTool.tdStations.map(s =>
-                `<button type="button" class="tl-subpill" data-tdst="${esc(s.id)}">${esc(s.name)}</button>`
-              ).join('');
+        tdPickBusy = true;
+        try {
+          if (exists) {
+            if (stTool.tdStations.length <= 1) { toast('至少保留 1 个潮汐站点'); return; }
+            const r = await postTideConfig({ action: 'remove', id: sid });
+            if (r) {
+              toast('已取消收藏');
+              const stBar = $('tdStBar');
+              if (stBar) {
+                stBar.innerHTML = stTool.tdStations.map(s =>
+                  `<button type="button" class="tl-subpill" data-tdst="${esc(s.id)}">${esc(s.name)}</button>`
+                ).join('');
+              }
+              if (stTool.tdData && stTool.tdData.station && stTool.tdData.station.id === sid) {
+                stTool.tdData = null;
+              }
+              refreshTidePickList();
             }
-            if (stTool.tdData && stTool.tdData.station && stTool.tdData.station.id === sid) {
-              stTool.tdData = null;
+          } else {
+            const stObj = stTool.tdPickList.find(s => s.id === sid);
+            if (!stObj) return;
+            const r = await postTideConfig({ action: 'add', station: stObj });
+            if (r) {
+              toast(`已收藏并切换到 ${stObj.name}`);
+              stTool.tdView = 'chart';
+              stTool.tdScrubMin = null;
+              const hit = tdClientCache.get(`${stObj.id}|${stTool.tdDate || tdIsoDate(0)}`);
+              stTool.tdData = (hit && (Date.now() - hit.at) < 300000) ? hit.data : null;
+              renderTidePane();
+              loadTideData(false);
             }
-            refreshTidePickList();
           }
-        } else {
-          const stObj = stTool.tdPickList.find(s => s.id === sid);
-          if (!stObj) return;
-          const r = await postTideConfig({ action: 'add', station: stObj });
-          if (r) {
-            toast(`已收藏并切换到 ${stObj.name}`);
-            stTool.tdView = 'chart';
-            stTool.tdScrubMin = null;
-            const hit = tdClientCache.get(`${stObj.id}|${stTool.tdDate || tdIsoDate(0)}`);
-            stTool.tdData = (hit && (Date.now() - hit.at) < 300000) ? hit.data : null;
-            renderTidePane();
-            loadTideData(false);
-          }
-        }
+        } finally { tdPickBusy = false; }
       });
       return;
     }
@@ -3889,7 +4123,7 @@
       : ((isForage && meta.wins.length)
         ? `<div class="td-win-box"><span>推荐赶海窗口</span><span class="num">${esc(meta.wins.map(w => w.label).join(' / '))}</span></div>`
         : '');
-    const coordTxt = tdFormatCoords(stObj);
+    const coordTxt = tdFormatCoords(stObj) + (tdOffMin() + new Date().getTimezoneOffset() ? ' · 北京时间' : '');
     const tblHtml = (d.table || []).map(x => {
       const hi = x.type === 'H';
       const hVal = Number.isFinite(Number(x.height)) ? Number(x.height).toFixed(2) : '--';
@@ -3897,10 +4131,11 @@
     }).join('') || '<div class="tl-hint">暂无极值数据</div>';
 
     const wx = d.weather;
+    const coastalModel = wx && (wx.source === 'met_no' || wx.source === 'seven_timer');
     const wxHtml = wx ? `
       <section class="tl-card td-wx-card">
         <div class="td-wx-row">
-          <span>海边实况 · ${esc(wx.text || '--')} <span class="num">${esc(wx.temp || '--')}°C</span></span>
+          <span>${coastalModel ? '海边预报' : '海边实况'} · ${esc(wx.text || '--')} <span class="num">${esc(wx.temp || '--')}°C</span></span>
           <span class="td-wx-meta num">${esc(wx.wind_dir || '')} ${esc(wx.wind_scale || '--')}级 · ${esc(wx.wind_speed || '--')}km/h</span>
         </div>
         <div class="td-wx-meta num">气压 ${esc(wx.pressure || '--')} hPa · 相对湿度 ${esc(wx.humidity || '--')}%</div>
@@ -3933,10 +4168,12 @@
           <section class="tl-card td-now-card">
             <div class="td-now-top">
               <span class="td-now-hm num" id="tdNowHm">${esc(tdFmtMin(curM))}</span>
-              <span class="td-now-h num" id="tdNowH">${curEv.h.toFixed(2)}米</span>
+              <span class="td-now-h num" id="tdNowH">${curEv.h.toFixed(2)}<i>米</i></span>
             </div>
-            <div class="td-now-rate num" id="tdNowRate">${esc(meta.dir)} ${rSign}${curEv.rate.toFixed(2)}m/h</div>
-            <div class="td-now-next num" id="tdNowNext">${esc(tdNextTideText(d.table, curM))}</div>
+            <div class="td-now-line">
+              <div class="td-now-rate num" id="tdNowRate">${esc(meta.dir)} ${rSign}${curEv.rate.toFixed(2)}m/h</div>
+              <div class="td-now-next num" id="tdNowNext">${esc(tdNextTideText(d.table, curM))}</div>
+            </div>
             <div class="td-now-tags">
               <span class="td-act-pill ${isForage ? meta.forageCls : meta.act.cls}" id="tdActPill">${esc(isForage ? meta.forage : meta.act.lbl)}</span>
               <span class="td-act-pill" id="tdForagePill">${esc(isForage ? meta.act.lbl : meta.forage)}</span>
@@ -4103,11 +4340,12 @@
   };
 
   window.renderStudyTools = async tab => {
+    if (tab !== 'sched' && stTool.scClrArm) disarmClear();
     bindPressFx();
     if (tab !== 'fx') stopFxTimer();
     if (tab !== 'worldclock') { stopWcTimer(); stTool.wcAt = 0; wcMapImg = null; }
     if (tab !== 'tide') stopTideTimer();
-    if (tab !== 'dict') stopDictAudio();
+    if (tab !== 'dict') { clearTimeout(dictTimer); dictTimer = 0; stTool.lookupSeq++; stopDictAudio(); }
     if (tab === 'tide') {
       const firstInit = !stTool.tdLoaded;
       stTool.tdView = 'chart';
@@ -4117,7 +4355,7 @@
       }
       startTideTimer();
       renderTidePane();
-      await ensureTideConfig();
+      await ensureTideConfig(!firstInit);
       if (!tlOpen() || $('toolPage').dataset.tool !== 'tide') return;
       await loadTideData(false);
       return;
@@ -4128,12 +4366,12 @@
         await Promise.race([ensureWorldClock(), new Promise(r => setTimeout(r, 400))]);
         if (!wcSyncActivePage()) return;
       }
-      const prevSig = JSON.stringify([stTool.wcHour12, stTool.wcCities]);
+      const prevSig = JSON.stringify([stTool.wcHour12, stTool.wcCities, stTool.wcServerLocalTz || '']);
       renderWcPane();
       startWcTimer();
-      await ensureWorldClock();
+      await ensureWorldClock(!firstInit);
       if (wcSyncActivePage()) {
-        const nextSig = JSON.stringify([stTool.wcHour12, stTool.wcCities]);
+        const nextSig = JSON.stringify([stTool.wcHour12, stTool.wcCities, stTool.wcServerLocalTz || '']);
         if (firstInit || nextSig !== prevSig) {
           if (stTool.wcView === 'add' && $('wcSearchInp') && document.activeElement === $('wcSearchInp')) {
             const tabBtn = document.querySelector('#wcTopBar [data-wcv="clocks"]');
@@ -4177,7 +4415,14 @@
     }
     if (tab === 'dict') {
       renderDictPane();
-      if (!stTool.vocabLoaded) ensureVocab().then(() => { if (tlOpen() && $('toolPage').dataset.tool === 'dict') { if (stTool.dictTab === 'vocab') renderDictPane({ keep: true }); else syncVocabUi(); } });
+      const prevVc = JSON.stringify(stTool.vocab);
+      ensureVocab(stTool.vocabLoaded).then(() => {
+        if (!tlOpen() || $('toolPage').dataset.tool !== 'dict') return;
+        if (!prevVc || JSON.stringify(stTool.vocab) !== prevVc) {
+          if (stTool.dictTab === 'vocab') renderDictPane({ keep: true });
+          else syncVocabUi();
+        }
+      });
     }
   };
 })();

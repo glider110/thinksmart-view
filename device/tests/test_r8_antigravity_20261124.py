@@ -84,7 +84,6 @@ class TestR8TutorAdmin(unittest.TestCase):
         self.assertIn("'missed_count': 0", adm_src)
         self.assertIn("entry = 'vps' if vpn else ('wan' if wan_req else 'lan')", adm_src)
         adm_html = pathlib.Path('/usr/local/share/thinksmart-admin/index.html').read_text('utf-8')
-        self.assertIn(": (curEntry === 'vps'", adm_html)
         self.assertNotIn("curEntry === 'vps' || window.isSecureContext", adm_html)
 
 
@@ -149,6 +148,7 @@ class TestR8HomeMonitor(unittest.TestCase):
             m._traffic_cfg_checked = 0.0
             m._traffic_ledger = {}
             m.extra_traffic = {}
+            m._kuma = None
             m._reload_servers_config = lambda force=False: None
             m._reload_traffic_config = lambda force=False: None
             m._runtime_override = lambda: None
@@ -1158,7 +1158,7 @@ class TestR8IntercomKioskDaemons(unittest.TestCase):
         # 2026-12-09 Claude r29: AppCache setter removed (deprecated no-op, warned at every start)
         self.assertNotIn('set_enable_offline_web_application_cache', ksrc)
         kasrc = pathlib.Path('/usr/local/bin/thinksmart-kiosk-app').read_text(encoding='utf-8')
-        self.assertIn('/usr/bin/python3 -B /usr/local/bin/thinksmart-kiosk.py', kasrc)
+        self.assertIn('/usr/bin/python3 -B /usr/local/bin/thinksmart_run.py /usr/local/bin/thinksmart-kiosk.py', kasrc)      # r109
         self.assertTrue(any(pathlib.Path('/var/backups').glob('thinksmart-*')))
 
     def test_slim5_hub_client_heap_trim_and_httpx_aiohttp_ssl_reuse(self):

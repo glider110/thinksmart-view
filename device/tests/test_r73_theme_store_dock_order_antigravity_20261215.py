@@ -62,10 +62,10 @@ class ThemeStoreCoreTests(unittest.TestCase):
 
     def test_02_apply_update_preserves_cities_and_validates_inputs(self):
         orig = {'city': '杭州', 'extra_cities': ['北京', '三亚'], 'city_ids': {'北京': '101010100'}}
-        new_ord = ['settings', 'xiaozhi', 'music', 'photos', 'muse', 'focus', 'tools', 'messages', 'server', 'tutor']
+        new_ord = ['settings', 'xiaozhi', 'music', 'photos', 'muse', 'focus', 'tools', 'messages', 'server', 'market', 'tutor']
         updated, err, msg = self.themes.apply_theme_update(orig, {'theme_id': 'classic', 'dock_order': new_ord})
         self.assertIsNone(err)
-        self.assertIn('经典桌面', msg)
+        self.assertIn('所有主题共用', msg)
         self.assertEqual(updated['city'], '杭州')
         self.assertEqual(updated['extra_cities'], ['北京', '三亚'])
         self.assertEqual(updated['city_ids'], {'北京': '101010100'})
@@ -176,7 +176,10 @@ class ThemeStoreCoreTests(unittest.TestCase):
         m = re.search(r"const _TS_SHOT_ORDER = \[(.*?)\];", adm_html, re.S)
         self.assertIsNotNone(m, 'Missing _TS_SHOT_ORDER')
         shot_order = re.findall(r"'([a-z_]+)'", m.group(1))
-        self.assertEqual(shot_order, self.themes.default_dock_order('classic'), '截图里的底栏顺序和主题默认顺序不一样了：重新拍图')
+        # New, opt-in slots use generated icons instead of crops from the stock theme sheet.
+        self.assertIn('market', self.themes.default_dock_order('classic'))
+        self.assertIn('ts-vs-gen', adm_html)
+        self.assertEqual(shot_order, [k for k in self.themes.default_dock_order('classic') if k != 'market'], '截图里的底栏顺序和主题默认顺序不一样了：重新拍图')
         self.assertIn("_TS_PREVIEW_RENDERERS = {\n  classic: _tsPaintClassic,", adm_html)
         web_dir = ADMIN_HTML.parent
         for o in ('land', 'port'):
@@ -186,7 +189,10 @@ class ThemeStoreCoreTests(unittest.TestCase):
                 head = f.read_bytes()[:16]
                 self.assertEqual((head[:4], head[8:12]), (b'RIFF', b'WEBP'), f.name)
                 self.assertGreater(f.stat().st_size, 40_000, f.name)
-        # 后台只放行这一种图片名，别的（路径、别的后缀、别的方向）一律 404
+        self.assertIn('src="remote-mi-2.webp"', adm_html)
+        head = (web_dir / 'remote-mi-2.webp').read_bytes()[:16]
+        self.assertEqual((head[:4], head[8:12]), (b'RIFF', b'WEBP'))
+        # 主题预览只放行这一种图片名，别的（路径、别的后缀、别的方向）一律 404
         admin_src = ADMIN_PY.read_text(encoding='utf-8')
         m2 = re.search(r"^THEME_SHOT_RE = re\.compile\(r'([^']+)'\)", admin_src, re.M)
         self.assertIsNotNone(m2, 'Missing THEME_SHOT_RE in admin')
@@ -196,7 +202,7 @@ class ThemeStoreCoreTests(unittest.TestCase):
         for bad in ('theme-classic-side-dark.webp', 'theme-classic-land-dark.webp.bak', 'theme-../x-land-dark.webp',
                     'theme--land-dark.webp', 'index.html', 'theme-classic-land-dark.png'):
             self.assertIsNone(rx.fullmatch(bad), bad)
-        self.assertIn(r"r.add_get(r'/admin/{name:favicon\.svg|icon\.png|theme-[a-z0-9_-]+\.webp}', admin.asset)", admin_src)
+        self.assertIn(r"r.add_get(r'/admin/{name:favicon\.svg|icon\.png|remote-mi-2\.webp|theme-[a-z0-9_-]+\.webp}', admin.asset)", admin_src)
         # 效果图里底栏的尺寸来自大屏的 CSS：这几条一变，截图和 _TS_SHOT_GEO 就过时了
         home_html = HOME_HTML.read_text(encoding='utf-8')
         for rule in ('.dock.dock-10 { gap: 6px; }',
@@ -239,7 +245,7 @@ class ThemeStoreAdminApiTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(j1['active_theme'], 'classic')
                     self.assertTrue(j1['themes'][0]['is_default_order'])
 
-                    custom_ord = ['music', 'photos', 'xiaozhi', 'muse', 'focus', 'tools', 'messages', 'server', 'tutor', 'settings']
+                    custom_ord = ['music', 'photos', 'xiaozhi', 'muse', 'focus', 'tools', 'messages', 'server', 'market', 'tutor', 'settings']
                     r2 = await cl.post('/admin/api/themes', json={'theme_id': 'classic', 'dock_order': custom_ord}, headers=hdr)
                     self.assertEqual(r2.status, 200)
                     j2 = await r2.json()

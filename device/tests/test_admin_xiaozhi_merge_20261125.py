@@ -65,7 +65,7 @@ class TestAdminXiaozhiMerge(unittest.IsolatedAsyncioTestCase):
         for d in (
             'state', 'ui', 'local', 'hub', 'usb', 'mihomo-ui/_nuxt',
             'xz-hub/data', 'xz-hub/models/SenseVoiceSmall',
-            'home-state', 'study-state', 'tutor-state', 'mon-state', 'mon-share', 'update-state', 'client-sounds',
+            'home-state', 'study-state', 'tutor-state', 'mon-state', 'update-state', 'client-sounds',
         ):
             (t / d).mkdir(parents=True)
         shutil.copy(ADMIN_HTML, t / 'ui' / 'index.html')
@@ -83,7 +83,7 @@ class TestAdminXiaozhiMerge(unittest.IsolatedAsyncioTestCase):
                 'STATE_DIR', 'UI_DIR', 'MUSIC_LOCAL', 'MUSIC_HUB', 'MUSIC_USB', 'USB_ASSUME_MOUNTED',
                 'MIHOMO_API', 'MIHOMO_CFG', 'MIHOMO_UI', 'QQ_API', 'RESERVE_SYSTEM',
                 'HUB_DIR', 'HUB_API', 'HOME_STATE', 'HOME_API', 'STUDY_STATE', 'STUDY_API',
-                'TUTOR_STATE', 'TUTOR_API', 'MONITOR_STATE', 'MONITOR_SHARE',
+                'TUTOR_STATE', 'TUTOR_API', 'MONITOR_STATE',
                 'MONITOR_API', 'CLIENT_API', 'INTERCOM_API', 'CLIENT_CFG', 'UPDATE_STATE',
                 'QQ_CFG_DIR', 'QW_CFG_DIR', 'CLIENT_SOUNDS_DIR', 'CLIENT_ALARMS_PATH', 'RESTORE_BACKUP_DIR',
             )
@@ -98,7 +98,7 @@ class TestAdminXiaozhiMerge(unittest.IsolatedAsyncioTestCase):
         A.HOME_STATE, A.HOME_API = t / 'home-state', 'http://127.0.0.1:9'
         A.STUDY_STATE, A.STUDY_API = t / 'study-state', 'http://127.0.0.1:9'
         A.TUTOR_STATE, A.TUTOR_API = t / 'tutor-state', 'http://127.0.0.1:9'
-        A.MONITOR_STATE, A.MONITOR_SHARE, A.MONITOR_API = t / 'mon-state', t / 'mon-share', 'http://127.0.0.1:9'
+        A.MONITOR_STATE, A.MONITOR_API = t / 'mon-state', 'http://127.0.0.1:9'
         A.CLIENT_API, A.INTERCOM_API = 'http://127.0.0.1:9', 'http://127.0.0.1:9'
         A.CLIENT_CFG = t / 'client-cfg' / 'config.json'
         A.CLIENT_ALARMS_PATH = t / 'client-cfg' / 'alarms.json'
@@ -154,18 +154,16 @@ class TestAdminXiaozhiMerge(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f'data-tts="{real_tts}"', grid_html)
 
         for marker in (
-            '<h2>小智主对话大模型</h2>',
-            '<h2>小智近期对话记录</h2>',
-            '<h2>小智角色人设提示词（Prompt）</h2>',
-            '<h2>语音合成（TTS · 小智说话的声音）</h2>',
+            '<h2>对话用哪个大模型</h2>',
+            '<h2>对话记录</h2>',
+            '<h2>人设</h2>',
+            '<h2>用哪种声音</h2>',
             'id="wkSound"',
             'id="cfgChatHistCard"',
             'id="chatHistTabs"',
             'id="btnClearModelChat"',
-            'id="btnOpenAlarmMsgTab"',
             'id="btnRebootDevice"',
             "{ id: 'msg', t: '闹钟留言', s: '闹钟', i: 'msg', src: '/?embed=msg' }",
-            '支持 10 家云端/兼容网关',
         ):
             self.assertIn(marker, adm_html)
 

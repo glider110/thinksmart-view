@@ -73,7 +73,7 @@ class PolicyAndNightDndTests(unittest.TestCase):
         self.pol.invalidate_cache()
 
     def test_01_defaults_save_atomic_0600_and_validation(self):
-        self.assertEqual(len(self.pol.PERMISSION_SPECS), 22)
+        self.assertEqual(len(self.pol.PERMISSION_SPECS), 24)
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / 'sub' / 'muse_policy.json'
             snap = self.pol.public_snapshot(p)
@@ -219,6 +219,8 @@ class CommandsDescriptorContractTests(unittest.TestCase):
             'thinksmart.ops.ssh.json',
             'thinksmart.photo.control.json',
             'thinksmart.proxy.clash.json',
+            'thinksmart.family.json',
+            'thinksmart.storage.json',
             'thinksmart.sys.diag.json',
             'thinksmart.time.json',
             'thinksmart.tutor.history.json',
@@ -375,9 +377,10 @@ class UiContractsTests(unittest.TestCase):
             'musePerm_device_display', 'musePerm_device_music', 'musePerm_home_read', 'musePerm_home_write',
         ):
             self.assertIn(marker, adm_html)
-        ns_line = next(ln for ln in adm_html.splitlines() if 'const notSetting = new Set(' in ln)
-        for key in ('musePerm_notify_card', 'musePerm_device_display', 'musePerm_home_write', 'museDndEn', 'museDndUrgent'):
-            self.assertIn(key, ns_line)
+        # Muse 的权限有自己的保存条，不算进「设置」那条
+        policy = adm_html[adm_html.index('<section class="view" data-view="muse"'):adm_html.index('<section class="view" data-view="cfg"')]
+        for key in ('musePerm_notify_card', 'musePerm_device_display', 'musePerm_home_write', 'museDndEn', 'museDndUrgent', 'museSaveBar'):
+            self.assertIn(f'id="{key}"', policy)
         self.assertIn("window.addEventListener('load', () => { if (mpMuseOpen()) renderMuseStatus(false); });", home_html)
 
     def test_ota_parity_includes_policy_and_commands_d_restart(self):
@@ -629,7 +632,7 @@ class HookAppAndAdminEndToEndTests(unittest.TestCase):
                             self.assertEqual(mp_r.status, 200)
                             self.assertEqual(
                                 dispatch_mock.call_args.args,
-                                ('self.music.play', {'query': '雨声', 'sleep_minutes': 30, 'sleep_until': '23:30'}),
+                                ('self.music.play', {'query': '雨声', 'allow_open_ui': True, 'sleep_minutes': 30, 'sleep_until': '23:30'}),
                             )
                             self.assertEqual((await cli.post('/device/music', json={'action': 'play', 'query': '雨声', 'minutes': True})).status, 400)
                             self.assertEqual((await cli.post('/device/music', json={'action': 'ambient', 'preset': 'rain', 'layer_gain': 2.0})).status, 400)
@@ -834,7 +837,7 @@ class HookAppAndAdminEndToEndTests(unittest.TestCase):
                             self.assertEqual(st.status, 200)
                             sj = await st.json()
                             self.assertIn('policy', sj)
-                            self.assertEqual(len(sj['policy']['permission_specs']), 22)
+                            self.assertEqual(len(sj['policy']['permission_specs']), 24)
 
                             bad_cfg = await cli.post('/admin/api/muse/config', json={'night_dnd': {'start_hour': 99}}, headers=hdr)
                             self.assertEqual(bad_cfg.status, 400)
@@ -908,7 +911,7 @@ class HookAppAndAdminEndToEndTests(unittest.TestCase):
         msgs_store = [
             {'id': 'a1b2c3d4e501', 'text': '晚上吃饺子', 'who': '妈妈', 'source': 'phone', 'kind': 'text', 'at': 1797120020, 'read_at': None, 'due': None, 'fired': False},
             {'id': 'a1b2c3d4e502', 'text': '记得喝水', 'who': '爸爸', 'source': 'screen', 'kind': 'text', 'at': 1797120010, 'read_at': None, 'due': 1797123600, 'fired': False},
-            {'id': 'a1b2c3d4e503', 'text': '今晚吃什么', 'who': '萌萌', 'source': 'phone', 'kind': 'text', 'at': 1797120000, 'read_at': 1797120005, 'due': None, 'fired': False},
+            {'id': 'a1b2c3d4e503', 'text': '今晚吃什么', 'who': '姐姐', 'source': 'phone', 'kind': 'text', 'at': 1797120000, 'read_at': 1797120005, 'due': None, 'fired': False},
         ]
         home_calls = []
 

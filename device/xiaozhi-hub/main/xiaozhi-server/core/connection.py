@@ -195,6 +195,9 @@ class ConnectionHandler:
         self.first_activity_time = 0.0  # 记录首次活动的时间（毫秒）
         self.last_activity_time = 0.0  # 统一的活动时间戳（毫秒）
         self.vad_last_voice_time = 0.0  # 记录用户最后一次说话的时间（毫秒）
+        self._real_activity_at = 0.0  # 最后一次真有动静的时间（毫秒），见 _note_activity
+        self._kept_alive_at = None
+        self._reconnect_when_idle = False  # 对话中改了音色、识别引擎：聊完再请设备重连
         self.client_voice_stop = False
         self.last_is_voice = False
 
@@ -403,6 +406,19 @@ class ConnectionHandler:
         # 不需要绑定，继续处理消息
 
         if isinstance(message, (bytes, bytearray)):
+            # Manual remote PCM and its stop must stay on the same ordered
+            # WebSocket reader. The VAD worker may already own a queued tail
+            # when stop drains the queue. Keep this turn isolated from it.
+            pcm = getattr(self, "_remote_pcm", None)
+            if pcm is not None:
+                if (not self._client_listening or self.client_listen_mode != "manual"
+                        or not 0 < len(message) <= 1920 or len(message) % 2
+                        or len(pcm) + len(message) > 32000 * 30):
+                    self._remote_pcm_invalid = True
+                elif not self._remote_pcm_invalid:
+                    pcm.extend(message)
+                    self.last_activity_time = time.time() * 1000
+                return
             if self.vad is None or self.asr is None:
                 return
 
@@ -1238,6 +1254,8 @@ class ConnectionHandler:
             llm_messages = active_dlg.get_llm_dialogue_with_memory(
                 memory_str, {}, speaker_for_system, inject_current_time=True
             )
+            model_started = time.monotonic()
+            first_delta_ms = None
             if self.intent_type == "function_call" and functions:
                 # 使用支持functions的streaming接口
                 llm_responses = active_llm.response_with_functions(
@@ -1266,6 +1284,15 @@ class ConnectionHandler:
             if depth == 0:
                 reply_progress.cut(self, 0, sentence_id=current_sentence_id)
                 if not self._superseded(current_sentence_id):
+                    # [ThinkSmart r106] 和流式中途出错一样开口说一声：以前这里只发结束，屏幕前的人什么都听不到
+                    self.tts.tts_text_queue.put(
+                        TTSMessageDTO(
+                            sentence_id=current_sentence_id,
+                            sentence_type=SentenceType.MIDDLE,
+                            content_type=ContentType.TEXT,
+                            content_detail=get_system_error_response(self.config),
+                        )
+                    )
                     self.tts.tts_text_queue.put(
                         TTSMessageDTO(
                             sentence_id=current_sentence_id,
@@ -1303,6 +1330,8 @@ class ConnectionHandler:
                 for response in llm_responses:
                     if self._superseded(current_sentence_id):
                         break
+                    if first_delta_ms is None:
+                        first_delta_ms = round((time.monotonic() - model_started) * 1000)
                     if self.intent_type == "function_call" and functions:
                         if isinstance(response, dict):
                             content = response.get("content")
@@ -1412,6 +1441,8 @@ class ConnectionHandler:
                                 )
                             )
             finally:
+                if first_delta_ms is not None and depth == 0:
+                    self.logger.bind(tag=TAG).info(f"Voice timing assistant=xiaozhi first_delta_ms={first_delta_ms}")
                 close_gen = getattr(llm_responses, "close", None)
                 if callable(close_gen):
                     try:
@@ -2041,6 +2072,9 @@ class ConnectionHandler:
         self.client_have_voice = False
         self.client_voice_stop = False
         self._client_listening = False
+        self._remote_pcm = None
+        self._remote_asr_ready = None
+        self._remote_pcm_invalid = False
         self.client_voice_window.clear()
         self.last_is_voice = False
         self.vad_last_voice_time = 0.0
@@ -2070,15 +2104,54 @@ class ConnectionHandler:
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"Chat and close error: {str(e)}")
 
+    # [ThinkSmart r106] 设备一次最多收音 60 秒：这么久没有新的人声、也没有新消息，它早就不收音了
+    LISTEN_STALE_MS = 90_000
+    # 一轮回答里这么久一点动静都没有（没发出声音、没收到消息），就不再替它撑着连接。缪斯的云电脑可能要想几分钟
+    TURN_STALE_MS = 15 * 60_000
+
+    def in_conversation(self) -> bool:
+        """这条连接上现在有没有对话：在说、在听、有人说话、正在识别或处理。"""
+        return bool(
+            getattr(self, "client_is_speaking", False)
+            or getattr(self, "client_have_voice", False)
+            or getattr(self, "_client_listening", False)
+            or getattr(self, "_turn_processing", False)
+        )
+
+    def _note_activity(self, now_ms: float) -> None:
+        """[ThinkSmart r106] 空闲计时，每 10 秒算一次。正在说话、正在回答时不算空闲，但两种标记都可能永远留着：
+        设备在一句话中间停止收音时，“有人在说话”再也等不到结束（有过一条连接这样挂了两个小时，
+        里面的日期、音色都是旧的）；一轮回答半路断掉时，“正在回答”也没人清。太久没有真动静就不再信它们。"""
+        if self.last_activity_time != self._kept_alive_at:
+            self._real_activity_at = self.last_activity_time
+        if getattr(self, "client_have_voice", False) or getattr(self, "_client_listening", False):
+            heard_at = max(self._real_activity_at, float(getattr(self, "vad_last_voice_time", 0) or 0))
+            if now_ms - heard_at > self.LISTEN_STALE_MS:
+                self.logger.bind(tag=TAG).info("设备早已停止收音，清掉“正在听”的标记")
+                self.reset_audio_states()
+        if getattr(self, "client_have_voice", False) or (
+            getattr(self, "client_is_speaking", False)
+            and now_ms - self._real_activity_at < self.TURN_STALE_MS
+        ):
+            self.last_activity_time = self._kept_alive_at = now_ms
+
+    async def reconnect_if_idle(self) -> None:
+        """[ThinkSmart r106] 对话中改了音色、识别引擎时，这条连接先记着；聊完了请设备重连，下一次唤醒就是新的。"""
+        if not getattr(self, "_reconnect_when_idle", False) or self.in_conversation():
+            return
+        self._reconnect_when_idle = False
+        try:
+            await self.websocket.send(json.dumps({"type": "server", "action": "reconnect_idle"}))
+        except Exception:
+            pass
+
     async def _check_timeout(self):
         """检查连接超时"""
         try:
             while not self.stop_event.is_set():
-                if not self.need_bind and (
-                    getattr(self, "client_is_speaking", False)
-                    or getattr(self, "client_have_voice", False)
-                ):
-                    self.last_activity_time = time.time() * 1000
+                if not self.need_bind:
+                    self._note_activity(time.time() * 1000)
+                    await self.reconnect_if_idle()
                 last_activity_time = self.last_activity_time
                 if self.need_bind:
                     last_activity_time = self.first_activity_time
@@ -2148,27 +2221,31 @@ class ConnectionHandler:
         args = tc.get("arguments") or ""
         if not args:
             return ""
-        if args.rstrip().endswith("}"):
-            return self._extract_direct_answer_response(args)
         pos = tc.get("_da_raw_pos", -1)
         acc = tc.get("_da_decoded", "")
+        if tc.get("_da_closed"):
+            return acc
         if pos < 0:
-            marker = '"response": "'
-            idx = args.find(marker)
-            if idx < 0:
-                marker = '"response":"'
-                idx = args.find(marker)
-            if idx < 0:
+            # Only stream the declared top-level field. Some OpenAI-compatible
+            # models split the key, separator and value across whitespace.
+            match = re.match(r'\s*\{\s*"response"\s*:\s*"', args)
+            if not match:
+                if args.rstrip().endswith("}"):
+                    return self._extract_direct_answer_response(args)
                 return ""
-            pos = idx + len(marker)
+            pos = match.end()
             tc["_da_raw_pos"] = pos
-            tc["_da_decoded"] = ""
-            acc = ""
         seg = args[pos:]
         if not seg:
             return acc
-        if seg.endswith('"') and (len(seg[:-1]) - len(seg[:-1].rstrip('\\'))) % 2 == 0:
-            seg = seg[:-1]
+        if '"' in seg:
+            # Skip escaped characters. Stop at the first real closing quote,
+            # even when another key or a closing brace shares this chunk.
+            for token in re.finditer(r'\\.|"', seg):
+                if token[0] == '"':
+                    tc["_da_closed"] = True
+                    seg = seg[:token.start()]
+                    break
         if '\\' in seg:
             m_inc = ConnectionHandler._DA_INC_ESC_RE.search(seg)
             if m_inc and len(m_inc.group(1)) % 2 == 1:
@@ -2178,9 +2255,6 @@ class ConnectionHandler:
                 seg = seg[:m_hs.start() + len(m_hs.group(1)) - 1]
         if not seg:
             return acc
-        if '"' in seg:
-            # 遇到提前闭合引号（例如存在后续字段）时回退完整提取
-            return self._extract_direct_answer_response(args)
         piece = ConnectionHandler._DA_UNESC_RE.sub(ConnectionHandler._decode_da_esc, seg) if '\\' in seg else seg
         tc["_da_raw_pos"] = pos + len(seg)
         acc += piece
