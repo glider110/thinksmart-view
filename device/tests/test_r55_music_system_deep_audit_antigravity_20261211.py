@@ -258,6 +258,86 @@ class QQMusicBackendAuditTests(unittest.TestCase):
                 if dt is not None:
                     dt.cancel()
 
+    def test_stopped_queue_survives_service_restart_silently(self):
+        with tempfile.TemporaryDirectory() as td:
+            qqm = _load_qqm(pathlib.Path(td), 'ts_qq_r55_stopped')
+            eng = qqm.engine
+            with eng._lock:
+                eng.queue = [{'mid': 'one', 'title': 'One', 'url': 'https://media.example/one'},
+                             {'mid': 'two', 'title': 'Two', 'duration': 120}]
+                eng.index = 1
+                eng.playing = eng.paused = False
+                eng.elapsed_base = 31
+                eng.lyrics = [{'line': 'previous song'}]
+            eng._save_session_locked(keep_stopped_queue=True)
+            saved = json.loads(qqm.SESSION_PATH.read_text())
+            self.assertFalse(saved['playing'])
+            self.assertTrue(saved['queue_only'])
+            self.assertIsNone(saved['queue'][0]['url'])
+            self.assertEqual((saved['lyrics'], saved['elapsed_base']), ([], 0))
+            with mock.patch.object(eng, '_start_current_track') as start:
+                eng.queue = []
+                eng.index = 0
+                eng._load_session()
+                self.assertEqual([t['mid'] for t in eng.queue], ['one', 'two'])
+                self.assertEqual((eng.index, eng.playing, eng.paused, eng.elapsed_base), (1, False, False, 0))
+                self.assertIsNone(eng.status(omit_heavy=True)['track'])
+                start.assert_not_called()
+            # Normal stop and old snapshots still clear the saved session.
+            eng._save_session_locked()
+            self.assertEqual(json.loads(qqm.SESSION_PATH.read_text())['queue'], [])
+            eng._load_session(reload_external=True)
+            self.assertFalse(eng.queue)
+
+    def test_restored_queue_is_not_lost_to_delayed_save(self):
+        with tempfile.TemporaryDirectory() as td:
+            qqm = _load_qqm(pathlib.Path(td), 'ts_qq_r55_delay')
+            eng = qqm.engine
+            eng.queue = [{'mid': 'old'}]
+            eng.index, eng.playing, eng.paused = 0, True, False
+            eng.save_session()
+            restored = json.dumps({'queue': [{'mid': 'new'}], 'index': 0,
+                                   'elapsed_base': 42, 'playing': True})
+            replacement = pathlib.Path(td) / 'restored.json'
+            replacement.write_text(restored)
+            replacement.chmod(0o600)
+            replacement.replace(qqm.SESSION_PATH)
+            with eng._lock:
+                eng._sess_sig_checked_mono = 0
+                self.assertFalse(eng._reload_session_if_changed_locked())
+                self.assertEqual(eng.queue[0]['mid'], 'old')
+            eng._flush_deferred_save()
+            self.assertEqual(qqm.SESSION_PATH.read_text(), restored)
+            with eng._lock:
+                eng.paused = True
+                eng._sess_sig_checked_mono = 0
+                self.assertTrue(eng._reload_session_if_changed_locked())
+                self.assertEqual((eng.queue[0]['mid'], eng.elapsed_base), ('new', 42))
+            eng.elapsed_base = 43
+            eng.save_session()
+            self.assertEqual(json.loads(qqm.SESSION_PATH.read_text())['elapsed_base'], 43)
+
+    def test_restore_queue_keeps_progress_with_original_song_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            qqm = _load_qqm(pathlib.Path(td), 'ts_qq_r55_filtered')
+            eng = qqm.engine
+            gone = {'is_live': True, 'radio_id': 'removed_station'}
+            a, b = {'mid': 'a'}, {'mid': 'b'}
+            for songs, selected, expected, progress in (
+                ([gone, a, b], 1, 'a', 38), ([a, gone, b], 1, 'b', 0),
+                ([a, gone], 1, 'a', 0), ([a, b], 15, 'b', 0),
+            ):
+                with self.subTest(selected=selected, queue=songs):
+                    entry = {'queue': songs, 'playing': True, 'index': selected,
+                             'elapsed_base': 38, 'lyrics': [{'line': 'old'}]}
+                    qqm.SESSION_PATH.write_text(json.dumps(entry))
+                    qqm.SESSION_PATH.chmod(0o600)
+                    eng._load_session(reload_external=True)
+                    self.assertEqual(eng.queue[eng.index]['mid'], expected)
+                    self.assertEqual(eng.elapsed_base, progress)
+                    self.assertEqual(eng.lyrics, entry['lyrics'] if progress else [])
+                    self.assertTrue(eng.paused)
+
     def test_nas_stream_total_size_queue_backpressure_and_cover_abort(self):
         from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
@@ -654,8 +734,8 @@ class BridgeAndFrontendAuditTests(unittest.TestCase):
         bridge.notify_speaker_release(fc)
         self.assertTrue(bridge._pcm_q.empty())
 
-        # 3) _call_music_fav_or_status permits sub:/fn: and rejects smb:
-        for mid, should_ok in (('sub:s1', True), ('fn:g-1', True), ('smb:smb_1', False)):
+        # 3) Only Subsonic and fnOS implement favorites. SMB is playback-only.
+        for mid, should_ok in (('sub:s1', True), ('fn:g-1', True), ('smb:smb_1', False), ('unknown:no', False)):
             st_json = json.dumps({'ok': True, 'track': {'mid': mid, 'title': 'T', 'artist': 'A'}}).encode()
             with mock.patch.object(bridge, '_open_local_bytes', return_value=st_json), \
                  mock.patch.object(bridge, '_call_qqmusic_api', return_value='{"ok": true, "liked": true}') as api_m:
@@ -663,6 +743,18 @@ class BridgeAndFrontendAuditTests(unittest.TestCase):
                 self.assertEqual(res['ok'], should_ok)
                 self.assertEqual(api_m.called, should_ok)
 
+        st_json = json.dumps({'ok': True, 'track': {'mid': 'sub:s1', 'title': 'T'}}).encode()
+        for raw in ('', 'not json', '[]', '{}', '{"ok":"false"}', '{"ok":true,"liked":false}'):
+            with self.subTest(raw=raw), mock.patch.object(bridge, '_open_local_bytes', return_value=st_json), \
+                    mock.patch.object(bridge, '_call_qqmusic_api', return_value=raw):
+                res = json.loads(bridge._call_music_fav_or_status('fav'))
+                self.assertFalse(res['ok'])
+                self.assertTrue(res['error'])
+        with mock.patch.object(bridge, '_open_local_bytes', return_value=st_json), \
+                mock.patch.object(bridge, '_call_qqmusic_api', return_value='{"ok":true,"liked":false}'):
+            res = json.loads(bridge._call_music_fav_or_status('unfav'))
+            self.assertTrue(res['ok'])
+            self.assertFalse(res['liked'])
         # 4) Backoff, 262144 peek, aligned FLUSH_MAGIC check preserved in bridge source
         b_src = BRIDGE_PY.read_text('utf-8')
         self.assertIn('s.recv(262144, socket.MSG_PEEK | socket.MSG_DONTWAIT)', b_src)
@@ -690,10 +782,10 @@ class BridgeAndFrontendAuditTests(unittest.TestCase):
         self.assertIn('opts.readOnly', set_js)
         self.assertIn('toggleOffOnly', set_js)
 
-        self.assertIn("return 'nas_subsonic';", adm_html)
-        self.assertIn("return 'nas_fnmusic';", adm_html)
-        self.assertIn("return 'nas_smb';", adm_html)
-        self.assertIn('setCfgDirty(cfgGroupOf(clr), true)', adm_html)
+        for src in ('subsonic', 'fnmusic', 'smb'):   # 三种 NAS 各存各的，r103 起在「本地歌曲 → NAS、飞牛」（怎么存见 test_r103）
+            self.assertRegex(adm_html, rf"(?m)^  {src}: \{{ name: '")
+        self.assertIn('api/qqmusic/subsonic', adm_html)
+        self.assertIn('touchCfg(clr);', adm_html)
         self.assertIn('cfgUi.qqQrSeq', adm_html)
 
         # Full JavaScriptCore syntax verification when running on device

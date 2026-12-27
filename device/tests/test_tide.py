@@ -49,7 +49,7 @@ class TideStaticAndPluginTests(unittest.TestCase):
             'body.no-tide #tlTabs [data-tl="tide"] { display: none; }',
             'data-tl="tide"',
             'id="tlTidePane"',
-            "DEFAULT_OFF_PLUGINS = new Set(['muse', 'tide'])",
+            "DEFAULT_OFF_PLUGINS = new Set(['muse', 'tide', 'market'])",
             "['calc', 'dict', 'sched', 'fx', 'worldclock', 'tide']",
             "document.body.classList.toggle('no-tide', !pluginOn('tide'));",
             'function scrollToolTabIntoView(',
@@ -244,7 +244,8 @@ class TideApiTests(AioHTTPTestCase):
     async def test_03_jwt_only_qweather_negative_tide_and_table_fallback(self):
         h = {'Host': '127.0.0.1:8095'}
         self._set_tide_plugin(True)
-        today_iso = dt.datetime.now(self.home_mod._local_tz()).date().isoformat()
+        # 2026-12-26 Claude: 潮汐按潮汐站当地的日期算「今天」。GitHub 的机器用世界标准时间，北京时间 0～8 点时差一天
+        today_iso = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
 
         # Simulate pure Ed25519 JWT user (host set, legacy api_key=None)
         self.home_mod.weather_credentials = lambda *a, **k: ('mock.re.qweatherapi.com', None)
@@ -258,6 +259,7 @@ class TideApiTests(AioHTTPTestCase):
         # Find the Weather instance captured by make_app via closure on tide_data_api
         # Patch Weather._get on the class cleanly for this test
         orig_get = self.home_mod.Weather._get
+        orig_public = self.home_mod.Weather._free_forecast
         calls = []
 
         async def _mock_get(_self, _sess, _host, _key, path, params=None):
@@ -298,7 +300,7 @@ class TideApiTests(AioHTTPTestCase):
             if path == '/v7/astronomy/moon':
                 return {'code': '200', 'moonrise': f'{today_iso}T08:10+08:00', 'moonset': f'{today_iso}T20:25+08:00',
                         'moonPhase': [{'name': '满月', 'illumination': '98', 'value': '0.50'}]}
-            if path == '/v7/weather/now':
+            if path == 'forecast:current':
                 return {'code': '200', 'now': {'temp': '9', 'text': '晴', 'windDir': '西北风', 'windScale': '3', 'windSpeed': '16', 'pressure': '1021', 'humidity': '55'}}
             if path == '/geo/v2/poi/lookup':
                 return {'code': '200', 'poi': [{'id': 'P2951', 'name': '大连老虎滩', 'adm1': '辽宁', 'adm2': '大连', 'lat': '38.87', 'lon': '121.68'}]}
@@ -331,7 +333,7 @@ class TideApiTests(AioHTTPTestCase):
             self.assertLess(min(x['height'] for x in jt['hourly']), 0.0)
 
             # 4. Diurnal port gets 24:50 interval & future date omits today's live weather
-            tomorrow_iso = (dt.datetime.now(self.home_mod._local_tz()).date() + dt.timedelta(days=1)).isoformat()
+            tomorrow_iso = (dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date() + dt.timedelta(days=1)).isoformat()
             r_di = await self.client.get(f'/api/home/tide/data?station=P2462&date={tomorrow_iso}', headers=h)
             self.assertEqual(r_di.status, 200)
             j_di = await r_di.json()
@@ -352,8 +354,32 @@ class TideApiTests(AioHTTPTestCase):
             j_mf = await r_mf.json()
             self.assertFalse(j_mf['offline'])
             self.assertTrue(bool(j_mf['moon_phase']))
+
+            # Tide table and coastal weather can fail independently. A
+            # usable current observation must survive a missing tide table.
+            async def _missing_tide(_self, _sess, _host, _key, path, params=None):
+                if path == '/v7/ocean/tide':
+                    raise ConnectionError('no table')
+                if path == 'forecast:current':
+                    return {'now': {'temp': '16', 'text': '多云'}}
+                return await orig_mock(_self, _sess, _host, _key, path, params)
+
+            async def _offline(*args, **kwargs):
+                raise ConnectionError('no public weather')
+
+            self.home_mod.Weather._get = _missing_tide
+            self.home_mod.Weather._free_forecast = _offline
+            mixed = await self.client.get('/api/home/tide/data?station=P2951&day=0&refresh=1', headers=h)
+            row = await mixed.json()
+            self.assertFalse(row['offline'])
+            self.assertEqual(row['weather']['temp'], '16')
+            no_table = await self.client.get('/api/home/tide/data?station=P2462&day=0&refresh=1', headers=h)
+            fallback = await no_table.json()
+            self.assertTrue(fallback['offline'])
+            self.assertEqual(fallback['weather']['temp'], '16')
         finally:
             self.home_mod.Weather._get = orig_get
+            self.home_mod.Weather._free_forecast = orig_public
 
 
 if __name__ == '__main__':

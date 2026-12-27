@@ -77,7 +77,7 @@ def at(y, mo, d, h, mi):
 class InboxR2Tests(unittest.TestCase):
     def test_keep_20_and_reminders_apart(self):
         b = box('k1')
-        rem = b.add('带水杯', 'phone', '朵朵', '', time.time() + 3600)
+        rem = b.add('带水杯', 'phone', '弟弟', '', time.time() + 3600)
         for i in range(25):
             b.recent_adds.clear()
             b.add(f'第{i}条', 'phone')
@@ -103,8 +103,8 @@ class InboxR2Tests(unittest.TestCase):
         b = box('r1')
         fri = at(2026, 11, 13, 7, 10)          # a Friday
         with mock.patch.object(H.time, 'time', return_value=fri - 3600):
-            d = b.add('带水杯', 'phone', '朵朵', '', fri, 'workdays')
-            w = b.add('带红领巾', 'phone', '萌萌', '', fri, 'weekly', [1])   # aligned to the Monday
+            d = b.add('带水杯', 'phone', '弟弟', '', fri, 'workdays')
+            w = b.add('带红领巾', 'phone', '姐姐', '', fri, 'weekly', [1])   # aligned to the Monday
         self.assertEqual(d['repeat'], 'workdays')
         self.assertEqual(dt.datetime.fromtimestamp(w['due']).isoweekday(), 1)
         self.assertEqual(w['days'], [1])
@@ -258,6 +258,7 @@ class HttpR2Tests(unittest.TestCase):
 def engine(volume=40):
     e = object.__new__(Q.QQMusicEngine)
     e._lock = threading.Lock()
+    e._gen, e._proc, e._pacat = 0, None, None
     e.queue, e.index, e.playing, e.paused = [], 0, False, False
     e.alarm_ringing, e.ducked = False, False
     e.sleep_mode, e.sleep_deadline, e.sleep_total, e.sleep_tracks_left = None, 0.0, 0, 0
@@ -335,7 +336,8 @@ class MusicR2Tests(unittest.TestCase):
         e._wake['end'] = time.monotonic() - 1                   # its end: the sound off, the volume from before
         e.sleep_wake_tick()
         self.assertIsNone(e._wake)
-        self.assertEqual(e.calls[-2:], [('ambient', 'off', None), ('volume', 45)])
+        self.assertEqual((e.ambient_preset, e._gen), (None, 1))
+        self.assertEqual(e.calls[-1], ('volume', 45))
         e.calls.clear()
         started(e, t0 + 60)                                      # once a morning
         self.assertEqual(e.calls, [])
@@ -349,7 +351,7 @@ class MusicR2Tests(unittest.TestCase):
         e.sleep_wake_tick()
         e._wake['end'] = time.monotonic() - 1
         e.sleep_wake_tick()
-        self.assertEqual((e.calls[-1], e.volume), (('ambient', 'off', None), 60))
+        self.assertEqual((e.ambient_preset, e._gen, e.volume), (None, 1, 60))
 
     def test_a_touch_or_the_switch_stops_it(self):
         e = engine(volume=45)
@@ -364,7 +366,8 @@ class MusicR2Tests(unittest.TestCase):
         e._wake['end'] = time.monotonic() - 0.1
         e.sleep_wake_tick()
         self.assertIsNone(e._wake)
-        self.assertEqual(e.calls[-2:], [('ambient', 'off', None), ('volume', 45)])
+        self.assertEqual((e.ambient_preset, e._gen), (None, 1))
+        self.assertEqual(e.calls[-1], ('volume', 45))
         s2 = engine(volume=45)
         s2._sleep_state = {'last_started': int(at(2026, 11, 12, 21, 30))}
         started(s2, at(2026, 11, 13, 6, 30) + 5)

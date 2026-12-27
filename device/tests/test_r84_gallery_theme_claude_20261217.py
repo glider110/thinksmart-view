@@ -116,7 +116,8 @@ class GalleryCatalogTests(unittest.TestCase):
         _, _, msg3 = t.apply_theme_update(up2, {'theme_id': 'gallery', 'backdrop': 'photos'})
         self.assertIn('大屏马上跟着变', msg3)
         _, _, msg4 = t.apply_theme_update(up2, {'theme_id': 'classic', 'dock_order': t.default_dock_order('classic')})
-        self.assertIn('换上这个主题后生效', msg4)
+        self.assertIn('所有主题共用', msg4)
+        self.assertIn('大屏即将自动刷新', msg4)
         for bad in ({'theme_id': 'classic', 'backdrop': 'photos'}, {'theme_id': 'gallery', 'backdrop': 'sky'},
                     {'theme_id': 'gallery', 'backdrop': 3}, {'theme_id': 'gallery', 'backdrop_x': 'photos'}):
             res, e, _ = t.apply_theme_update(cfg, bad)
@@ -164,7 +165,7 @@ class GalleryHomePageTests(unittest.TestCase):
         self.assertIn("(typeof tsGalleryHoldsSaver === 'function' && tsGalleryHoldsSaver())", self.html)
         self.assertIn('post({ saverHold: { focus, night, muse, photo: photoHeld, museOpen, gallery } });', self.html)
         ov = OVERLAY_JS.read_text(encoding='utf-8')
-        self.assertIn('const homeSoftHold = homeVisNow && !!svHold.gallery;', ov)
+        self.assertIn("cfg.scheduled === undefined && !!svHold.gallery", ov)
         self.assertIn('busyOrBlocked || homeHold || homeSoftHold ||', ov)
         m = re.search(r'^\s*svHoldWanted = (.*);$', ov, re.M)
         self.assertIsNotNone(m)
@@ -280,7 +281,7 @@ class GallerySaverSimTests(unittest.TestCase):
         self.assertTrue(g['blank'] and g['dim'], '到了熄屏时间照常熄屏')
         self.assertTrue(g['after'], '换回经典桌面 / 进了夜里，屏保照常')
         self.assertTrue(g['sub'], '开着别的页面时照常进屏保')
-        self.assertEqual(g['photo'], {'saver': False, 'holds': [True]})
+        self.assertEqual(g['photo'], {'saver': False, 'holds': []})
 
 
 class GalleryAdminStoreTests(unittest.TestCase):

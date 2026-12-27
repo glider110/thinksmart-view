@@ -59,7 +59,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         t = self.tmp
         for d in ('state', 'ui', 'local', 'hub', 'usb', 'mihomo-ui/_nuxt',
                   'xz-hub/data', 'xz-hub/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17',
-                  'home-state', 'study-state', 'tutor-state', 'mon-state', 'mon-share', 'update-state', 'client-sounds'):
+                  'home-state', 'study-state', 'tutor-state', 'mon-state', 'update-state', 'client-sounds'):
             (t / d).mkdir(parents=True)
         shutil.copy(ADMIN_HTML, t / 'ui' / 'index.html')
         (t / 'mihomo.yaml').write_text('mixed-port: 7890\nexternal-controller: 0.0.0.0:9090\nsecret: "s3cret-key"\n')
@@ -73,12 +73,11 @@ class Base(unittest.IsolatedAsyncioTestCase):
             'Intent:\n  function_call:\n    type: function_call\n    functions:\n      - get_weather\n      - play_music\n      - web_search\n',
             encoding='utf-8',
         )
-        (t / 'mon-share/servers.json').write_text('[{"id":1,"name":"HK-1"},{"id":2,"name":"US-1"}]', encoding='utf-8')
         self._saved = {k: getattr(A, k) for k in (
             'STATE_DIR', 'UI_DIR', 'MUSIC_LOCAL', 'MUSIC_HUB', 'MUSIC_USB', 'USB_ASSUME_MOUNTED',
             'MIHOMO_API', 'MIHOMO_CFG', 'MIHOMO_UI', 'QQ_API', 'RESERVE_SYSTEM',
             'HUB_DIR', 'HUB_API', 'HOME_STATE', 'HOME_API', 'STUDY_STATE', 'STUDY_API',
-            'TUTOR_STATE', 'TUTOR_API', 'MONITOR_STATE', 'MONITOR_SHARE',
+            'TUTOR_STATE', 'TUTOR_API', 'MONITOR_STATE',
             'MONITOR_API', 'CLIENT_API', 'INTERCOM_API', 'CLIENT_CFG', 'UPDATE_STATE',
             'METASO_TEST_URL', 'AMAP_TEST_URL', 'SILICONFLOW_TTS_URL', 'NEWSNOW_API_URL',
             'OPEN_METEO_GEO_URL', 'OPEN_METEO_FORECAST_URL', 'QWEATHER_PROTO',
@@ -102,7 +101,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         A.HOME_STATE, A.HOME_API = t / 'home-state', 'http://127.0.0.1:9'
         A.STUDY_STATE, A.STUDY_API = t / 'study-state', 'http://127.0.0.1:9'
         A.TUTOR_STATE, A.TUTOR_API = t / 'tutor-state', 'http://127.0.0.1:9'
-        A.MONITOR_STATE, A.MONITOR_SHARE = t / 'mon-state', t / 'mon-share'
+        A.MONITOR_STATE = t / 'mon-state'
         A.MONITOR_API, A.CLIENT_API, A.INTERCOM_API = 'http://127.0.0.1:9', 'http://127.0.0.1:9', 'http://127.0.0.1:9'
         A.CLIENT_CFG = t / 'client-cfg' / 'config.json'
         A.UPDATE_STATE = t / 'update-state'
@@ -764,11 +763,11 @@ class PageTests(unittest.TestCase):
         for token in ('selToggle', 'api/songs/import', 'restoreAll', 'webkitGetAsEntry', 'local_dir', 'confirmSheet',
                       "'X-TS-Admin'", '/?embed=call', '/?embed=msg', '/?embed=cd', '/study/?embed=1', '/tutor/?embed=1',
                       'api/songs/upload', 'tsCallBusy', 'tsSetTheme', 'api/clash/', 'clash-ui/', '撤销', "localStorage.getItem('ts-theme')",
-                      'password_on', '访问安全与后台账号', '访问方式与账号安全', 'vpnConfigured', ':18091/admin/', 'isSecureContext',
-                      'api/settings', 'cfgPane-llm', 'cfgPane-voice', 'cfgPane-apis', 'cfgPane-study', 'cfgPane-clash', 'cfgPane-extra',
-                      'ttsSyncStudy', 'btnPreviewTts', 'btnTestWs', 'syncTtsPvBtn', 'saveLlmDraft',
-                      'btnFetchModels', 'chMaxMsgs', 'vadSilenceMs', 'wkThreshold', 'asrHwText',
-                      'intentPluginBox', 'stBurstFrames', 'btnSaveDevice', 'api/settings/device'):
+                      'password_on', '账号和密码', '从哪里打开后台', 'vpnConfigured', ':18091/admin/', 'isSecureContext',
+                      'api/settings', 'cfgPage-model', 'cfgPage-tts', 'cfgPage-weather', 'cfgPage-study', 'cfgPage-clash', 'cfgPage-screen',
+                      'btnPreviewTts', 'btnTestWs', 'syncTtsPvBtn', 'saveLlmDraft',
+                      'btnFetchModels', 'vadSilenceMs', 'wkThreshold', 'asrHwText',
+                      'intentPluginBox', 'cfgSaveBar', 'btnCfgSave', 'api/settings/device'):
             self.assertIn(token, s)
         self.assertNotIn('data-view="home"', s)
         self.assertNotIn('data-view="clash"', s)
@@ -1208,14 +1207,24 @@ class SettingsConsoleTests(Base):
         j_after_mem = await (await self.client.get('/admin/api/settings')).json()
         self.assertIn('初二', j_after_mem['llm']['long_memory']['summary'])
 
-        # 模拟真实 thinksmart-study.py (:8093/api/study/config 仅允许 6 个数值键，多传任何字符串键都会 400!)
+        # Mirror :8093/api/study/config, including hybrid/cloud settings.
         study_posts = []
+        study_reject = False
         study_app = web.Application()
         study_allowed = {'interval': (30, 600), 'cooldown': (60, 3600), 'min_gap': (30, 1800),
                          'auto_off_hours': (0, 12), 'burst_frames': (1, 4), 'burst_gap': (1, 8)}
+        study_allowed['hybrid_vlm_every'] = (0, 20)
         async def study_cfg_ep(req):
             b = await req.json()
+            if study_reject:
+                return web.json_response({'ok': False}, status=503)
             for k, v in b.items():
+                if k == 'local_emotion' and type(v) is bool:
+                    continue
+                if k == 'engine' and v in ('mac', 'local', 'hybrid', 'cloud_hybrid'):
+                    continue
+                if k == 'cloud_llm_entry' and isinstance(v, str) and len(v) <= 64 and all(ord(c) >= 32 for c in v):
+                    continue
                 if k not in study_allowed or (type(v) not in (int, float) if k == 'burst_gap' else type(v) is not int):
                     return web.json_response({'error': f'bad key {k}'}, status=400)
                 lo, hi = study_allowed[k]
@@ -1229,13 +1238,14 @@ class SettingsConsoleTests(Base):
         stale_pcm = A.STUDY_STATE / 'voice' / 'stale_voice.pcm'
         stale_pcm.write_bytes(b'\x00' * 320)
 
-        # 模拟真实 thinksmart-home.py (:8095/api/home/weather/detail?force=1)
-        home_hits = []
+        # 模拟真实 thinksmart-home.py (:8095/api/home/weather/invalidate)
+        home_hits, changes = [], []
         home_app = web.Application()
         async def home_weather_ep(req):
             home_hits.append(req.rel_url.path_qs)
+            changes.append(req.headers.get('X-TS-Weather-Change'))
             return web.json_response({'ok': True})
-        home_app.router.add_get('/api/home/weather/detail', home_weather_ep)
+        home_app.router.add_post('/api/home/weather/invalidate', home_weather_ep)
         A.HOME_API = await self.fake(home_app)
 
         # 1) Voice: MacASR 自动补齐 + OpenAITTS 自建免 Key + 同步学习陪伴(清旧缓存且推纯数值) + 纠错词典 + 热词 + VAD双阈值 + 唤醒二次校验
@@ -1302,7 +1312,7 @@ class SettingsConsoleTests(Base):
         self.assertEqual(jv['voice']['wakeup']['wake_verify'], 'hub')
         self.assertTrue(jv['voice']['wakeup']['hub_wakeup_synced'])
         self.assertEqual(len(jv['voice']['wakeup']['wake_words']), 2)
-        self.assertIn('重启设备后生效', jv['note'])
+        self.assertIn('重启后才生效', jv['note'])
         self.assertEqual(oct(A.CLIENT_CFG.stat().st_mode & 0o777), '0o644')
         merged_v, _ = A.load_hub_configs()
         self.assertIsInstance(merged_v['asr_corrections']['Claude Code'], list)
@@ -1316,7 +1326,7 @@ class SettingsConsoleTests(Base):
         self.assertFalse(stale_pcm.exists())   # TTS 变更时自动清理旧语音缓存
         self.assertEqual(len(study_posts), 1)  # :8093 收到合法的 6 个数值键并返回 200
 
-        # 2) APIs: 和风天气域名清洗 + 触发 /api/home/weather/detail?force=1 + 技能插件勾选 + tool_call_timeout
+        # 2) APIs: 和风天气域名清洗 + 触发 /api/home/weather/invalidate + 技能插件勾选 + tool_call_timeout
         ra = await self.client.post('/admin/api/settings/apis', json={
             'plugins_enabled': ['get_weather', 'play_music', 'change_role'],
             'tool_call_timeout': 45,
@@ -1355,9 +1365,35 @@ class SettingsConsoleTests(Base):
         self.assertEqual(ja['apis']['news']['batch_size'], 4)
         self.assertEqual(ja['apis']['news']['focus_keywords'], '半导体, 英伟达, 黄金')
         self.assertEqual(ja['summary']['search_count'], 3)
-        self.assertIn('/api/home/weather/detail?force=1', home_hits)
+        self.assertIn('/api/home/weather/invalidate', home_hits)
         for raw_sec in ('qw_secret_key_123456', 'ws-secret-0001', 'mk-secret-0002', 'amap-secret-0003'):
             self.assertNotIn(raw_sec, json.dumps(ja))
+
+        # Unrelated or identical API updates should not clear the weather
+        # account or geo cache. Explicit city IDs survive changing providers.
+        weather_path = A.HOME_STATE / 'config.json'
+        wx_saved = json.loads(weather_path.read_text())
+        wx_saved['city_ids'] = {'杭州': '101210101', '上海': 'OM1796236'}
+        weather_path.write_text(json.dumps(wx_saved), encoding='utf-8')
+        invalidations = len(home_hits)
+        for patch in ({'tool_call_timeout': 45}, {'qweather': {'city': '杭州'}},
+                      {'qweather': {'api_host': 'nn3p3y773n.re.qweatherapi.com', 'city': '杭州', 'extra_cities': ['上海', '三亚']}}):
+            no_change = await self.client.post('/admin/api/settings/apis', json=patch, headers=self.hdr())
+            self.assertEqual(no_change.status, 200)
+            state = (await no_change.json())['apis']['qweather']
+            self.assertEqual((state['city'], state['api_host']), ('杭州', 'nn3p3y773n.re.qweatherapi.com'))
+            self.assertEqual(json.loads(weather_path.read_text()), wx_saved)
+            self.assertEqual(len(home_hits), invalidations)
+        for new_host in ('', 'nn3p3y773n.re.qweatherapi.com'):
+            swap = await self.client.post('/admin/api/settings/apis', json={'qweather': {'api_host': new_host}}, headers=self.hdr())
+            self.assertEqual(swap.status, 200)
+            self.assertEqual(json.loads(weather_path.read_text())['city_ids'], wx_saved['city_ids'])
+        self.assertEqual(len(home_hits), invalidations + 2)
+        update = await self.client.post('/admin/api/settings/apis', json={
+            'qweather': {'extra_cities': ['上海', '北京']}}, headers=self.hdr())
+        self.assertEqual(update.status, 200)
+        self.assertEqual(changes[-3:], ['credentials', 'credentials', 'cities'])
+        self.assertEqual(json.loads(weather_path.read_text())['city_ids'], wx_saved['city_ids'])
 
         # 非法新闻源拦截 + 一键清除已存秘塔密钥 + 清空已读新闻去重记录
         ra_bad_nw = await self.client.post('/admin/api/settings/apis', json={
@@ -1398,8 +1434,20 @@ class SettingsConsoleTests(Base):
         self.assertTrue(js['study']['secret_set'])
         self.assertEqual((js['study']['min_gap'], js['study']['burst_frames'], js['study']['burst_gap']), (30, 4, 8))
         self.assertEqual(len(study_posts), 2)
+        for k in ('local_emotion', 'hybrid_vlm_every', 'cloud_llm_entry', 'engine'):
+            self.assertNotIn(k, study_posts[-1])      # 12-22：页面没发的项不补默认值，学习陪伴留着自己现在的设置
+        self.assertIn('马上生效', js['note'])
         self.assertEqual((study_posts[-1]['min_gap'], study_posts[-1]['burst_frames'], study_posts[-1]['burst_gap']), (30, 4, 8))
         self.assertEqual(oct((A.STUDY_STATE / 'secret').stat().st_mode & 0o777), '0o600')
+        study_reject = True
+        rejected = await self.client.post('/admin/api/settings/study', json={
+            'interval': 90, 'engine': 'hybrid', 'local_emotion': False,
+        }, headers=self.hdr())
+        self.assertEqual(rejected.status, 200)
+        deferred = await rejected.json()
+        self.assertNotIn('马上生效', deferred['note'])
+        self.assertIn('已保存', deferred['note'])
+        self.assertFalse(json.loads((A.STUDY_STATE / 'config.json').read_text('utf-8'))['local_emotion'])
 
         # 4) Extra + Device: 模拟真实客户端嵌套 SSE 结构 + socks5 代理自动转 http + 系统健康与在线升级 + 蓝牙配对控制
         re_ex = await self.client.post('/admin/api/settings/extra', json={
@@ -1638,10 +1686,10 @@ class SettingsConsoleTests(Base):
             'choices': [{'message': {'content': '', 'reasoning_content': 'OK'}}]
         }))
         up.router.add_get('/geo/v2/city/lookup', lambda _r: web.json_response({
-            'code': '200', 'location': [{'id': '101210101', 'name': '杭州'}]
+            'code': '200', 'location': [{'id': '101210101', 'name': '杭州', 'lat': '30.25', 'lon': '120.16'}]
         }))
-        up.router.add_get('/v7/weather/now', lambda _r: web.json_response({
-            'code': '200', 'now': {'text': '晴', 'temp': '16', 'humidity': '30'}
+        up.router.add_get('/weather/v1/current/30.25/120.16', lambda _r: web.json_response({
+            'temperature': {'value': 16}, 'condition': {'text': '晴'}, 'humidity': 0.3
         }))
         up.router.add_post('/anthropic/v1/messages', lambda _r: web.json_response({
             'content': [
@@ -1656,6 +1704,13 @@ class SettingsConsoleTests(Base):
         up.router.add_get('/api/v1/service', lambda _r: web.json_response({
             'success': True, 'data': {'services': {'1': {'name': '联通'}, '2': {'name': '电信'}, '3': {'name': '移动'}}},
         }))
+        async def nz_live(req):
+            ws = web.WebSocketResponse()
+            await ws.prepare(req)
+            await ws.send_json({'now': 1, 'servers': [{'id': 1}, {'id': 2}]})
+            await ws.receive()
+            return ws
+        up.router.add_get('/api/v1/ws/server', nz_live)
         up.router.add_get('/api/', lambda req: (
             web.json_response({'message': 'API running.'})
             if req.headers.get('Authorization') == 'Bearer ha-ok'
@@ -1744,7 +1799,7 @@ class SettingsConsoleTests(Base):
             'kind': 'tutor_llm', 'fast_model': 'gpt-6.1-terra', 'deep_model': 'gpt-6.1-sol', 'backup_model': 'deepseek-v4.1-flash-sg'
         }, headers=self.hdr())
         self.assertEqual(r_tut.status, 200, await r_tut.text())
-        self.assertIn('三档讲题模型全部就绪', (await r_tut.json())['message'])
+        self.assertIn('三个模型都能用', (await r_tut.json())['message'])
 
         # 2) QWeather test
         r2 = await self.client.post('/admin/api/settings/test', json={
@@ -1767,9 +1822,11 @@ class SettingsConsoleTests(Base):
         self.assertIn('A股三大指数', (await r_nw.json())['message'])
         r_nz = await self.client.post('/admin/api/settings/test', json={'kind': 'nezha', 'nezha_host': base, 'nezha_proxy': ''}, headers=self.hdr())
         self.assertEqual(r_nz.status, 200, await r_nz.text())
-        self.assertIn('3 个', (await r_nz.json())['message'])
+        self.assertIn('2 台服务器、3 个监控项', (await r_nz.json())['message'])
 
         # 4) ASR (SherpaXASR local, MacASR real multipart WAV POST, Doubao credentials) + Study Vision HMAC seal verification
+        for n in ('model.int8.onnx', 'tokens.txt'):                 # 光有文件夹不算装好
+            (self.tmp / 'xz-hub/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17' / n).write_bytes(b'x')
         r5 = await self.client.post('/admin/api/settings/test', json={'kind': 'asr', 'selected': 'SherpaXASR'}, headers=self.hdr())
         self.assertEqual(r5.status, 200)
         r6 = await self.client.post('/admin/api/settings/test', json={
@@ -2011,8 +2068,11 @@ class SettingsConsoleTests(Base):
         await self.login()
 
         # Prepare both local Sherpa model dirs + one Ogg ringtone file
-        (self.tmp / 'xz-hub/models/sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03').mkdir(parents=True, exist_ok=True)
-        (self.tmp / 'xz-hub/models/SenseVoiceSmall').mkdir(parents=True, exist_ok=True)
+        for d, files in (('sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03', ('encoder.int8.onnx', 'decoder.onnx', 'joiner.int8.onnx', 'tokens.txt')),
+                         ('SenseVoiceSmall', ('model.int8.onnx', 'tokens.txt'))):
+            (self.tmp / 'xz-hub/models' / d).mkdir(parents=True, exist_ok=True)
+            for n in files:
+                (self.tmp / 'xz-hub/models' / d / n).write_bytes(b'x')
         (A.CLIENT_SOUNDS_DIR / 'alarm-coffee.ogg').write_bytes(b'OggS\x00\x02fake-coffee-ogg-stream')
 
         # 1) Fake xiaozhi-hub diag endpoint returning real Learner.status() + GrokBotAdmin.status() schemas
@@ -2288,15 +2348,13 @@ class SettingsConsoleTests(Base):
         # 1) HTML DOM & bug-fix markers check
         html = await (await self.client.get('/admin/')).text()
         for dom_id in (
-            'ttsEdgeVolume', 'asrSherpaHwScore', 'sessStopNotifyEn', 'sessEndPromptAi',
+            'ttsEdgeVolume', 'sessSysErrReply',      # r106：告别语那三项从页面上去掉了（这块屏上走不到），接口照旧
             'studyShutterWarn', 'devShutterWarnNote', 'devDeskTimerBar', 'btnStopDeskTimer',
-            'btnAbortVoice', 'qqSleepBox', 'qqSleepSoundSel', 'qqSleepVolInp',
-            'btnStartQqSleep', 'btnStopQqSleep', 'clashFull', 'fb-clash',
+            'btnAbortVoice', 'clashFull', 'fb-clash',
         ):
             self.assertIn(f'id="{dom_id}"', html, dom_id)
-        self.assertIn('支持 10 家云端/兼容网关', html)
-        self.assertIn('setCfgDirty(cfgGroupOf(clr), true)', html)
-        self.assertIn('box.dataset.pwState', html)
+        self.assertIn('touchCfg(clr);', html)                                        # 点「清除密钥」也算改过，保存条要出来
+        self.assertIn("if (document.activeElement !== $('acctUser'))", html)          # 正在改账号时刷新数据，不冲掉打的字
 
         # 2) Fake intercom, home timer, study focus (break_minutes=0!), and client voice_state='speaking'
         ic_app = web.Application()
@@ -2454,7 +2512,7 @@ class SettingsConsoleTests(Base):
         for marker in (
             'id="btnTestVoiceWeather"',
             'id="qqPlayModeSel"', 'id="sysHwStats"', 'id="hwDiskFree"', 'id="hwMemAvail"',
-            'id="hwCpuTemp"', 'id="hwUptime"', 'id="tutStatsSub"', 'openClashFull',
+            'id="hwCpuTemp"', 'id="hwUptime"', 'openClashFull',
             'function getEffectiveVendorCfg(',
             'clear_metaso_key:', 'clear_amap_key:', 'clear_secret:', 'vendor_drafts:',
             "'btnPullHubTts'",
@@ -2530,6 +2588,12 @@ class SettingsConsoleTests(Base):
         }, headers=self.hdr())
         self.assertEqual(r_sh_trav.status, 400)
         (self.tmp / 'xz-hub/models/SenseVoiceSmall').mkdir(parents=True)
+        r_sh_shell = await self.client.post('/admin/api/settings/test', json={
+            'kind': 'asr', 'selected': 'SherpaXASR', 'model_dir': 'models/SenseVoiceSmall',
+        }, headers=self.hdr())
+        self.assertEqual(r_sh_shell.status, 404)          # 光有空文件夹不算装好
+        for n in ('model.int8.onnx', 'tokens.txt'):
+            (self.tmp / 'xz-hub/models/SenseVoiceSmall' / n).write_bytes(b'x')
         r_sh_ok = await self.client.post('/admin/api/settings/test', json={
             'kind': 'asr', 'selected': 'SherpaXASR', 'model_dir': 'models/SenseVoiceSmall',
         }, headers=self.hdr())
@@ -2594,6 +2658,30 @@ class SettingsConsoleTests(Base):
             self.assertIn('杭州（浙江）', vw_msg)
             self.assertIn('14.5°C', vw_msg)
 
+            # Updated Home tests the chain without using the user's QWeather
+            # credentials or treating cached/model data as a live observation.
+            home_weather = web.Application()
+            async def public_probe(req):
+                self.assertEqual(req.headers.get('X-TS-Internal'), '1')
+                self.assertNotIn('Authorization', req.headers)
+                self.assertEqual(await req.json(), {'city': '嘉兴'})
+                return web.json_response({'ok': True, 'source': 'met_no', 'city': '嘉兴', 'cached': True,
+                                          'text': '晴', 'temp': '3.2', 'humidity': ''})
+            home_weather.router.add_post('/api/home/weather/free-test', public_probe)
+            old_home = A.HOME_API
+            try:
+                A.HOME_API = await self.fake(home_weather)
+                r = await self.client.post('/admin/api/settings/test', json={
+                    'kind': 'voice_weather', 'city': '嘉兴',
+                }, headers=self.hdr())
+                self.assertEqual(r.status, 200, await r.text())
+                msg = (await r.json())['message']
+                self.assertIn('MET Norway · 缓存', msg)
+                self.assertIn('嘉兴 晴 3.2°C', msg)
+                self.assertNotIn('湿度', msg)
+            finally:
+                A.HOME_API = old_home
+
         finally:
             A._PROTECTED_LOOPBACK_PORTS = saved_prot
 
@@ -2635,8 +2723,7 @@ class SettingsConsoleTests(Base):
 
         # 1) HTML 标记完整性检查
         html = await (await self.client.get('/admin/')).text()
-        for marker in ('id="ttsSendDelayMs"', 'id="asrDbKeyRow"', 'id="sessWsPingEn"',
-                       'id="studyTodayNote"', 'id="btnWakeScreen"'):
+        for marker in ('id="asrDbKeyRow"', 'id="studyTodayNote"', 'id="btnWakeScreen"'):
             self.assertIn(marker, html)
 
         # 2) CLIENT_CFG 已存在时，单独修改 kws_paths 必须触发落盘并返回重启提示；同时验证 tts.send_delay_ms 与 session.websocket_ping
@@ -2670,7 +2757,7 @@ class SettingsConsoleTests(Base):
         }, headers=self.hdr())
         self.assertEqual(r_wk.status, 200, await r_wk.text())
         j_wk = await r_wk.json()
-        self.assertIn('重启设备后生效', j_wk['note'])
+        self.assertIn('重启后才生效', j_wk['note'])
         self.assertEqual(j_wk['voice']['wakeup']['kws_paths'], 14)
         self.assertEqual(json.loads(A.CLIENT_CFG.read_text(encoding='utf-8'))['kws_paths'], 14)
         self.assertEqual(j_wk['voice']['tts']['send_delay_ms'], 20)
@@ -2861,9 +2948,9 @@ class SettingsConsoleTests(Base):
         # 6) ADMIN_HTML structure & live slider wiring invariants
         adm_html = open(ADMIN_HTML, encoding='utf-8').read()
         for tok in (
-            'id="extraSubTabs"', 'id="extraSec-device"', 'id="extraSec-music"',
-            'id="extraSec-system"', 'id="extraSec-security"',
-            'switchExtraSub', "action: 'live_adjust'", 'scheduleDevLive',
+            'id="cfgPage-screen"', 'id="cfgPage-music"', 'id="cfgPage-update"',
+            'id="cfgPage-maintain"', 'id="cfgPage-account"',
+            "action: 'live_adjust'", 'scheduleDevLive',
             "'devBri'", "'devAutoBri'", "'devVol'", "'devAlarmVol'",
         ):
             self.assertIn(tok, adm_html)

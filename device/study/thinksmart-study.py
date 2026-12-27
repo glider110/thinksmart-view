@@ -62,6 +62,7 @@ if os.path.isdir('/usr/lib/python3/dist-packages') and '/usr/lib/python3/dist-pa
 
 import aiohttp
 from aiohttp import web
+from thinksmart_chat import prepare_chat
 from thinksmart_http import accepts_gzip, etag_matches
 
 try:
@@ -219,7 +220,7 @@ ISSUES = {
 # Mac 不在线就不开学习陪伴并说明原因；开着的时候断了，只说一次，Mac 回来后自动继续。
 MAC_OFFLINE_SWITCH = 'Mac 现在不在线，学习陪伴要用 Mac 看图，暂时开不了。'
 MAC_OFFLINE_PAUSE = 'Mac 现在连不上，学习陪伴先暂停看图，Mac 回来后会自动继续。'
-LOCAL_UNAVAILABLE_SWITCH = '本机离线视觉引擎未就绪，请先安装模型或切回 Mac 视觉模式。'
+LOCAL_UNAVAILABLE_SWITCH = '大屏上还没装离线看图，先在后台的系统更新里装上，或者改用家里的 Mac 看图。'
 MAC_PROBE_TIMEOUT = float(os.environ.get('STUDY_MAC_PROBE_TIMEOUT', '3.0'))
 SWITCH_PHRASES = {'on': '学习陪伴已开启，加油哦！', 'off': '学习陪伴已关闭，辛苦啦！',
                   'auto_off': '学习陪伴已经开了很久，先自动关闭啦，休息一下吧。'}
@@ -1087,7 +1088,7 @@ class Companion:
         if cls._night_view_active() or (RUN / 'intercom-call-active').exists() or (RUN / 'uxplay-mirroring-active').exists():
             return
         with contextlib.suppress(Exception):
-            _send_display_preview({'wake': True})
+            _send_display_preview({'wake': True, 'by': 'study'})
 
     # -- camera
     @staticmethod
@@ -1457,7 +1458,7 @@ class Companion:
             'temperature': 0,
             'messages': [{'role': 'user', 'content': content}],
         }
-        j = await self._post_cloud_chat(llm, payload, timeout_s=35.0)
+        j = await self._post_cloud_chat(llm, prepare_chat(payload), timeout_s=35.0)
         if isinstance(j, dict) and j.get('error'):
             err_obj = j.get('error')
             msg = err_obj.get('message') if isinstance(err_obj, dict) else str(err_obj)
@@ -1509,7 +1510,7 @@ class Companion:
             }],
         }
         t0 = time.monotonic()
-        j = await self._post_cloud_chat(llm, payload, timeout_s=26.0)
+        j = await self._post_cloud_chat(llm, prepare_chat(payload), timeout_s=26.0)
         if isinstance(j, dict) and j.get('error'):
             err_obj = j.get('error')
             msg = err_obj.get('message') if isinstance(err_obj, dict) else str(err_obj)
@@ -2451,10 +2452,12 @@ class Companion:
         if isinstance(f, dict) and f.get('phase') == 'focus' and not (f.get('from_disk') and _boot_clock_unsynced()):
             use_sm = self._focus_use_started_mono(f)
             now_w = time.time()
+            max_dur = max(0, int(f.get('minutes') or 0)) * 60.0
             stop_at = now_w if use_sm else min(now_w, float(f.get('ends_at') or now_w))
             elapsed_s = (time.monotonic() - float(f['started_mono'])) if use_sm else (stop_at - float(f.get('started_at') or stop_at))
+            elapsed_s = max(0.0, min(elapsed_s, max_dur))
             st_wall = (stop_at - elapsed_s) if use_sm else float(f.get('started_at') or stop_at)
-            dt_today = local_now(stop_at).replace(hour=0, minute=0, second=0, microsecond=0)
+            dt_today = local_now(now_w).replace(hour=0, minute=0, second=0, microsecond=0)
             today_elapsed_s = max(0.0, stop_at - max(st_wall, dt_today.timestamp()))
             return min(max(0, int(today_elapsed_s // 60)), int(f.get('minutes') or 0))
         return 0
@@ -3013,6 +3016,7 @@ class Companion:
                 else:
                     self.focus = None
                     self.save_focus(None)
+                    self.wake.set()
                     if fresh:
                         self._track_focus_ann(self._announce_retry(FOCUS_BREAK_OVER))
             except asyncio.CancelledError:
@@ -3041,9 +3045,10 @@ class Companion:
                     if f_dt < cutoff:
                         f.unlink(missing_ok=True)
                         key = str(f)
-                        _DAY_CACHE.pop(key, None)
-                        _DAY_PUBLIC_CACHE.pop(key, None)
-                        _SUMMARY_CACHE.pop(key, None)
+                        with _CACHE_LOCK:
+                            _DAY_CACHE.pop(key, None)
+                            _DAY_PUBLIC_CACHE.pop(key, None)
+                            _SUMMARY_CACHE.pop(key, None)
                     else:
                         total_log_bytes += st_l.st_size
                         kept_logs.append((f_dt, st_l.st_size, f))
@@ -3062,9 +3067,10 @@ class Companion:
                         f.unlink(missing_ok=True)
                         total_log_bytes -= sz
                         key = str(f)
-                        _DAY_CACHE.pop(key, None)
-                        _DAY_PUBLIC_CACHE.pop(key, None)
-                        _SUMMARY_CACHE.pop(key, None)
+                        with _CACHE_LOCK:
+                            _DAY_CACHE.pop(key, None)
+                            _DAY_PUBLIC_CACHE.pop(key, None)
+                            _SUMMARY_CACHE.pop(key, None)
         if self.pruned_synced:
             now_wall = time.time()
             for base_dir in (STATE, VOICE_DIR, LOG_DIR):
@@ -3090,6 +3096,7 @@ class Companion:
 
 
 # ---- parent page data -------------------------------------------------------------------
+_CACHE_LOCK = threading.Lock()
 _DAY_CACHE = {}
 _DAY_PUBLIC_CACHE = {}
 _SUMMARY_CACHE = {}
@@ -3141,13 +3148,15 @@ def read_day(date, _sig=None):
             sig = (st.st_ino, st.st_mtime_ns, st.st_size)
         else:
             sig = _sig
-        cached = _DAY_CACHE.get(key)
-        if cached and cached[0] == sig:
-            return cached[1]
+        with _CACHE_LOCK:
+            cached = _DAY_CACHE.get(key)
+            if cached and cached[0] == sig:
+                return cached[1]
         lines = _read_regular_text(path, 8 * 1024 * 1024, private=True).splitlines()
     except (OSError, UnicodeDecodeError):
-        _DAY_CACHE.pop(key, None)
-        _DAY_PUBLIC_CACHE.pop(key, None)
+        with _CACHE_LOCK:
+            _DAY_CACHE.pop(key, None)
+            _DAY_PUBLIC_CACHE.pop(key, None)
         return []
     out = []
     for line in lines:
@@ -3158,9 +3167,10 @@ def read_day(date, _sig=None):
         if isinstance(e, dict):
             out.append(e)
     res = sorted(out, key=lambda e: str(e.get('t', '')))
-    if len(_DAY_CACHE) >= 4 and key not in _DAY_CACHE:
-        _DAY_CACHE.pop(next(iter(_DAY_CACHE)))
-    _DAY_CACHE[key] = (sig, res)
+    with _CACHE_LOCK:
+        if len(_DAY_CACHE) >= 4 and key not in _DAY_CACHE:
+            _DAY_CACHE.pop(next(iter(_DAY_CACHE)), None)
+        _DAY_CACHE[key] = (sig, res)
     return res
 
 
@@ -3173,19 +3183,22 @@ def read_day_public(date):
             raise OSError('Not a regular log file')
         sig = (st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
-        _DAY_CACHE.pop(key, None)
-        _DAY_PUBLIC_CACHE.pop(key, None)
+        with _CACHE_LOCK:
+            _DAY_CACHE.pop(key, None)
+            _DAY_PUBLIC_CACHE.pop(key, None)
         return []
-    cached = _DAY_PUBLIC_CACHE.get(key)
-    if cached and cached[0] == sig:
-        return cached[1]
+    with _CACHE_LOCK:
+        cached = _DAY_PUBLIC_CACHE.get(key)
+        if cached and cached[0] == sig:
+            return cached[1]
     entries = read_day(date, sig)
     if not entries:
         return []
     res = [{k: e[k] for k in _PUBLIC_KEEP if k in e} for e in entries]
-    if len(_DAY_PUBLIC_CACHE) >= 4 and key not in _DAY_PUBLIC_CACHE:
-        _DAY_PUBLIC_CACHE.pop(next(iter(_DAY_PUBLIC_CACHE)))
-    _DAY_PUBLIC_CACHE[key] = (sig, res)
+    with _CACHE_LOCK:
+        if len(_DAY_PUBLIC_CACHE) >= 4 and key not in _DAY_PUBLIC_CACHE:
+            _DAY_PUBLIC_CACHE.pop(next(iter(_DAY_PUBLIC_CACHE)), None)
+        _DAY_PUBLIC_CACHE[key] = (sig, res)
     return res
 
 
@@ -3262,15 +3275,18 @@ def summarize_day(date):
             raise OSError('Not a regular log file')
         sig = (st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
-        _SUMMARY_CACHE.pop(key, None)
+        with _CACHE_LOCK:
+            _SUMMARY_CACHE.pop(key, None)
         return _EMPTY_SUMMARY
-    cached = _SUMMARY_CACHE.get(key)
-    if cached and cached[0] == sig:
-        return cached[1]
+    with _CACHE_LOCK:
+        cached = _SUMMARY_CACHE.get(key)
+        if cached and cached[0] == sig:
+            return cached[1]
     res = summarize(read_day(date, sig), pre_sorted=True)
-    if len(_SUMMARY_CACHE) >= 32 and key not in _SUMMARY_CACHE:
-        _SUMMARY_CACHE.pop(next(iter(_SUMMARY_CACHE)))
-    _SUMMARY_CACHE[key] = (sig, res)
+    with _CACHE_LOCK:
+        if len(_SUMMARY_CACHE) >= 32 and key not in _SUMMARY_CACHE:
+            _SUMMARY_CACHE.pop(next(iter(_SUMMARY_CACHE)), None)
+        _SUMMARY_CACHE[key] = (sig, res)
     return res
 
 
@@ -3497,7 +3513,11 @@ def app_for(c):
                 updates[key] = value.strip()
                 continue
             valid_type = type(value) in (int, float) if key == 'burst_gap' else type(value) is int
-            if key not in limits or not valid_type or not math.isfinite(value) or not limits[key][0] <= value <= limits[key][1]:
+            if key not in limits or not valid_type:
+                raise web.HTTPBadRequest()
+            if isinstance(value, float) and not math.isfinite(value):
+                raise web.HTTPBadRequest()
+            if not limits[key][0] <= value <= limits[key][1]:
                 raise web.HTTPBadRequest()
             updates[key] = value
         with _config_lock_cm():
@@ -3600,6 +3620,8 @@ def app_for(c):
         fp = c.focus_public()
         return cors(request, _json_etag_resp(request, fp, fp))
 
+    focus_lock = asyncio.Lock()
+
     async def focus_post(request):
         local_json(request)
         body = await request.json()
@@ -3611,23 +3633,25 @@ def app_for(c):
             if (type(minutes) is not int or not 1 <= minutes <= 180 or type(brk) is not int or not 0 <= brk <= 60
                     or type(with_study) is not bool):
                 raise web.HTTPBadRequest()
-            mac_off = False
-            study_err = ''
-            cfg_now = load_config()
-            if with_study and not cfg_now.get('enabled'):
-                ok_v, err_v, is_mac_off = await c.can_start_vision(cfg_now)
-                if not ok_v:
-                    with_study = False
-                    mac_off = is_mac_off
-                    study_err = err_v
-            res_f = dict(ok=True, **c.focus_start(minutes, brk, with_study))
-            if study_err:
-                if mac_off:
-                    res_f['mac_offline'] = True
-                res_f['study_note'] = study_err
-            return cors(request, web.json_response(res_f))
+            async with focus_lock:
+                mac_off = False
+                study_err = ''
+                cfg_now = load_config()
+                if with_study and not cfg_now.get('enabled'):
+                    ok_v, err_v, is_mac_off = await c.can_start_vision(cfg_now)
+                    if not ok_v:
+                        with_study = False
+                        mac_off = is_mac_off
+                        study_err = err_v
+                res_f = dict(ok=True, **c.focus_start(minutes, brk, with_study))
+                if study_err:
+                    if mac_off:
+                        res_f['mac_offline'] = True
+                    res_f['study_note'] = study_err
+                return cors(request, web.json_response(res_f))
         if action == 'stop':
-            return cors(request, web.json_response(dict(ok=True, **c.focus_stop())))
+            async with focus_lock:
+                return cors(request, web.json_response(dict(ok=True, **c.focus_stop())))
         raise web.HTTPBadRequest()
 
     async def voice_say(request):
@@ -3778,8 +3802,9 @@ def app_for(c):
         if parent_last_mono[0] <= 0.0 or (time.monotonic() - parent_last_mono[0]) < 1800.0:
             return False
         parent_last_mono[0] = 0.0
-        _DAY_CACHE.clear()
-        _DAY_PUBLIC_CACHE.clear()
+        with _CACHE_LOCK:
+            _DAY_CACHE.clear()
+            _DAY_PUBLIC_CACHE.clear()
         day_resp_memo.clear()
         parent_days_memo.clear()
         return True
@@ -3789,6 +3814,11 @@ def app_for(c):
     async def parent_get_state(request):
         parent_last_mono[0] = time.monotonic()
         st = parent_state(load_config())
+        try:
+            from thinksmart_themes import spectrum_active
+            st['spectrum'] = spectrum_active()
+        except ImportError:
+            pass
         sem = {k: v for k, v in st.items() if k != 'now'}
         if parent_state_memo[0] == sem and parent_state_memo[2]:
             sem_b, etag = parent_state_memo[1], parent_state_memo[2]

@@ -249,7 +249,7 @@ class TestHubClientKioskSystemFixes(unittest.TestCase):
     def test_07_client_abort_deadline_ptt_seq_and_kiosk_userscript_sync(self):
         cli_root = _resolve('/opt/thinksmart/client/current', 'xiaozhi-client')
         app_py = (cli_root / 'thinksmart_client/app.py').read_text('utf-8')
-        self.assertIn("if not self.uploading:\n            self.deadline = None", app_py)
+        self.assertIn("self.uploading = False\n        self.deadline = None", app_py)      # 12-14 起停下来就一定不再收音
         self.assertIn('_ptt_cancelled_seq', app_py)
 
         web_py = (cli_root / 'thinksmart_client/web.py').read_text('utf-8')
@@ -259,7 +259,7 @@ class TestHubClientKioskSystemFixes(unittest.TestCase):
         app_js = (cli_root / 'web/v2/app.js').read_text('utf-8')
         self.assertIn('setPointerCapture', app_js)
         self.assertIn('lostpointercapture', app_js)
-        self.assertIn("post('/api/ptt/start', { seq: pttCurSeq })", app_js)
+        self.assertIn("post('/api/ptt/start', { seq: pttCurSeq, press_id: pttCurPid })", app_js)
 
         set_js = (cli_root / 'web/v2/settings.js').read_text('utf-8')
         self.assertIn("if (p === 'assistant' && !D.voice) continue;", set_js)
@@ -267,7 +267,7 @@ class TestHubClientKioskSystemFixes(unittest.TestCase):
         self.assertIn("if part == 'assistant' and fresh.get('voice') is None:", set_api)
 
         v2_css = (cli_root / 'web/v2/app.css').read_text('utf-8')
-        self.assertIn('html.ts-portrait .toast', v2_css)
+        self.assertIn('html.ts-portrait body .tsb', v2_css)      # r131：提示条换成全部页面共用的 tsBubble
         self.assertIn('html.ts-portrait .tskb-dock', v2_css)
 
         kiosk_py = _resolve('/usr/local/bin/thinksmart-kiosk.py', 'kiosk/thinksmart-kiosk.py').read_text('utf-8')

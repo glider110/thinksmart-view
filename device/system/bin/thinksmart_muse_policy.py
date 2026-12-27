@@ -38,136 +38,149 @@ except Exception:
 POLICY_FILE_ENV = 'THINKSMART_MUSE_POLICY_FILE'
 DEFAULT_POLICY_PATH = '/home/ubuntu/.config/thinksmart-client/muse_policy.json'
 
+# label 和后台「Muse 云电脑 → 权限」页上的字一样：Muse 被拦下时说的就是它，照着能找到开关
 PERMISSION_SPECS: tuple[dict[str, object], ...] = (
     {
+        'id': 'storage_read',
+        'label': '看文件',
+        'desc': '允许通过存储命令查看容量、查找与读取本机工作区及已授权的 NAS 目录',
+        'default': True,
+    },
+    {
+        'id': 'storage_write',
+        'label': '改文件',
+        'desc': '允许通过存储命令新建、覆盖、移动和删除工作区内的文件及子目录',
+        'default': True,
+    },
+    {
         'id': 'notify_card',
-        'label': '语音播报、大喇叭与情报卡片',
-        'desc': '允许 Muse 主动语音播报、临时大喇叭传话，以及在大屏推送带高亮指标和二维码的情报卡片',
+        'label': '主动说话、弹卡片',
+        'desc': '允许 Muse 主动语音播报、大喇叭传话，以及推送带图片、工作区附件、选择按钮或二维码的卡片',
         'default': True,
     },
     {
         'id': 'alarms',
-        'label': '闹钟与定时提醒',
+        'label': '管闹钟和提醒',
         'desc': '允许 Muse 在本机查看、创建、删除或停止闹钟、倒计时与语音提醒',
         'default': True,
     },
     {
         'id': 'device_status',
-        'label': '查询设备状态',
+        'label': '看大屏状态',
         'desc': '允许 Muse 只读读取音量、亮度、屏幕休眠态、天气与当前播放状态',
         'default': True,
     },
     {
         'id': 'device_display',
-        'label': '控制屏幕与音量',
+        'label': '调屏幕和音量',
         'desc': '允许 Muse 远程调节音量、亮度、亮屏/息屏、深浅主题、屏保、切页与一键切换家庭场景模式',
         'default': True,
     },
     {
         'id': 'device_music',
-        'label': '控制音乐与助眠',
+        'label': '放歌和助眠声',
         'desc': '允许 Muse 播放/暂停/切歌、切换自然环境音与设置睡眠定时',
         'default': True,
     },
     {
         'id': 'home_read',
-        'label': '读取家庭日常摘要',
+        'label': '看课表、打卡、倒数日',
         'desc': '允许 Muse 只读查看孩子课表、吃药打卡进度、天气、闹钟与倒数日',
         'default': True,
     },
     {
         'id': 'home_write',
-        'label': '管理家庭留言、课表、打卡与倒数日',
+        'label': '改课表、打卡、留言',
         'desc': '允许 Muse 管理家庭留言板、双孩课表（调课/录课表）、吃药打卡与家庭倒数日',
         'default': True,
     },
     {
         'id': 'ops_ssh_read',
-        'label': '服务器/NAS SSH 只读巡检',
+        'label': '查看服务器',
         'desc': '允许 Muse 巡检后台已登记 VPS/NAS 的负载、磁盘、温度、Docker 与日志（不暴露私钥）',
         'default': True,
     },
     {
         'id': 'ops_ssh_exec',
-        'label': '服务器/NAS SSH 白名单动作',
+        'label': '在服务器上操作',
         'desc': '允许 Muse 在开启写权限的登记主机上重启白名单容器或执行预设运维脚本',
         'default': True,
     },
     {
         'id': 'lan_webhook',
-        'label': '局域网 HTTP / Webhook 代理',
+        'label': '访问家里别的设备',
         'desc': '允许 Muse 访问后台登记的局域网服务（Home Assistant、下载器、影音或双机联动）',
         'default': True,
     },
     {
         'id': 'photo_control',
-        'label': '电子相框控制与 NAS 同步',
+        'label': '控制电子相框',
         'desc': '允许 Muse 查询相框相册、切换展示模式与相册，并触发 NAS/WebDAV/SMB 照片同步',
         'default': True,
     },
     {
         'id': 'env_read',
-        'label': '潮汐与深度天气/AQI 读取',
+        'label': '查天气和潮汐',
         'desc': '允许 Muse 只读查询逐小时/多日天气、空气质量 AQI 与完整潮汐高低潮窗口',
         'default': True,
     },
     {
         'id': 'sys_diag',
-        'label': '本机体检与安全自愈',
+        'label': '检查和修复大屏',
         'desc': '允许 Muse 读取本机磁盘、内存、温度、服务/代理/隧道健康，并执行白名单缓存清理与插件重启',
         'default': True,
     },
     {
         'id': 'camera_vision',
-        'label': '摄像头全权限（拍照 / 连拍 / 录短视频）',
+        'label': '拍照和录像',
         'desc': '允许 Muse 在镜头盖打开时单帧拍照、多帧连拍、录制 3~15 秒短视频及查看摄像头状态',
         'default': True,
     },
     {
         'id': 'video_call',
-        'label': '远程视频聊天与通话控制',
+        'label': '叫家人视频',
         'desc': '允许 Muse 唤醒桌面并呼唤家人准备视频聊天、推送一键接通链接，以及查状态或远程挂断',
         'default': True,
     },
     {
         'id': 'mic_listen',
-        'label': '麦克风全权限（环境收音 / 声响监测 / 语音通道）',
+        'label': '听家里的声音',
         'desc': '允许 Muse 通过麦克风按需录制环境语音片段、检测室内声响与人声活动、录制带声短视频及启停语音通道',
         'default': True,
     },
     {
         'id': 'tutor_read',
-        'label': '拍照讲题记录与错题整理',
+        'label': '看讲题记录和错题',
         'desc': '允许 Muse 只读查看孩子近期拍照讲题历史、步骤记录与错题本薄弱项',
         'default': True,
     },
     {
         'id': 'monitor_read',
-        'label': '哪吒监控全量节点读取',
+        'label': '看服务器监控',
         'desc': '允许 Muse 只读查询哪吒面板全部服务器的实时 CPU、内存、延迟与月流量进度',
         'default': True,
     },
     {
         'id': 'memory_access',
-        'label': '小智对话记录与长期记忆互通',
+        'label': '看小智的聊天和记忆',
         'desc': '允许 Muse 查看小智近期聊天摘要并同步补充家庭长期备忘记忆',
         'default': True,
     },
     {
         'id': 'proxy_control',
-        'label': 'Clash / Mihomo 代理与测速',
+        'label': '切换网络代理',
         'desc': '允许 Muse 查看代理状态、测速节点延迟、切换代理分组节点与模式（不暴露代理密钥）',
         'default': True,
     },
     {
         'id': 'music_library',
-        'label': '全曲库搜索与精准点播',
+        'label': '搜歌点歌',
         'desc': '允许 Muse 搜索并点播 QQ 音乐、本机歌曲、U 盘、私有 NAS 曲库（Subsonic）与电台',
         'default': True,
     },
     {
         'id': 'sensors_read',
-        'label': '环境光 Lux 与屏幕姿态传感',
+        'label': '看光线和屏幕方向',
         'desc': '允许 Muse 只读读取桌面环境光照度、重力横竖屏姿态、温度与镜头盖开关状态',
         'default': True,
     },
@@ -369,8 +382,19 @@ def normalize_policy(raw: object) -> dict[str, object]:
     return {'version': 1, 'permissions': perms, 'night_dnd': dnd, 'proactive_reports': pro}
 
 
+def _clone_policy(pol: dict[str, object]) -> dict[str, object]:
+    return {
+        'version': 1,
+        'permissions': dict(pol['permissions']),  # type: ignore[arg-type]
+        'night_dnd': dict(pol['night_dnd']),  # type: ignore[arg-type]
+        'proactive_reports': dict(pol['proactive_reports']),  # type: ignore[arg-type]
+    }
+
+
 def _stat_sig(p: Path) -> tuple[int, int, int] | str:
     try:
+        if os.path.islink(p.parent):
+            return 'INVALID'
         st = os.lstat(p)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             return 'INVALID'
@@ -386,11 +410,12 @@ def _read_policy_unlocked(p: Path) -> tuple[dict[str, object], tuple[int, int, i
         if os.path.islink(p.parent) or os.path.islink(p):
             log.warning('muse_policy: refusing symlink policy path %s (fail-closed)', p)
             return _fail_closed_policy(), None, 'unreadable'
-        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
         fd = os.open(p, flags)
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+            bad_mode = bool(st.st_mode & 0o002) or (bool(st.st_mode & 0o020) and st.st_gid != os.getgid())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 65536 or bad_mode:
                 log.warning('muse_policy: invalid policy file %s (fail-closed)', p)
                 return _fail_closed_policy(), None, 'unreadable'
             actual_sig = (st.st_ino, st.st_mtime_ns, st.st_size)
@@ -404,6 +429,14 @@ def _read_policy_unlocked(p: Path) -> tuple[dict[str, object], tuple[int, int, i
         if not isinstance(raw, dict):
             log.warning('muse_policy: non-dict policy %s (fail-closed)', p)
             return _fail_closed_policy(), None, 'corrupt'
+        if 'permissions' in raw:
+            rp = raw['permissions']
+            if not isinstance(rp, dict) or any(k in PERMISSION_IDS and not isinstance(v, bool) for k, v in rp.items()):
+                log.warning('muse_policy: malformed permissions in %s (fail-closed)', p)
+                return _fail_closed_policy(), None, 'corrupt'
+        elif not any(sec in raw for sec in ('night_dnd', 'proactive_reports')):
+            log.warning('muse_policy: missing policy sections in %s (fail-closed)', p)
+            return _fail_closed_policy(), None, 'corrupt'
         return normalize_policy(raw), actual_sig, 'ok'
     except FileNotFoundError:
         return _default_policy(), 'MISSING', 'missing'
@@ -415,18 +448,22 @@ def _read_policy_unlocked(p: Path) -> tuple[dict[str, object], tuple[int, int, i
         return _fail_closed_policy(), None, 'unreadable'
 
 
-def load_policy(path: str | Path | None = None) -> dict[str, object]:
+def _load_policy_ref(path: str | Path | None = None) -> dict[str, object]:
     p = policy_path(path)
     p_str = str(p)
     with _LOCK:
         sig = _stat_sig(p)
         if sig != 'INVALID' and _CACHE['path'] == p_str and _CACHE['sig'] is not None and _CACHE['sig'] == sig and isinstance(_CACHE['policy'], dict):
-            return normalize_policy(_CACHE['policy'])
+            return _CACHE['policy']
         data, actual_sig, _state = _read_policy_unlocked(p)
         _CACHE['path'] = p_str
         _CACHE['sig'] = actual_sig
         _CACHE['policy'] = data if actual_sig is not None else None
-        return normalize_policy(data)
+        return data
+
+
+def load_policy(path: str | Path | None = None) -> dict[str, object]:
+    return _clone_policy(_load_policy_ref(path))
 
 
 def _validate_patch(patch: dict) -> tuple[dict[str, bool], dict[str, object], dict[str, object]]:
@@ -498,52 +535,53 @@ def save_policy(patch: dict, path: str | Path | None = None, *, recover: bool = 
         raise OSError(f'拒绝使用符号链接锁文件: {lock_p}')
     o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
 
-    with _LOCK:
-        lfd = os.open(lock_p, os.O_CREAT | os.O_RDWR | o_nofollow, 0o600)
+    lfd = os.open(lock_p, os.O_CREAT | os.O_RDWR | o_nofollow, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(lfd).st_mode):
+            raise OSError(f'锁文件类型异常: {lock_p}')
+        _chown_ubuntu_if_root(lock_p)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        cur, _cur_sig, cur_state = _read_policy_unlocked(p)
+        if cur_state == 'unreadable':
+            raise OSError(f'现有 Muse 策略文件不可读或类型异常，拒绝覆盖: {p}')
+        if cur_state == 'corrupt':
+            full_perm_save = set(perm_patch.keys()) == set(DEFAULT_PERMISSIONS.keys())
+            if not recover and not full_perm_save:
+                raise ValueError('Muse 的权限记录坏了，先到后台「Muse 云电脑 → 权限」里点「全部允许」或「只许看，不许改」，再保存一次')
+            cur = _default_policy()
+        perms = dict(cur['permissions'])  # type: ignore[arg-type]
+        perms.update(perm_patch)
+        dnd = dict(cur['night_dnd'])  # type: ignore[arg-type]
+        dnd.update(dnd_patch)
+        pro = dict(cur['proactive_reports'])  # type: ignore[arg-type]
+        pro.update(pro_patch)
+        updated = normalize_policy({'version': 1, 'permissions': perms, 'night_dnd': dnd, 'proactive_reports': pro})
+        payload = json.dumps(updated, ensure_ascii=False, indent=2) + '\n'
+        fd, tmp_name = tempfile.mkstemp(dir=str(parent), prefix='.muse_policy.', suffix='.tmp')
         try:
-            if not stat.S_ISREG(os.fstat(lfd).st_mode):
-                raise OSError(f'锁文件类型异常: {lock_p}')
-            _chown_ubuntu_if_root(lock_p)
-            fcntl.flock(lfd, fcntl.LOCK_EX)
-            cur, _cur_sig, cur_state = _read_policy_unlocked(p)
-            if cur_state == 'unreadable':
-                raise OSError(f'现有 Muse 策略文件不可读或类型异常，拒绝覆盖: {p}')
-            if cur_state == 'corrupt':
-                full_perm_save = set(perm_patch.keys()) == set(DEFAULT_PERMISSIONS.keys())
-                if not recover and not full_perm_save:
-                    raise ValueError('现有 Muse 策略文件已损坏，请先在「权限与勿扰」完整保存或重置权限')
-                cur = _default_policy()
-            perms = dict(cur['permissions'])  # type: ignore[arg-type]
-            perms.update(perm_patch)
-            dnd = dict(cur['night_dnd'])  # type: ignore[arg-type]
-            dnd.update(dnd_patch)
-            pro = dict(cur['proactive_reports'])  # type: ignore[arg-type]
-            pro.update(pro_patch)
-            updated = normalize_policy({'version': 1, 'permissions': perms, 'night_dnd': dnd, 'proactive_reports': pro})
-            payload = json.dumps(updated, ensure_ascii=False, indent=2) + '\n'
-            fd, tmp_name = tempfile.mkstemp(dir=str(parent), prefix='.muse_policy.', suffix='.tmp')
-            try:
-                with os.fdopen(fd, 'w', encoding='utf-8') as tf:
-                    tf.write(payload)
-                    tf.flush()
-                    os.fsync(tf.fileno())
-                os.chmod(tmp_name, 0o600)
-                _chown_ubuntu_if_root(Path(tmp_name))
-                os.replace(tmp_name, p)
-                _chown_ubuntu_if_root(p)
-            except Exception:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_name)
-                raise
+            with os.fdopen(fd, 'w', encoding='utf-8') as tf:
+                tf.write(payload)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.chmod(tmp_name, 0o600)
+            _chown_ubuntu_if_root(Path(tmp_name))
+            os.replace(tmp_name, p)
+            _chown_ubuntu_if_root(p)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+        new_sig = _stat_sig(p)
+        with _LOCK:
             _CACHE['path'] = str(p)
-            _CACHE['sig'] = _stat_sig(p)
-            _CACHE['policy'] = normalize_policy(updated)
-            return normalize_policy(updated)
-        finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(lfd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(lfd)
+            _CACHE['sig'] = new_sig
+            _CACHE['policy'] = updated
+        return _clone_policy(updated)
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(lfd)
 
 
 def permission_label(permission: str) -> str:
@@ -551,7 +589,7 @@ def permission_label(permission: str) -> str:
 
 
 def is_allowed(permission: str, path: str | Path | None = None, policy: dict | None = None) -> bool:
-    pol = normalize_policy(policy) if policy is not None else load_policy(path)
+    pol = normalize_policy(policy) if policy is not None else _load_policy_ref(path)
     perms = pol.get('permissions') or {}
     return bool(perms.get(permission, False))
 
@@ -840,6 +878,25 @@ def sanitize_card_actions(raw: object) -> list[dict[str, object]]:
     return out
 
 
+def _card_attachment(raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    path, location, size = raw.get('path'), raw.get('location'), raw.get('size')
+    if location not in ('local', 'nas') or type(size) is not int or not 0 <= size < 2**63:
+        return None
+    if (not isinstance(path, str) or not path or len(path) > 1024 or
+            re.search(r'[\x00-\x1f\x7f\\:*?"<>|\ud800-\udfff]', path) or
+            any(part in ('', '.', '..') for part in path.split('/'))):
+        return None
+    result = {'path': path, 'location': location, 'size': size}
+    key = raw.get('preview')
+    if isinstance(key, str) and re.fullmatch('[a-f0-9]{32}', key):
+        result['preview'] = key
+    elif isinstance(raw.get('excerpt'), str) and raw['excerpt']:
+        result['excerpt'] = raw['excerpt'][:600]
+    return result
+
+
 def sanitize_card(raw: object) -> dict[str, object] | None:
     if not isinstance(raw, dict):
         return None
@@ -878,8 +935,18 @@ def sanitize_card(raw: object) -> dict[str, object] | None:
         out['urgent'] = True
     if dnd_silent:
         out['dnd_silent'] = True
+        if raw.get('silent_popup') is True:
+            out['silent_popup'] = True
     if actions:
         out['actions'] = actions
+    attachment = _card_attachment(raw.get('attachment'))
+    if attachment:
+        out['attachment'] = attachment
+    if raw.get('popup') is True or attachment:
+        out['popup'] = True
+        # A phone poll is a reply, never a shortcut for device maintenance.
+        for action in actions:
+            action.pop('ops', None)
     if isinstance(raw.get('action_taken'), dict):
         at_id = str(raw['action_taken'].get('id') or '').strip()[:32]
         at_lbl = str(raw['action_taken'].get('label') or '').strip()[:24]

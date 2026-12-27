@@ -262,8 +262,8 @@ class ClientHooksVoiceProactiveTests(unittest.TestCase):
 
                 sched_state = {
                     'kids': [
-                        {'id': 'kid1', 'name': '萌萌', 'periods': 7, 'am_periods': 4, 'has_sat': False, 'grid': {**{str(d): [''] * 9 for d in range(1, 7)}, '1': ['语文', '数学'] + [''] * 7}},
-                        {'id': 'kid2', 'name': '萌宝', 'periods': 6, 'am_periods': 4, 'has_sat': False, 'grid': {**{str(d): [''] * 9 for d in range(1, 7)}, '1': ['英语'] + [''] * 8}},
+                        {'id': 'kid1', 'name': '小明', 'periods': 7, 'am_periods': 4, 'has_sat': False, 'grid': {**{str(d): [''] * 9 for d in range(1, 7)}, '1': ['语文', '数学'] + [''] * 7}},
+                        {'id': 'kid2', 'name': '小红', 'periods': 6, 'am_periods': 4, 'has_sat': False, 'grid': {**{str(d): [''] * 9 for d in range(1, 7)}, '1': ['英语'] + [''] * 8}},
                     ]
                 }
                 checkins_state = {
@@ -409,13 +409,13 @@ class ClientHooksVoiceProactiveTests(unittest.TestCase):
                             self.assertIn(('preview_screensaver', ('classic', 'awake')), calls)
 
                             # 3. home.schedule Sunday list 200, auto-expand periods & has_sat, ambiguous kid 409
-                            s_sun = await hk.post('/home/schedule', json={'action': 'list', 'kid': '萌萌', 'day': '周日'})
+                            s_sun = await hk.post('/home/schedule', json={'action': 'list', 'kid': '小明', 'day': '周日'})
                             self.assertEqual(s_sun.status, 200)
                             s_sun_j = await s_sun.json()
                             self.assertEqual(s_sun_j['summary'], '周日无课')
                             self.assertEqual(s_sun_j['kids'][0]['grid'], {'7': []})
-                            self.assertEqual((await hk.post('/home/schedule', json={'action': 'list', 'kid': '萌'})).status, 409)
-                            s_sat = await hk.post('/home/schedule', json={'action': 'set_cell', 'kid': '萌萌', 'day': '周六', 'period': 8, 'subject': '奥数'})
+                            self.assertEqual((await hk.post('/home/schedule', json={'action': 'list', 'kid': '小'})).status, 409)
+                            s_sat = await hk.post('/home/schedule', json={'action': 'set_cell', 'kid': '小明', 'day': '周六', 'period': 8, 'subject': '奥数'})
                             self.assertEqual(s_sat.status, 200)
                             self.assertEqual(sched_state['kids'][0]['periods'], 8)
                             self.assertTrue(sched_state['kids'][0]['has_sat'])
@@ -755,15 +755,13 @@ class HomeAdminAndUiContractTests(unittest.TestCase):
             'id="btnMuseReconnect"', 'id="museProLightHour"', 'id="museProLightLux"',
             'id="museDndEqualWarn"', 'id="btnMuseProactiveTest"', 'id="museScenePill"',
             'data-adm-muse-scene="normal"', 'data-adm-muse-scene="goodnight"', 'data-adm-muse-scene="quiet"',
-            'id="museSubTabs"', 'id="museSec-overview"', 'id="museSec-connect"', 'id="museSec-policy"', 'id="museSec-inbox"',
-            'data-msub="overview"', 'data-msub="connect"', 'data-msub="policy"', 'data-msub="inbox"',
+            'id="museSubTabs"', 'id="museSec-overview"', 'id="museSec-policy"', 'id="museSec-inbox"', 'id="museSec-family"', 'id="museSec-ops"',
+            'data-msub="overview"', 'data-msub="policy"', 'data-msub="inbox"', 'data-msub="family"', 'data-msub="ops"',
             'id="museSceneCard"', 'id="museSaveBar"', 'id="museInboxFilters"',
             'id="btnMusePermAll"', 'id="btnMusePermReadonly"', 'function switchMuseSub(',
-            'id="llmSubTabs"', 'id="voiceSubTabs"', 'id="apisSubTabs"',
-            'id="llmSec-model"', 'id="llmSec-memory"', 'id="llmSec-tutor"', 'id="llmSec-history"',
-            'id="voiceSec-tts"', 'id="voiceSec-asr"', 'id="voiceSec-wake"', 'id="voiceSec-failover"',
-            'id="apisSec-weather"', 'id="apisSec-search"', 'id="apisSec-news"', 'id="apisSec-skills"',
-            'function switchLlmSub(', 'function switchVoiceSub(', 'function switchApisSub(',
+            'id="cfgPage-model"', 'id="cfgPage-memory"', 'id="cfgPage-tutor"',
+            'id="cfgPage-tts"', 'id="cfgPage-asr"', 'id="cfgPage-wake"', 'id="cfgPage-backup-line"',
+            'id="cfgPage-weather"', 'id="cfgPage-search"',
         ):
             self.assertIn(m, adm_html)
         self.assertNotIn('data-adm-muse-scene="morning"', adm_html)
@@ -771,9 +769,9 @@ class HomeAdminAndUiContractTests(unittest.TestCase):
         self.assertEqual(re.findall(r'\d+\.\d+px', adm_html), [])
         adm_css = '\n'.join(re.findall(r'<style[^>]*>(.*?)</style>', adm_html, re.S))
         self.assertLessEqual(set(re.findall(r'font-weight:\s*([^;}\s]+)', adm_css)), {'400', '700'})
-        ns_line = next(ln for ln in adm_html.splitlines() if 'const notSetting = new Set(' in ln)
-        self.assertIn('museProLightHour', ns_line)
-        self.assertIn('museProLightLux', ns_line)
+        muse_view = adm_html[adm_html.index('<section class="view" data-view="muse"'):adm_html.index('<section class="view" data-view="cfg"')]
+        self.assertIn('id="museProLightHour"', muse_view)
+        self.assertIn('id="museProLightLux"', muse_view)
 
 
 class ReconnectControlsTests(unittest.TestCase):
@@ -794,7 +792,8 @@ class ReconnectControlsTests(unittest.TestCase):
                     mock.patch.object(ctl, '_stop_pair_worker'), \
                     mock.patch.object(ctl, '_run_cmd', side_effect=fake_run), \
                     mock.patch.object(ctl, 'cmd_status', return_value={'ok': True, 'paired': True, 'connected': False, 'service_active': True}), \
-                    mock.patch.object(ctl.shutil, 'which', return_value='/bin/systemctl'):
+                    mock.patch.object(ctl.shutil, 'which', return_value='/bin/systemctl'), \
+                    mock.patch.object(ctl.time, 'time', return_value=1800000000.0007):
                 rc1, out1 = ctl.cmd_service_restart()
                 self.assertEqual(rc1, 0)
                 self.assertIn('重新连接', out1['note'])
@@ -1062,7 +1061,8 @@ class MuseStorageQuotaAndGuideTests(unittest.TestCase):
                 self.assertIn(str(shared), mounted)
                 self.assertTrue(any('tune2fs' in c[0] for c in cmds))
                 st_out = ctl._read_storage_status()
-                self.assertEqual(st_out['quota_bytes'], 1024**3)
+                is_m10 = ctl._ota is not None and ctl._ota.detect_hardware_model() == 'sd-x501f'
+                self.assertEqual(st_out['quota_bytes'], 500 * 1024**2 if is_m10 else 1024**3)
                 self.assertTrue(st_out['image_exists'])
 
             # Fail closed on prepare when root & quota mount fails
@@ -1089,7 +1089,7 @@ class MuseStorageQuotaAndGuideTests(unittest.TestCase):
             with mock.patch.object(ctl, '_is_mountpoint', return_value=False), \
                     mock.patch.object(ctl.Path, 'is_file', side_effect=PermissionError('denied')):
                 nonroot_st = ctl._read_storage_status()
-                self.assertEqual(nonroot_st['quota_bytes'], 1024**3)
+                self.assertEqual(nonroot_st['quota_bytes'], st_out['quota_bytes'])
                 self.assertFalse(nonroot_st['image_exists'])
 
     def test_sync_ota_and_install_storage_parity(self):
@@ -1280,6 +1280,7 @@ class MuseSdkAutoInstallTests(unittest.TestCase):
                     mock.patch.object(ctl, '_find_uv_bin', return_value='/usr/local/bin/uv'), \
                     mock.patch.object(ctl, '_configure_bluez_for_muse', return_value=True), \
                     mock.patch.object(ctl.shutil, 'which', return_value=None), \
+                    mock.patch.object(ctl.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=1 << 30)), \
                     mock.patch.object(ctl, '_run_cmd', side_effect=fake_run_uv), \
                     mock.patch.object(ctl.os, 'geteuid', return_value=1000):
                 rc = ctl.cmd_install_worker(proxy_url='http://127.0.0.1:7890')
@@ -1343,9 +1344,9 @@ class MuseSdkAutoInstallTests(unittest.TestCase):
         if IS_REPO:
             readme = (DEV_DIR.parent / 'README.md').read_text(encoding='utf-8')
             readme_en = (DEV_DIR.parent / 'README_EN.md').read_text(encoding='utf-8')
-            self.assertIn('一键安装 Muse SDK', readme)
+            self.assertIn('「设置 → 系统更新」，在「组件」里找到「Muse 云电脑」，点 **「安装」**', readme)
             self.assertIn('### 四步开启', readme)
-            self.assertIn('一键安装 Muse SDK', readme_en)
+            self.assertIn('find 「Muse 云电脑」 under **组件** (Components), tap **安装** (Install)', readme_en)
 
     @unittest.skipIf(aiohttp is None, 'aiohttp required')
     def test_admin_api_muse_install_route(self):

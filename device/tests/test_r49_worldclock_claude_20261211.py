@@ -142,6 +142,28 @@ check(!wcSky('Asia/Shanghai', today, 480).home, '差得离谱的日出日落不�
 sunTimes = null;
 """, 4)
 
+    def test_device_zone_is_used_for_scrubbing_and_dst_transitions(self):
+        self.js(r"""
+stTool.wcServerLocalTz = 'Asia/Kathmandu';
+NOW = at('2026-12-10T18:11:20Z');  // 设备 23:56，浏览器已是次日
+const show = () => new RealDate(stTool.wcAt).toISOString().slice(11, 16);
+wcStepHour(1);
+check(show() === '18:15', '下一整点按设备时区 ' + show());
+check(wcScrubText()[0] === '本地明天 00:00', wcScrubText()[0]);
+stTool.wcAt = 0;
+wcStepHour(-1);
+check(show() === '17:15', '上一整点按设备时区 ' + show());
+stTool.wcServerLocalTz = 'America/New_York';
+NOW = at('2026-03-08T06:40:00Z');
+stTool.wcAt = 0;
+wcStepHour(1);
+check(wcScrubText()[0] === '本地今天 03:00', '春季跳过不存在的 02:00');
+NOW = at('2026-11-01T05:40:00Z');
+stTool.wcAt = 0;
+wcStepHour(1);
+check(show() === '06:00' && wcScrubText()[0] === '本地今天 01:00', '秋季出现第二个 01:00');
+""", 5)
+
     def test_03_slider(self):
         self.js(r"""
 NOW = at('2026-12-10T04:07:20Z');
@@ -178,16 +200,20 @@ check(wcWeatherAt(w, NOW + 2.4 * 3600000, false).temp === 12 && wcWeatherAt(w, N
 check(wcWeatherAt(w, NOW - 3 * 3600000, false) === null && wcWeatherAt(w, NOW + 9 * 3600000, false) === null, '没有预报的时间不瞎写');
 check(wcWeatherAt({ hours: w.hours }, NOW, true).temp === 11, '没有实况就用最近一小时的预报');
 check(wcWeatherAt(undefined, NOW, true) === null, '没数据');
+check(wcWeatherAt({now:{...w.now, at:NOW/1000-7201}}, NOW, true) === null, '过期实况');
 check(wcDayRange({ days: { d: [22, 29] } }, 'd', 19) === '29° / 19°' && wcDayRange({ days: { d: [22, 29] } }, 'd', 31) === '31° / 22°', '最高最低要包住眼前的气温');
 check(wcDayRange({ days: { d: [-16, -6] } }, 'd', -14) === '-6° / -16°' && wcDayRange({ days: {} }, 'd', 3) === '' && wcDayRange({}, 'd', 3) === '', '没有那天的预报就不写');
-""", 8)
+""", 9)
 
     def test_08_what_a_card_says(self):
         self.js(r"""
 const el = () => ({ k: {}, cls: {}, textContent: '', innerHTML: '', style: {}, firstElementChild: { style: {} }, classList: { toggle() {} },
   querySelector(s) { return this.k[s] || (this.k[s] = el()); } });
 const card = tz => { const c = el(); c.dataset = { wctz: tz }; c.cls = {}; c.classList = { toggle: (n, on) => { c.cls[n] = on; } };
-  const d = new Date(stTool.wcAt || NOW); wcFillCard(c, d, t => wcCompute(d, t, stTool.wcHour12, wcDayNum(d), -d.getTimezoneOffset())); return s => c.k[s] ? c.k[s].textContent : (s === 'cls' ? c.cls : undefined); };
+  const d = new Date(stTool.wcAt || NOW); wcFillCard(c, d, t => wcCompute(d, t, stTool.wcHour12, wcDayNum(d), -d.getTimezoneOffset())); return s => {
+    const node = c.k[s] || c.k['.wc-wx'].k[s];
+    return node ? node.textContent : (s === 'cls' ? c.cls : undefined);
+  }; };
 NOW = at('2026-12-10T16:28:00Z');      // 北京 12-11 00:28
 stTool.wcWx = { 'Asia/Shanghai': { city: '某市', now: { temp: -14, icon: '150', text: '晴', feels: -17, humidity: 72 }, days: { '2026-12-11': [-16, -6] } },
   'Australia/Sydney': { now: { temp: 19, icon: '150', text: '晴', feels: 18, humidity: 84 }, days: { '2026-12-11': [22, 29] } } };
@@ -198,9 +224,12 @@ check(c('.wc-hm') === '03:28' && c('.wc-diff') === '快 3 小时' && c('.wc-utc'
 check(/^日出 05:3\d$/.test(c('.wc-rise')) && /^日落 19:5\d$/.test(c('.wc-set')) && /^白天 14 小时/.test(c('.wc-len')), [c('.wc-rise'), c('.wc-set'), c('.wc-len')]);
 c = card('America/Los_Angeles');
 check(c('.wc-hm') === '08:28' && c('.wc-rel') === '昨天' && c('.wc-diff') === '慢 16 小时' && c('cls').day, '洛杉矶 ' + [c('.wc-hm'), c('.wc-rel'), c('.wc-diff')]);
+stTool.wcWx['Australia/Sydney'].now = {temp:19, icon:'150', text:'晴', feels:18, source:'met_no'};
+c = card('Australia/Sydney');
+check(c('.wc-wx-d') === '预报 · 晴' && c('.wc-wx-x') === '体感 18°', '标明预报，缺失湿度时留空');
 stTool.wcWx = {}; c = card('Asia/Shanghai');
 check(c('.wc-diff') === '本地时间', '没有天气时照旧');
-""", 5)
+""", 6)
 
     def test_06_map_labels(self):
         self.js(r"""
@@ -299,8 +328,16 @@ class Server(AioHTTPTestCase or unittest.TestCase):
         sys.modules[spec.name] = m
         spec.loader.exec_module(m)
         m.STATE, m.MSG_PATH, m.CONFIG_PATH = tmp, tmp / 'messages.json', tmp / 'home.json'
+        # The home-weather fixture belongs to Shanghai regardless of the host clock.
+        from zoneinfo import ZoneInfo
+        m.LOCAL_TZ = ZoneInfo('Asia/Shanghai')
         m.weather_credentials = lambda *_a: ('weather.invalid', 'k')
-        self.calls, self.bad, self.home_calls = [], set(), 0
+
+        async def offline_fallback(*args, **kwargs):
+            raise ConnectionError('weather fallback offline in fixture')
+
+        m.Weather._om_get_json = offline_fallback
+        self.calls, self.bad, self.home_calls, self.home_at = [], set(), 0, int(time.time())      # 「取到的时刻」固定住：两次请求正好跨秒时，内容也得一样
         case = self
 
         async def fake_get(_self, _sess, _host, _key, path, params=None):
@@ -310,13 +347,13 @@ class Server(AioHTTPTestCase or unittest.TestCase):
             await asyncio.sleep(0)
             h0 = int(time.time()) // 3600 * 3600
             iso = lambda t: dt.datetime.fromtimestamp(t, dt.timezone(dt.timedelta(hours=9))).isoformat(timespec='minutes')
-            return {'/v7/weather/now': {'now': {'temp': '6', 'feelsLike': '3', 'icon': '151', 'text': '多云', 'humidity': '97'}},
-                    '/v7/weather/24h': {'hourly': [{'fxTime': iso(h0 + 3600 * (k + 1)), 'temp': str(7 + k), 'icon': '100', 'text': '晴'} for k in range(24)] + [{'fxTime': 'x'}]},
-                    '/v7/weather/3d': {'daily': [{'fxDate': '2026-12-11', 'tempMin': '-9', 'tempMax': '14'}, {'fxDate': '2026-12-12', 'tempMin': '', 'tempMax': '1'}]}}[path]
+            return {'forecast:current': {'now': {'temp': '6', 'feelsLike': '3', 'icon': '151', 'text': '多云', 'humidity': '97'}},
+                    'forecast:hourly': {'hourly': [{'fxTime': iso(h0 + 3600 * (k + 1)), 'temp': str(7 + k), 'icon': '100', 'text': '晴'} for k in range(24)] + [{'fxTime': 'x'}]},
+                    'forecast:daily3': {'daily': [{'fxDate': '2026-12-11', 'tempMin': '-9', 'tempMax': '14'}, {'fxDate': '2026-12-12', 'tempMin': '', 'tempMax': '1'}]}}[path]
 
         async def fake_home(_self, _sess, force=False, city=None):
             case.home_calls += 1
-            at = int(time.time())
+            at = case.home_at
             hm = dt.datetime.fromtimestamp(at // 3600 * 3600 + 3600, m.LOCAL_TZ).strftime('%H:%M')
             return {'ok': True, 'city': '某市', 'updated': at, 'now': {'temp': '-14', 'feels': '-17', 'icon': '150', 'text': '晴', 'humidity': '72'},
                     'hourly': [{'time': hm, 'temp': '-15', 'icon': '150', 'text': '晴'}, {'time': 'later', 'temp': '-16', 'icon': '150', 'text': '晴'}],
@@ -399,7 +436,7 @@ class Server(AioHTTPTestCase or unittest.TestCase):
             await self.set_cities(*tzs[i:i + 16])
             j = await (await self.client.get(self.URL, headers=self.HDR)).json()
             self.assertEqual(set(j['items']), set(tzs[i:i + 16]))
-            got = {tuple(map(float, reversed(p['location'].split(',')))) for path, p in self.calls if path.endswith('/now')}
+            got = {tuple(map(float, reversed(p['location'].split(',')))) for path, p in self.calls if path == 'forecast:current'}
             for tz in tzs[i:i + 16]:
                 if tz != 'Asia/Shanghai':
                     self.assertTrue(any(abs(a - ll[tz][0]) < .6 and abs(b - ll[tz][1]) < .7 for a, b in got), f'{tz} 查天气的地方和页面上的不是一处')

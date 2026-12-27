@@ -32,6 +32,12 @@ DEFAULT_HARDWARE_CONF = '/etc/thinksmart-hardware.json'
 DEFAULT_HARDWARE_MODEL = 'cd-18781y'
 _HARDWARE_MODEL_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,47}$')
 
+# No user-supplied endpoints in the privileged updater. Only release archives
+# can use these routes; API metadata always comes from GitHub.
+PACKAGE_MIRRORS = ('gh-proxy.org', 'ghproxy.net')
+MIRROR_CHOICES = ('', 'auto', *PACKAGE_MIRRORS)
+
+
 DEFAULT_CONFIG: dict[str, object] = {
     'repo': 'glider110/thinksmart-view',
     'channel': 'release',
@@ -184,9 +190,9 @@ def validate_ota_config_patch(patch: object) -> tuple[dict[str, object] | None, 
         out['auto_window'] = w
 
     if 'mirror' in patch:
-        if str(patch['mirror'] or '').strip():
-            return None, '更新包需从 GitHub 获取，可使用本机代理'
-        out['mirror'] = ''
+        if patch['mirror'] not in MIRROR_CHOICES:
+            return None, '请选择支持的更新线路'
+        out['mirror'] = patch['mirror']
 
     return out, None
 
@@ -225,6 +231,8 @@ def load_ota_config(path: str | Path | None = None) -> dict[str, object]:
     try:
         raw = json.loads(p.read_text(encoding='utf-8'))
         if isinstance(raw, dict):
+            if raw.get('mirror') in MIRROR_CHOICES:
+                cfg['mirror'] = raw['mirror']
             for key in ('auto_update', 'use_local_proxy'):
                 if isinstance(raw.get(key), bool):
                     cfg[key] = raw[key]
@@ -290,6 +298,17 @@ def _revision(meta: object) -> tuple[str, str, bool] | None:
     return version, str(meta.get('commit') or '').lower(), bool(meta.get('worktree_dirty'))
 
 
+def _snapshot_revision(installed: dict) -> tuple[str, str, bool] | None:
+    """A metadata-only release inherits the previous file set, not another backup slot."""
+    current = _revision(installed)
+    link = installed.get('rollback_anchor') if isinstance(installed, dict) else None
+    if current and not current[2] and isinstance(link, dict) and _revision(link.get('for')) == current:
+        origin = _revision(link.get('files'))
+        if origin and not origin[2]:
+            return origin
+    return current
+
+
 def list_ota_backups(backups_dir: str | Path | None = None) -> list[dict[str, object]]:
     root = ota_backups_dir(backups_dir)
     out: list[dict[str, object]] = []
@@ -318,7 +337,7 @@ def list_ota_backups(backups_dir: str | Path | None = None) -> list[dict[str, ob
                 'version': inst.get('version') or inst.get('short') or '未知版本',
                 'short': inst.get('short') or '',
                 'file_count': len(meta.get('items') or []),
-                '_before': _revision(inst),
+                '_before': _snapshot_revision(inst),
                 '_target': _revision(meta.get('target')),
             })
             if len(out) >= 5:
@@ -330,7 +349,7 @@ def list_ota_backups(backups_dir: str | Path | None = None) -> list[dict[str, ob
 
 def rollback_chain(installed: dict, backups: list[dict]) -> list[dict]:
     """Find successive incremental snapshots reachable from the installed revision."""
-    current = _revision(installed)
+    current = _snapshot_revision(installed)
     chain = []
     remaining = list(backups)
     while current is not None:
@@ -457,9 +476,11 @@ def collect_device_manifest(dev_dir: Path, root_prefix: str = '', *, hardware_mo
         'thinksmart_http.py', 'thinksmart_plugins.py', 'thinksmart_themes.py', 'thinksmart_photos.py',
         'thinksmart_ota.py', 'thinksmart_deps.py', 'thinksmart_tz.py', 'thinksmart_muse_policy.py',
         'thinksmart_muse_ops.py',
+        'thinksmart_muse_storage.py', 'thinksmart_muse_family.py', 'thinksmart_muse_library.py',
+        'thinksmart_muse_inbox.py', 'thinksmart_pdf_vendor.zip',
         'thinksmart_subsonic.py', 'thinksmart_fnmusic.py', 'thinksmart_smb_music.py',
         'thinksmart_smb_vendor.zip', 'thinksmart_wakeword.py', 'thinksmart_wakeword_pinyin.txt',
-        'thinksmart_study_local.py',
+        'thinksmart_study_local.py', 'thinksmart_chat.py', 'thinksmart_kuma.py', 'thinksmart_market.py',
     })
 
     def _is_junk(p: Path) -> bool:
@@ -580,10 +601,14 @@ def collect_device_manifest(dev_dir: Path, root_prefix: str = '', *, hardware_mo
         ('kiosk-mode', 0o755),
         ('idle-blanker.py', 0o755),
         ('thinksmart_display.py', 0o644),
+        ('thinksmart_spectrum.py', 0o644),
         ('diagnose-wake.sh', 0o755),
     ):
         add_file('kiosk', dev_dir / 'kiosk' / fn, f'/usr/local/bin/{fn}', 'root', mode)
     add_tree('kiosk', dev_dir / 'kiosk/web', '/usr/local/share/thinksmart-kiosk', 'root')
+    # preloaded into Weston by thinksmart-kiosk-session
+    add_file('kiosk', dev_dir / 'prebuilt/arm64/libweston_frametime.so', '/usr/local/lib/libweston_frametime.so', 'root', 0o755)
+    add_file('kiosk', dev_dir / 'prebuilt/arm64/libthinksmart_spectrum.so', '/usr/local/lib/libthinksmart_spectrum.so', 'root', 0o755)
 
     if (dev_dir / 'system/bin').is_dir():
         for p in sorted((dev_dir / 'system/bin').glob('*')):
@@ -618,11 +643,11 @@ def collect_device_manifest(dev_dir: Path, root_prefix: str = '', *, hardware_mo
             elif rel.startswith('user-pipewire/'):
                 add_file('configs', p, f"/home/ubuntu/.config/pipewire/{rel[len('user-pipewire/'):]}", 'ubuntu', 0o644)
 
-    if (dev_dir / 'tests').is_dir():
+    hw_model = detect_hardware_model(root_prefix=root_prefix, explicit_model=hardware_model)
+    if (dev_dir / 'tests').is_dir() and hw_model != 'sd-x501f':  # 4 GB chip: no test files there
         for p in sorted((dev_dir / 'tests').glob('test_*.py')):
             add_file('tests', p, f'/opt/thinksmart-addons/{p.name}', 'root', 0o755)
 
-    hw_model = detect_hardware_model(root_prefix=root_prefix, explicit_model=hardware_model)
     hw_dir = dev_dir / 'hardware' / hw_model
     if hw_dir.is_dir():
         for p in sorted(hw_dir.rglob('*')):

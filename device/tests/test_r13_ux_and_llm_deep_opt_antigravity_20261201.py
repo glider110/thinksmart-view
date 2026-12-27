@@ -165,7 +165,7 @@ d.put(Message(role='assistant', content='今天星期二。'))
 u2 = Message(role='user', content='那明天呢')
 u2._turn_hm = '14:06'
 d.put(u2)
-m_inj = d.get_llm_dialogue_with_memory(memory_str='家有萌萌', inject_current_time=True)
+m_inj = d.get_llm_dialogue_with_memory(memory_str='家有姐姐', inject_current_time=True)
 assert u1.content == '今天星期几' and u2.content == '那明天呢'
 assert m_inj[1]['content'] == '[14:05] 今天星期几'
 assert m_inj[3]['content'] == '[14:06] 那明天呢'
@@ -355,7 +355,7 @@ print('HUB_R13_PROBE_OK')
         home_src = PATHS['home_py'].read_text(encoding='utf-8')
         self.assertIn('_CN_VOICE_CITIES', home_src)
         self.assertIn("'三亚'", home_src)
-        self.assertIn('raw_city not in _CN_VOICE_CITIES', home_src)
+        self.assertRegex(home_src, r'elif raw_city in _CN_VOICE_CITIES:\n +pass\n')
 
         # 3. Client web.py rich_context & bridge.py parallel study summary
         web_src = PATHS['client_web_py'].read_text(encoding='utf-8')

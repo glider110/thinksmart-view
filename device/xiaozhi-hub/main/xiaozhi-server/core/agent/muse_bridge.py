@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from contextvars import ContextVar
 import fcntl
 import json
 import logging
@@ -258,10 +259,10 @@ def _inbox_file_lock(parent: Path):
         raise OSError(f"refusing symlink inbox lock: {lock_p}")
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        lfd = os.open(lock_p, os.O_CREAT | os.O_RDWR | o_nofollow, 0o660)
+        lfd = os.open(lock_p, os.O_CREAT | os.O_RDWR | o_nofollow, 0o600)
         with contextlib.suppress(OSError):
-            if (os.fstat(lfd).st_mode & 0o060) != 0o060:
-                os.chmod(lock_p, 0o660)
+            if (os.fstat(lfd).st_mode & 0o077) != 0:
+                os.fchmod(lfd, 0o600)
     except PermissionError:
         lfd = os.open(lock_p, os.O_RDONLY | o_nofollow)
     try:
@@ -311,7 +312,7 @@ def _write_inbox_unlocked(p: Path, items: list[dict]) -> None:
             tf.flush()
             os.fsync(tf.fileno())
         with contextlib.suppress(OSError):
-            os.chmod(tmp_name, 0o664)
+            os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, p)
     except Exception:
         with contextlib.suppress(OSError):
@@ -319,7 +320,7 @@ def _write_inbox_unlocked(p: Path, items: list[dict]) -> None:
         raise
 
 
-def append_inbox(
+def _inbox_entry(
     role: str,
     text: str,
     status: str = "done",
@@ -328,13 +329,11 @@ def append_inbox(
     message_id: str = "",
     reply_to: str = "",
 ) -> dict | None:
-    """Atomically append an item to the shared Muse inbox log under cross-process flock."""
     msg = clean_for_display(text)
     if not msg and status in ("running", "error"):
         msg = str(text or "").strip()
     if not msg:
         return None
-    p = inbox_path()
     entry: dict[str, object] = {
         "id": uuid.uuid4().hex[:12],
         "at": int(time.time()),
@@ -347,17 +346,37 @@ def append_inbox(
         entry["message_id"] = str(message_id)[:64]
     if reply_to:
         entry["reply_to"] = str(reply_to)[:64]
+    return entry
 
+
+def _append_entries(*entries: dict | None) -> dict | None:
+    batch = [item for item in entries if item]
+    if not batch:
+        return None
+    p = inbox_path()
     with _INBOX_THREAD_LOCK:
         try:
             with _inbox_file_lock(p.parent):
                 items = _read_inbox_unlocked(p, strict_os=True)
-                items.append(entry)
+                items.extend(batch)
                 _write_inbox_unlocked(p, items)
-            return entry
+            return batch[0]
         except OSError as exc:
             log.warning("unable to write muse inbox %s: %s", p, exc)
             return None
+
+
+def append_inbox(role: str, text: str, status: str = "done", source: str = "voice", *,
+                 message_id: str = "", reply_to: str = "") -> dict | None:
+    """Atomically append a message under the cross-process inbox lock."""
+    return _append_entries(_inbox_entry(role, text, status, source, message_id=message_id, reply_to=reply_to))
+
+
+def _append_voice_turn(prompt: str, reply: str, status: str, msg_id: str) -> None:
+    # Once the SDK returns, both halves are available. Commit the pair with
+    # one read, atomic replace and fsync, without interleaving another turn.
+    _append_entries(_inbox_entry("user", prompt, "sent", message_id=msg_id),
+                    _inbox_entry("muse", reply, status, reply_to=msg_id))
 
 
 def upsert_inbox_reply(
@@ -462,17 +481,65 @@ def send_chat_message(
 _ORIG_SEND_CHAT_MESSAGE = send_chat_message
 
 
+# The websocket reader creates a separate task for each Muse answer. A context
+# variable carries this turn's one-use ticket into that task even when the
+# reader immediately accepts a new press on the same connection.
+_voice_ticket = ContextVar("muse_voice_ticket", default=None)
+_preparing = set()
+
+
+async def _open_voice_subscription(key):
+    async def request():
+        reader, writer = await asyncio.open_unix_connection(sock_path(), limit=4096)
+        try:
+            writer.write(json.dumps({"op": "prepare_voice", "thinksmart_voice": key}).encode() + b"\n")
+            await writer.drain()
+            await reader.readline()
+        finally:
+            writer.close()
+
+    try:
+        # The deployed Hub runs on 3.10 even when the client uses 3.12.
+        await asyncio.wait_for(request(), timeout=0.4)
+    except (OSError, asyncio.TimeoutError, ValueError):
+        pass  # Older or offline daemons use the ordinary wait path.
+    except Exception as exc:
+        log.warning("Muse subscription preparation skipped (%s)", type(exc).__name__)
+
+
+@contextlib.contextmanager
+def prepare_voice_turn(conn):
+    if not muse_allowed_for_conn(conn) or _preparing:
+        yield
+        return
+    key = uuid.uuid4().hex
+    task = asyncio.create_task(_open_voice_subscription(key))
+    _preparing.add(task)
+    task.add_done_callback(_preparing.discard)
+    token = _voice_ticket.set(key)
+    try:
+        yield
+    finally:
+        _voice_ticket.reset(token)
+
+
 async def send_chat_message_async(
     text: str,
     wait_s: int | None = None,
     session_id: str | None = None,
     path: str | None = None,
+    *, on_prefix=None,
 ) -> dict:
     """Non-blocking async Unix socket request to musegadget."""
     w = wait_seconds() if wait_s is None else max(1, min(600, int(wait_s)))
     req: dict[str, object] = {"message": text, "wait": w}
     if session_id and _SESSION_ID_RE.fullmatch(session_id):
         req["session_id"] = session_id
+    key = _voice_ticket.get()
+    if key and session_id is None:
+        req["thinksmart_voice"] = key
+        if on_prefix is not None:
+            req["thinksmart_preview"] = True
     target = path or sock_path()
     timeout_s = float(w) + 12.0
     wr = None
@@ -483,18 +550,32 @@ async def send_chat_message_async(
         )
         wr.write(json.dumps(req, ensure_ascii=False).encode("utf-8") + b"\n")
         await asyncio.wait_for(wr.drain(), timeout=min(5.0, timeout_s))
-        line = await asyncio.wait_for(rd.readline(), timeout=timeout_s)
-        if not line:
-            return {"ok": False, "error": "empty reply from musegadget"}
-        data = json.loads(line.decode("utf-8", errors="replace"))
-        return data if isinstance(data, dict) else {"ok": False, "error": "invalid reply from musegadget"}
+        # At most one opt-in prefetch frame followed by the original SDK
+        # response. A prefix never counts as acceptance, speech or history.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        for _ in range(2):
+            line = await asyncio.wait_for(rd.readline(), timeout=max(0, deadline - loop.time()))
+            if not line:
+                return {"ok": False, "error": "empty reply from musegadget"}
+            data = json.loads(line.decode("utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                break
+            if set(data) != {"thinksmart_prefix"}:
+                return data
+            prefix = data["thinksmart_prefix"]
+            if req.get("thinksmart_preview") and isinstance(prefix, str) and re.fullmatch(r"[一-鿿]{4,36}[，。！？]", prefix):
+                with contextlib.suppress(Exception):
+                    on_prefix(prefix)
+            on_prefix = None
+        return {"ok": False, "error": "invalid reply from musegadget"}
     except asyncio.CancelledError:
         raise
     except (FileNotFoundError, ConnectionRefusedError):
         return {"ok": False, "error": "service_not_running", "missing": True}
     except asyncio.TimeoutError:
         return {"ok": False, "error": "timeout"}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, asyncio.LimitOverrunError) as exc:
         return {"ok": False, "error": str(exc)}
     finally:
         if wr is not None:
@@ -544,12 +625,21 @@ def _extract_assistant_text(payload: dict, msg_id: str | None, fallback: str = "
     return fallback.strip()
 
 
+def _acknowledgement(reply: dict) -> dict:
+    # Current SDKs nest the acknowledgement under response.result. Both
+    # older envelopes and synthetic messages may put it at the top level.
+    body = reply.get("response")
+    if not isinstance(body, dict):
+        body = reply
+    return body["result"] if isinstance(body.get("result"), dict) else body
+
+
 class _ChatStreamState:
     """Shared NDJSON event reducer for sync and async Muse completion watchers."""
 
     def __init__(self, baseline: dict | None):
         base = baseline if isinstance(baseline, dict) else {}
-        ack = base.get("result") if isinstance(base.get("result"), dict) else base
+        ack = _acknowledgement(base)
         session_id = ack.get("session_id") if isinstance(ack.get("session_id"), str) else None
         if session_id and not _SESSION_ID_RE.fullmatch(session_id):
             session_id = None
@@ -611,6 +701,9 @@ class _ChatStreamState:
             if self.user_ids and msg_id:
                 self.seen_other_user = msg_id not in self.user_ids
                 self.after_target = msg_id in self.user_ids
+            elif not self.user_ids and (self.replies or self.done_msgs):
+                self.seen_other_user = True
+                self.after_target = False
             return False, None, ""
 
         if ev_name == "task.status":
@@ -645,6 +738,8 @@ class _ChatStreamState:
             if isinstance(delta, str) and delta:
                 key = msg_id or "_stream"
                 if key not in self.replies:
+                    if len(self.replies) >= 64:
+                        return False, None, ""
                     self.replies[key] = ""
                     self.reply_order.append(key)
                 cur_len = len(self.replies[key])
@@ -662,6 +757,8 @@ class _ChatStreamState:
             full_txt = _extract_assistant_text(payload, msg_id or None, fallback=prev)
             if full_txt:
                 if key not in self.replies:
+                    if len(self.replies) >= 64:
+                        return False, None, ""
                     self.reply_order.append(key)
                 self.replies[key] = full_txt[:32768]
                 self.done_msgs.add(key)
@@ -742,7 +839,7 @@ async def _watch_completion_async(
                 timeout=min(10.0, max(1.0, deadline - time.monotonic())),
             )
             wr.write(json.dumps(state.subscribe_request(), ensure_ascii=False).encode("utf-8") + b"\n")
-            await wr.drain()
+            await asyncio.wait_for(wr.drain(), timeout=min(5.0, max(1.0, deadline - time.monotonic())))
             while True:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -769,12 +866,12 @@ async def _watch_completion_async(
                     return res_txt, outcome
         except asyncio.CancelledError:
             raise
-        except (OSError, ValueError, asyncio.TimeoutError) as exc:
+        except (OSError, ValueError, asyncio.TimeoutError, asyncio.LimitOverrunError) as exc:
             log.debug("muse async watcher ended: %s", exc)
             eof_hit = True
         finally:
             if wr is not None:
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(OSError, asyncio.TimeoutError):
                     wr.close()
                     await asyncio.wait_for(wr.wait_closed(), timeout=1.0)
         if state.has_done_text() or not eof_hit:
@@ -783,7 +880,8 @@ async def _watch_completion_async(
         if eof_retries >= 3 or rem_after <= 3.0:
             break
         eof_retries += 1
-        await asyncio.sleep(min(1.5, rem_after - 1.0))
+        backoff = (1.5, 3.0, 6.0)[min(eof_retries - 1, 2)]
+        await asyncio.sleep(min(backoff, rem_after - 1.0))
     return state.finish_incomplete()
 
 
@@ -816,8 +914,11 @@ def _friendly_error(err: str) -> str:
     low = str(err or "").lower()
     if "service_not_running" in low or "no such file" in low or "refused" in low:
         return "Muse 云电脑服务还没启动，请先在管理后台完成绑定后再试。"
-    if "not connected" in low or "not paired" in low:
-        return "Muse 云电脑还没连接上，请检查管理后台里的配对状态和网络代理。"
+    if "not paired" in low:
+        return "Muse 还没有配对，请先在管理后台完成配对。"
+    if "not connected" in low:
+        # The service runs and is paired. Its cloud sleeps when idle, and only the phone app can always wake it.
+        return "Muse 云端现在连不上，可能在休眠。请在手机上打开 Muse App 唤醒它，稍后再试。"
     if "timeout" in low:
         return "连接 Muse 云电脑超时了，请稍后再试。"
     if "another request" in low:
@@ -825,26 +926,47 @@ def _friendly_error(err: str) -> str:
     return "Muse 云电脑暂时没法响应，请到管理后台查看状态。"
 
 
-async def _speak_reply(conn: "ConnectionHandler", reply: str, gen: int):
+async def _speak_reply(
+    conn: "ConnectionHandler",
+    reply: str,
+    gen: int,
+    *,
+    reserved_sid=None,
+    tts_warm_task: asyncio.Task | None = None,
+):
     from core.providers.tts.dto.dto import ContentType, SentenceType, TTSMessageDTO
-
-    ensure_tts = getattr(conn, "_ensure_tts_ready", None)
-    if callable(ensure_tts):
-        with contextlib.suppress(Exception):
-            await ensure_tts(timeout=TTS_WAIT_SECONDS)
 
     is_closing = getattr(conn, "_is_closing", None)
     deadline = asyncio.get_running_loop().time() + TTS_WAIT_SECONDS
+    if turn_gen.stale(conn, gen) or (callable(is_closing) and is_closing()):
+        return "aborted"
+    if tts_warm_task is not None and not tts_warm_task.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(tts_warm_task), TTS_WAIT_SECONDS)
+        except Exception as exc:
+            log.warning("Muse prewarmed speech wait failed (%s)", type(exc).__name__)
+    ensure_tts = getattr(conn, "_ensure_tts_ready", None)
+    tts = getattr(conn, "tts", None)
+    worker = getattr(tts, "tts_priority_thread", None)
+    if callable(ensure_tts) and (tts is None or worker is None or not worker.is_alive()):
+        # ConnectionHandler opens channels on the main loop and waits on a
+        # worker thread. Its synchronous method has no timeout argument.
+        try:
+            await asyncio.wait_for(asyncio.to_thread(ensure_tts), TTS_WAIT_SECONDS)
+        except Exception as exc:
+            log.warning("Muse speech preparation failed (%s)", type(exc).__name__)
     while not getattr(conn, "tts", None) and asyncio.get_running_loop().time() < deadline:
         if turn_gen.stale(conn, gen) or (callable(is_closing) and is_closing()):
             return "aborted"
         await asyncio.sleep(0.1)
     if turn_gen.stale(conn, gen) or (callable(is_closing) and is_closing()):
         return "aborted"
-    if not getattr(conn, "tts", None):
+    tts = getattr(conn, "tts", None)
+    worker = getattr(tts, "tts_priority_thread", None)
+    if tts is None or (worker is not None and not worker.is_alive()):
         return False
 
-    sid = str(uuid.uuid4().hex)
+    sid = reserved_sid or uuid.uuid4().hex
     conn.sentence_id = sid
     turn_gen.bind(conn, sid, gen)
     conn.client_abort = False
@@ -884,7 +1006,7 @@ def _spawn_watch_task(baseline: dict) -> None:
         oldest.cancel()
 
     base_copy = dict(baseline)
-    ack = base_copy.get("result") if isinstance(base_copy.get("result"), dict) else base_copy
+    ack = _acknowledgement(base_copy)
     reply_to = str(base_copy.get("_msg_ref") or ack.get("message_id") or "")
     target_sock = sock_path()
     limit_s = watch_seconds()
@@ -901,7 +1023,9 @@ def _spawn_watch_task(baseline: dict) -> None:
             spoken_src = clean_for_tts(f"Muse 任务完成了：{recorded}", max_chars=MAX_SPEAK_CHARS) or "Muse 云电脑任务已完成，请在大屏或手机 Muse 查看。"
             await asyncio.to_thread(announce_sync, spoken_src, "muse-done")
         else:
-            err_body = _redact_secrets(final_text or "").strip() or "Muse 云电脑任务未能完成或连接中断，请打开手机 Muse App 查看。"
+            err_body = _redact_secrets(final_text or "").strip()
+            if not re.search(r"[\u4e00-\u9fff]", err_body):   # nothing, or technical English
+                err_body = "Muse 云电脑任务未能完成或连接中断，请打开手机 Muse App 查看。"
             await asyncio.to_thread(
                 upsert_inbox_reply, err_body, "error", "async", reply_to=reply_to
             )
@@ -929,7 +1053,9 @@ async def handle(conn: "ConnectionHandler", text: str, *, gen: int | None = None
     from core.handle.sendAudioHandle import send_stt_message
     from core.utils.util import remove_punctuation_and_length
 
-    send_vad_event = getattr(sys.modules.get("core.handle.sendAudioHandle"), "send_vad_event", None)
+    # [ThinkSmart r106] 它在 asr.base 里：以前只到 sendAudioHandle 里找，一直是 None，插件关着时屏幕要干等 15 秒
+    send_vad_event = (getattr(sys.modules.get("core.handle.sendAudioHandle"), "send_vad_event", None)
+                      or getattr(sys.modules.get("core.providers.asr.base"), "send_vad_event", None))
 
     gen = turn_gen.current(conn) if gen is None else gen
     try:
@@ -971,11 +1097,35 @@ async def handle(conn: "ConnectionHandler", text: str, *, gen: int | None = None
             if len(prompt) > MAX_PROMPT_CHARS:
                 prompt = prompt[:MAX_PROMPT_CHARS]
 
+            request_started = time.monotonic()
+            reserved_sid = None
+            tts_warm_task = None
+            ensure_tts = getattr(conn, "_ensure_tts_ready", None)
+            tts_cur = getattr(conn, "tts", None)
+            tts_worker = getattr(tts_cur, "tts_priority_thread", None)
+            if callable(ensure_tts) and (tts_cur is None or tts_worker is None or not tts_worker.is_alive()):
+                tts_warm_task = asyncio.create_task(asyncio.to_thread(ensure_tts))
+                tts_warm_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            prepare = getattr(getattr(conn, "tts", None), "prepare_muse_prefix", None)
+
+            def offer(prefix):
+                nonlocal reserved_sid
+                if turn_gen.stale(conn, gen) or getattr(conn, "client_abort", False):
+                    return
+                prep_now = getattr(getattr(conn, "tts", None), "prepare_muse_prefix", None)
+                if not callable(prep_now):
+                    return
+                reserved_sid = uuid.uuid4().hex
+                prep_now(reserved_sid, prefix, gen)
+
             if send_chat_message is _ORIG_SEND_CHAT_MESSAGE:
-                resp = await send_chat_message_async(prompt, wait_seconds(), None, sock_path())
+                kwargs = {"on_prefix": offer} if _voice_ticket.get() and (callable(prepare) or tts_warm_task is not None) else {}
+                resp = await send_chat_message_async(prompt, wait_seconds(), None, sock_path(), **kwargs)
             else:
                 resp = await asyncio.to_thread(send_chat_message, prompt, wait_seconds(), None, sock_path())
 
+            response_ms = round((time.monotonic() - request_started) * 1000)
+            conn.logger.bind(tag=TAG).info(f"Voice timing assistant=muse response_ms={response_ms}")
             stale_after = turn_gen.stale(conn, gen) or getattr(conn, "client_abort", False)
             if not isinstance(resp, dict):
                 resp = {"ok": False, "error": "invalid response"}
@@ -984,37 +1134,45 @@ async def handle(conn: "ConnectionHandler", text: str, *, gen: int | None = None
                 if stale_after:
                     return
                 reply_tts = _friendly_error(str(resp.get("error") or ""))
-                res = await _speak_reply(conn, reply_tts, gen)
+                res = await _speak_reply(conn, reply_tts, gen, tts_warm_task=tts_warm_task)
                 if res is False:
                     await _finish_tts_fallback(conn, gen)
                 return
 
-            ack = resp.get("result") if isinstance(resp.get("result"), dict) else resp
+            ack = _acknowledgement(resp)
             msg_id = str(ack.get("message_id") or "") or f"mu-{uuid.uuid4().hex[:10]}"
-            await asyncio.to_thread(append_inbox, "user", prompt, "sent", "voice", message_id=msg_id)
 
             raw_reply = resp.get("reply")
             partial = bool(resp.get("partial"))
 
             if isinstance(raw_reply, str) and not partial:
                 final_body = raw_reply.strip() or "Muse 任务已完成，但没有返回文本内容。"
-                await asyncio.to_thread(append_inbox, "muse", final_body, "done", "voice", reply_to=msg_id)
-                if stale_after:
-                    return
-                spoken = clean_for_tts(final_body) or "Muse 已返回结果，请在大屏或手机 Muse 查看。"
-                res = await _speak_reply(conn, spoken, gen)
+                # Keep the durable inbox write, but let speech preparation
+                # overlap the file lock and fsync on the device's eMMC.
+                saving = asyncio.create_task(asyncio.to_thread(
+                    _append_voice_turn, prompt, final_body, "done", msg_id))
+                saving.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                try:
+                    if stale_after or turn_gen.stale(conn, gen) or getattr(conn, "client_abort", False):
+                        return
+                    spoken = clean_for_tts(final_body) or "Muse 已返回结果，请在大屏或手机 Muse 查看。"
+                    extra = {"reserved_sid": reserved_sid} if reserved_sid else {}
+                    res = await _speak_reply(conn, spoken, gen, tts_warm_task=tts_warm_task, **extra)
+                finally:
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(saving)
                 if res is False:
                     await _finish_tts_fallback(conn, gen)
                 return
 
             # Still answering or timed out waiting for final reply: acknowledge now & watch in background
             partial_note = raw_reply.strip() if isinstance(raw_reply, str) and raw_reply.strip() else "任务已送达 Muse 云电脑，后台处理中…"
-            await asyncio.to_thread(append_inbox, "muse", partial_note, "running", "voice", reply_to=msg_id)
+            await asyncio.to_thread(_append_voice_turn, prompt, partial_note, "running", msg_id)
             _spawn_watch_task({**resp, "_msg_ref": msg_id})
             if stale_after:
                 return
             ack_tts = "收到，Muse 云电脑正在后台帮你处理，完成后我会自动语音播报给你，手机 Muse 也能同步看到进度。"
-            res = await _speak_reply(conn, ack_tts, gen)
+            res = await _speak_reply(conn, ack_tts, gen, tts_warm_task=tts_warm_task)
             if res is False:
                 await _finish_tts_fallback(conn, gen)
         except asyncio.CancelledError:
@@ -1023,5 +1181,5 @@ async def handle(conn: "ConnectionHandler", text: str, *, gen: int | None = None
             conn.logger.bind(tag=TAG).error(f"muse_bridge handle error: {exc}")
             await _finish_tts_fallback(conn, gen)
     finally:
-        if not turn_gen.stale(conn, gen):
+        if not turn_gen.stale(conn, gen) and not getattr(conn, "_client_listening", False):
             conn._wake_route = "default"

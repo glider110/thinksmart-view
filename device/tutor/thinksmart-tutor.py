@@ -48,6 +48,7 @@ import io
 import ipaddress
 import aiohttp
 from aiohttp import web
+from thinksmart_chat import prepare_chat
 from thinksmart_http import accepts_gzip, etag_matches
 if '/usr/lib/python3/dist-packages' not in sys.path:
     sys.path.append('/usr/lib/python3/dist-packages')
@@ -7637,7 +7638,7 @@ class CoWriteMonitor:
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as ch:
                 ch.setblocking(False)
-                ch.sendto(b'{"wake":true}', sock_p)
+                ch.sendto(b'{"wake":true,"by":"study"}', sock_p)
             self._last_disp_wake_mono = now_m
             return True
         except OSError:
@@ -14054,7 +14055,7 @@ class TutorEngine:
             try:
                 async with self.http.post(
                     tv1 + '/chat/completions',
-                    json=body,
+                    json=prepare_chat(body),
                     headers={'Authorization': f'Bearer {tkey}', 'User-Agent': 'ThinkSmartTutor/1.0'},
                     timeout=aiohttp.ClientTimeout(total=per_try, sock_connect=6),
                 ) as resp:
@@ -15329,7 +15330,7 @@ class TutorEngine:
                     first_content_deadline = now_mono + max(first_tok_limit, first_content_limit)
                     async with self.http.post(
                         tv1 + '/chat/completions',
-                        json=payload,
+                        json=prepare_chat(payload),
                         headers={'Authorization': f'Bearer {tkey}', 'User-Agent': 'ThinkSmartTutor/1.0'},
                         timeout=aiohttp.ClientTimeout(total=t_cfg['http_total_s'], sock_connect=6, sock_read=t_cfg['sock_read_s']),
                     ) as resp:
@@ -15511,10 +15512,10 @@ class TutorEngine:
                             buf = ''
                             async with self.http.post(
                                 fb_v1 + '/chat/completions',
-                                json={'model': m_fb, 'stream': True, 'temperature': 0.2, **eff_fb_ex, 'messages': [
+                                json=prepare_chat({'model': m_fb, 'stream': True, 'temperature': 0.2, **eff_fb_ex, 'messages': [
                                     {'role': 'system', 'content': fb_sys},
                                     {'role': 'user', 'content': fb_prompt},
-                                ]},
+                                ]}),
                                 headers={'Authorization': f'Bearer {fb_key}', 'User-Agent': 'ThinkSmartTutor/1.0'},
                                 timeout=aiohttp.ClientTimeout(total=fb_t['ocr_fallback_s'], sock_connect=6, sock_read=fb_t['sock_read_s']),
                             ) as resp_fb:
@@ -17202,6 +17203,11 @@ def make_app(engine: TutorEngine = None) -> web.Application:
             raise web.HTTPForbidden()
         eng.phone_studio.mark_mobile_seen(request.headers.get('X-Tutor-Entry-Base') or '')
         mob_key = None
+        try:
+            from thinksmart_themes import spectrum_active
+            spectrum = spectrum_active()
+        except ImportError:
+            spectrum = False
         if isinstance(eng, TutorEngine):
             eng._ensure_mistakes_loaded()
             cw_m_pre = getattr(eng, 'cowrite', None)
@@ -17226,7 +17232,7 @@ def make_app(engine: TutorEngine = None) -> web.Application:
                 pass_m += int(m.get('retest_pass_count') or 0)
                 stage_m += int(m.get('stage') or 0)
             mob_key = (
-                eng.active_session_id or '',
+                spectrum, eng.active_session_id or '',
                 (act_r or {}).get('seq', 0), (act_r or {}).get('status', ''), _progress_sig((act_r or {}).get('progress')),
                 (eng.phone_studio.seq, eng.phone_studio.entry_url(), eng.phone_studio.is_mobile_online()),
                 (cw_m_pre.seq, cw_m_pre.enabled, cw_m_pre.phase, now_mob // 60 if cw_m_pre.enabled else 0) if isinstance(cw_m_pre, CoWriteMonitor) else 0,
@@ -17283,6 +17289,7 @@ def make_app(engine: TutorEngine = None) -> web.Application:
         raw_b = json.dumps({
             'ok': True,
             'mistake_summary': eng.public_mistake_summary(),
+            'spectrum': spectrum,
             'mistakes': mob_mbs,
             'cowrite': cw_mob,
             'dictation': eng.dictation.mobile_brief() if isinstance(getattr(eng, 'dictation', None), DictationManager) else {'phase': 'idle', 'total_count': 0},
@@ -19293,6 +19300,8 @@ def _tutor_busy(eng: TutorEngine) -> bool:
         and (now_w - float(sp.get('created_at') or 0)) < 1800.0
         for sp in (getattr(eng, 'sprints', None) or {}).values()
     ):
+        return True
+    if recent_active and getattr(eng.camera, '_frozen_raw_jpg', None) is not None:     # r109: a held photo is only kept here
         return True
     if eng.is_lesson_in_progress() and recent_active:
         return True

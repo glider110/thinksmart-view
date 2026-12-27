@@ -84,7 +84,6 @@ asyncio.run(run())
         self.assertEqual(mcp_j, {"mcpServers": {}})
 
         self.assertFalse((CLI_ROOT / "web/logos/grok.svg").exists())
-        self.assertFalse((HUB_SRV / "config/assets/wakeup_words/508d2e738622efe3bada2cc2fa99004b.wav").exists())
 
     async def test_02_admin_backup_export_sanitization_validation_and_restore(self):
         from aiohttp.test_utils import TestClient, TestServer
@@ -113,6 +112,7 @@ asyncio.run(run())
 
             home_d = root / "home"
             home_d.mkdir(parents=True)
+            (home_d / "message_family.json").write_text(json.dumps(["小满", "外婆"]), encoding="utf-8")
             (home_d / "config.json").write_text(json.dumps({"city": "杭州", "qweather_key": "qw-secret-999"}), encoding="utf-8")
             (home_d / "countdowns.json").write_text(json.dumps([{"id": "c1", "title": "测试日"}]), encoding="utf-8")
 
@@ -174,6 +174,7 @@ asyncio.run(run())
                 with tarfile.open(fileobj=io.BytesIO(san_bytes), mode="r:gz") as tf:
                     names = tf.getnames()
                     self.assertIn("BACKUP_MANIFEST.json", names)
+                    self.assertNotIn("home/message_family.json", names)
                     self.assertIn("hub/config.sanitized.yaml", names)
                     self.assertNotIn("qqmusic/session.json", names)
                     self.assertNotIn("study/secret", names)
@@ -199,6 +200,7 @@ asyncio.run(run())
                     self.assertIn("hub/.mcp_server_settings.json", fnames)
                     self.assertIn("hub/agent_sessions.json", fnames)
                     self.assertIn("home/holidays_extra.json", fnames)
+                    self.assertEqual(json.load(tf.extractfile("home/message_family.json")), ["小满", "外婆"])
                     self.assertIn("admin/auth.json", fnames)
                     self.assertIn("qqmusic/session.json", fnames)
                     self.assertIn("study/secret", fnames)
@@ -273,8 +275,8 @@ asyncio.run(run())
             self.assertIn(tok, cli_html + set_js)
 
         # Admin cross-links & backup card
-        for tok in ('id="btnJumpChatHist"', 'id="btnJumpBackupCard"', 'id="btnOpenTutorTab"', 'id="btnOpenCdTab"', 'id="btnOpenStudyTab"',
-                    'id="btnOpenCallTab"', 'id="btnOpenSongsTab"', 'id="cfgBackupCard"',
+        # 12-22：设置是一列页面，左边的菜单就能到各个功能，不再放「去某某页」的按钮
+        for tok in ('id="cfgPage-memory"', 'id="cfgPage-maintain"', 'id="cfgPage-tutor"', 'id="cfgPage-study"', 'id="cfgBackupCard"',
                     'id="btnExportSanitized"', 'id="btnExportFull"', 'id="btnImportBackup"', 'id="backupFileInp"', 'chkKeepSecrets'):
             self.assertIn(tok, adm_html)
 

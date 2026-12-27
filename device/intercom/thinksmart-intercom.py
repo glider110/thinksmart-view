@@ -17,6 +17,11 @@ import signal
 import subprocess
 import threading
 import time
+
+try:
+    threading.stack_size(1048576)
+except ValueError:
+    pass
 import urllib.parse
 from pathlib import Path
 import contextlib
@@ -813,6 +818,7 @@ try { const em = new URLSearchParams(location.search).get('embed') || ''; if (wi
   .msg-time.on { background: rgba(255,181,71,.18); border-color: rgba(255,181,71,.5); color: #ffd28a; }
   .msg-when { display: none; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; color: #ffd28a; flex-wrap: wrap; }
   .msg-when.on { display: flex; }
+  .msg-when input[hidden] { display: none; }
   .msg-when small { flex-basis: 100%; font-size: 13px; opacity: .85; }
   .msg-when select, .msg-when input { height: 34px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--text); font-family: inherit; font-size: 14px; padding: 0 8px; }
   .msg-item .who { font-weight: 700; margin-right: 6px; color: #b9cbff; }
@@ -1105,6 +1111,9 @@ try { const em = new URLSearchParams(location.search).get('embed') || ''; if (wi
   .al-bar-acts button { height: 38px; padding: 0 12px; border-radius: 11px; border: none; font-size: 13px; font-weight: 700; cursor: pointer; background: var(--surface); color: var(--text); }
   .al-bar-acts button.stop { background: var(--danger); color: var(--on-fill); }
   .al-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 13px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--edge); }
+  .al-item.on { border-color: var(--acc-ink); }
+  .al-item .cd-ibtn { flex: none; padding: 0 16px; }
+  .al-med { font-size: 14px; line-height: 1.5; color: var(--muted); padding: 8px 4px 2px; }
   .al-item-l { flex: 1; min-width: 0; }
   .al-item-t { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
   .al-time { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text); }
@@ -1299,7 +1308,7 @@ try { const em = new URLSearchParams(location.search).get('embed') || ''; if (wi
     <button type="button" class="msg-time" id="msgTimeBtn" onclick="toggleMsgWhen()" aria-label="定时提醒" title="定时提醒"><svg class="i"><use href="#i-alarm"/></svg></button>
     <button class="msg-send" id="msgSend" onclick="sendMsg()">发送</button>
   </div>
-  <div class="msg-when" id="msgWhen"><span>到点在屏幕上弹出并朗读（睡眠中只弹出）：</span><select id="msgDay"><option value="0">今天</option><option value="1">明天</option><option value="2">后天</option></select><input type="time" id="msgClock" value="07:00"><select id="msgRepeat" onchange="syncMsgRepeat()" aria-label="重复"><option value="">只一次</option><option value="daily">每天</option><option value="workdays">工作日</option><option value="w1">每周一</option><option value="w2">每周二</option><option value="w3">每周三</option><option value="w4">每周四</option><option value="w5">每周五</option><option value="w6">每周六</option><option value="w7">每周日</option></select><small id="msgTzHint" hidden></small></div>
+  <div class="msg-when" id="msgWhen"><span>到点在屏幕上弹出并朗读（睡眠中只弹出）：</span><select id="msgDay" onchange="syncMsgRepeat()" aria-label="哪一天"><option value="0">今天</option><option value="1">明天</option><option value="2">后天</option><option value="pick">选日期</option></select><input type="date" id="msgDate" aria-label="日期" hidden><input type="time" id="msgClock" value="07:00"><select id="msgRepeat" onchange="syncMsgRepeat()" aria-label="重复"><option value="">只一次</option><option value="daily">每天</option><option value="workdays">工作日</option><option value="w1">每周一</option><option value="w2">每周二</option><option value="w3">每周三</option><option value="w4">每周四</option><option value="w5">每周五</option><option value="w6">每周六</option><option value="w7">每周日</option><option value="monthly">每月这一天</option></select><small id="msgTzHint" hidden></small></div>
   <div class="vrec-bar" id="vrecBar">
     <span class="vrec-dot"></span>
     <span id="vrecTime">正在录音 0:00 / 1:00</span>
@@ -1307,9 +1316,15 @@ try { const em = new URLSearchParams(location.search).get('embed') || ''; if (wi
     <button type="button" class="vrec-go" onclick="stopPhoneVoiceRec(true)">发送语音</button>
   </div>
   <div class="msg-list" id="msgList"></div>
+  <details class="msg-quick" id="msgFamilyBox"><summary>编辑家庭成员</summary>
+    <label for="familyEdit">每行一个称呼，最多 8 人，每人最多 8 个字。删除一行即可移除，旧留言保留原署名。</label>
+    <textarea id="familyEdit" rows="5" maxlength="160" disabled></textarea>
+    <button type="button" id="familySave" disabled>保存成员</button>
+    <button type="button" id="familyReset">重新载入</button>
+  </details>
   <details class="msg-quick" id="msgQuickBox"><summary>屏幕上的快捷回复（孩子点一下就能回）</summary>
     <textarea id="quickEdit" placeholder="一行一条，最多 8 条，每条 14 个字以内"></textarea>
-    <button type="button" onclick="saveQuick()">保存</button>
+    <button type="button" id="quickSaveBtn" onclick="saveQuick()">保存</button>
   </details>
 </div>
 
@@ -1317,12 +1332,12 @@ try { const em = new URLSearchParams(location.search).get('embed') || ''; if (wi
 <div class="msgs cds" id="cdBox">
   <div class="shots-hd"><b>倒数日 · 纪念日</b><div class="msg-hd-r"><span id="cdHint">生日 · 考试 · 正数日</span><button type="button" class="cd-add-btn" id="cdAddBtn" onclick="toggleCdForm()">＋ 添加</button></div></div>
   <div class="cd-form" id="cdForm">
-    <input type="text" class="cd-inp" id="cdTitle" maxlength="24" placeholder="名称，如：萌萌中考、妈妈生日" oninput="previewPhoneCd()">
+    <input type="text" class="cd-inp" id="cdTitle" maxlength="24" placeholder="名称，如：中考、妈妈生日" oninput="previewPhoneCd()">
     <div class="cd-qchips" id="cdQuickChips">
       <button type="button" class="cd-qchip" onclick="cdPickWord('爸爸')">爸爸</button>
       <button type="button" class="cd-qchip" onclick="cdPickWord('妈妈')">妈妈</button>
-      <button type="button" class="cd-qchip" onclick="cdPickWord('萌萌')">萌萌</button>
-      <button type="button" class="cd-qchip" onclick="cdPickWord('朵朵')">朵朵</button>
+      <button type="button" class="cd-qchip" onclick="cdPickWord('姐姐')">姐姐</button>
+      <button type="button" class="cd-qchip" onclick="cdPickWord('弟弟')">弟弟</button>
       <button type="button" class="cd-qchip pre" onclick="cdPickPreset('生日','yearly','lunar','birthday')">生日</button>
       <button type="button" class="cd-qchip pre" onclick="cdPickPreset('中考','once','solar','exam')">中考</button>
       <button type="button" class="cd-qchip pre" onclick="cdPickPreset('纪念日','yearly','solar','anniv')">纪念日</button>
@@ -1428,6 +1443,7 @@ let flipH = true;
 let lastBmp = null;
 
 let audioCtx = null;
+let _unlockAudioFn = null;
 let nextPlayTime = 0;
 let lastAudioRxTs = 0;
 let localStream = null;
@@ -1994,12 +2010,19 @@ async function toggleCall(opts) {
     }
 
     await ensureAudioCtx();
+    if (_unlockAudioFn) {
+      window.removeEventListener('pointerdown', _unlockAudioFn, true);
+      window.removeEventListener('click', _unlockAudioFn, true);
+      _unlockAudioFn = null;
+    }
     if (audioCtx && audioCtx.state !== 'running') {
       const _unlockAudio = () => {
         if (audioCtx && audioCtx.state !== 'running') audioCtx.resume().catch(() => {});
+        if (_unlockAudioFn === _unlockAudio) _unlockAudioFn = null;
         window.removeEventListener('pointerdown', _unlockAudio, true);
         window.removeEventListener('click', _unlockAudio, true);
       };
+      _unlockAudioFn = _unlockAudio;
       window.addEventListener('pointerdown', _unlockAudio, true);
       window.addEventListener('click', _unlockAudio, true);
       toast('已接通，轻点屏幕开启声音');
@@ -2174,6 +2197,11 @@ function stopCallLocal() {
   callSeq++;
   switchingCam = false;
   callStartTs = 0;
+  if (_unlockAudioFn) {
+    window.removeEventListener('pointerdown', _unlockAudioFn, true);
+    window.removeEventListener('click', _unlockAudioFn, true);
+    _unlockAudioFn = null;
+  }
   if (!listenOnly) {
     nextPlayTime = 0;
     lastAudioRxTs = 0;
@@ -2300,6 +2328,7 @@ window.addEventListener('pagehide', () => {
   if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
   if (msgPollTimer) { clearInterval(msgPollTimer); msgPollTimer = 0; }
   if (alPollTimer) { clearInterval(alPollTimer); alPollTimer = 0; }
+  if (msgRecallT) { clearTimeout(msgRecallT); msgRecallT = 0; }
   hiddenJpeg = null; hiddenJpegTs = 0; pendingJpeg = null;
   if (typeof stopPhoneVoiceRec === 'function') stopPhoneVoiceRec(false);
   if (typeof stopPhoneVoicePlay === 'function') stopPhoneVoicePlay(false);
@@ -2333,13 +2362,13 @@ window.addEventListener('pageshow', (ev) => {
 /* ---------------- Message board (round 109): two-way text & voice (phone <-> screen) ---------------- */
 let msgInFlight = 0, msgLoading = false, msgReqSeq = 0, msgSig = '', msgEtag = '', msgListCache = [], msgPollTimer = 0;
 // 2026-11-12: who is sending (remembered on this phone), reminders, the screen's quick replies
-let msgFamily = ['爸爸', '妈妈', '萌萌', '朵朵'], msgWhoSel = '', msgQuick = null;
+let msgFamily = [], msgWhoSel = '', msgQuick = null;
 try { msgWhoSel = localStorage.getItem('msg.who') || ''; } catch (e) {}
 function renderWho(need) {
   const box = $('msgWho');
   box.classList.toggle('need', !!need);
   box.innerHTML = '<span>我是</span>' + msgFamily.map(n => `<button type="button" class="${n === msgWhoSel ? 'on' : ''}" data-who="${msgEsc(n)}">${msgEsc(n)}</button>`).join('');
-  box.querySelectorAll('button').forEach(b => { b.onclick = () => { msgWhoSel = b.dataset.who; try { localStorage.setItem('msg.who', msgWhoSel); } catch (e) {} renderWho(false); }; });
+  box.querySelectorAll('button').forEach(b => { b.onclick = () => { if (vRecStream || vRecStarting) return toast('录音中不能切换署名'); msgWhoSel = b.dataset.who; try { localStorage.setItem('msg.who', msgWhoSel); } catch (e) {} renderWho(false); }; });
 }
 function needWho() {
   if (msgWhoSel && msgFamily.includes(msgWhoSel)) return false;
@@ -2354,10 +2383,28 @@ function toggleMsgWhen() {
 function msgRepeatPick() {
   const v = $('msgRepeat').value || '';
   if (!v) return null;
-  return v[0] === 'w' ? { repeat: 'weekly', days: [Number(v.slice(1))] } : { repeat: v };
+  if (v === 'monthly') {
+    const n = devParts(Date.now()), off = msgDayOff();
+    return Number.isFinite(off) ? { repeat: v, days: [new Date(Date.UTC(n.y, n.mo, n.d + off)).getUTCDate()] } : { repeat: v };
+  }
+  return v[0] === 'w' && v.length === 2 ? { repeat: 'weekly', days: [Number(v.slice(1))] } : { repeat: v };
+}
+function msgDayOff() {   // days from today on the device's calendar, for 今天/明天/后天 or a picked date
+  const v = $('msgDay').value;
+  if (v !== 'pick') return Number(v || 0);
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec($('msgDate').value || ''), n = devParts(Date.now());
+  return m ? Math.round((Date.UTC(+m[1], +m[2] - 1, +m[3]) - Date.UTC(n.y, n.mo, n.d)) / 86400000) : NaN;
 }
 function syncMsgRepeat() {
-  $('msgDay').style.display = msgRepeatPick() ? 'none' : '';   // a repeating one starts on the next day that fits
+  const v = $('msgRepeat').value || '', byDay = !v || v === 'monthly';   // the others start on the next day that fits
+  $('msgDay').style.display = byDay ? '' : 'none';
+  const pick = byDay && $('msgDay').value === 'pick', inp = $('msgDate');
+  if (pick) {
+    const n = devParts(Date.now()), iso = k => new Date(Date.UTC(n.y, n.mo, n.d + k)).toISOString().slice(0, 10);
+    inp.min = iso(0); inp.max = iso(365);
+    if (!inp.value || inp.value < inp.min) inp.value = iso(3);
+  }
+  inp.hidden = !pick;
 }
 // 2026-12-12 Claude: reminder times are the device's clock (its time zone comes with the messages), not
 // Beijing time and not the phone's own clock: the phone may be elsewhere, and the device may have moved.
@@ -2408,9 +2455,19 @@ function msgDue() {
   if (!Number.isFinite(hh) || !Number.isFinite(mm)) return NaN;
   const rp = msgRepeatPick();
   const n = devParts(Date.now());
-  const dayOff = rp ? 0 : Number($('msgDay').value || 0);
+  const monthly = !!rp && rp.repeat === 'monthly', dayOff = rp && !monthly ? 0 : msgDayOff();
+  if (!Number.isFinite(dayOff)) return NaN;
   let targetMs = devWallMs(n.y, n.mo, n.d + dayOff, hh, mm);
-  if (rp && targetMs < Date.now() + 60000) targetMs = devWallMs(n.y, n.mo, n.d + 1, hh, mm);
+  if (rp && targetMs < Date.now() + 60000) {
+    if (monthly) {
+      const base = new Date(Date.UTC(n.y, n.mo, n.d + dayOff));
+      const ny = base.getUTCFullYear(), nmo = base.getUTCMonth() + 1, wantD = base.getUTCDate();
+      const lastD = new Date(Date.UTC(ny, nmo + 1, 0)).getUTCDate();
+      targetMs = devWallMs(ny, nmo, Math.min(wantD, lastD), hh, mm);
+    } else {
+      targetMs = devWallMs(n.y, n.mo, n.d + 1, hh, mm);
+    }
+  }
   return Math.floor(targetMs / 1000);
 }
 const MSG_RECALL_SEC = 120;
@@ -2422,14 +2479,20 @@ function toggleMsgManage() {
   renderMsgs(msgListCache, true);
 }
 function msgRepeatLbl(m) {
-  return m.repeat === 'daily' ? '每天' : (m.repeat === 'workdays' ? '工作日' : (m.repeat === 'weekly' ? '每周' + (m.days || []).map(d => '一二三四五六日'[d - 1] || '').join('') : ''));
+  return m.repeat === 'daily' ? '每天' : (m.repeat === 'workdays' ? '工作日' : (m.repeat === 'weekly' ? '每周' + (m.days || []).map(d => '一二三四五六日'[d - 1] || '').join('') : (m.repeat === 'monthly' && m.days ? `每月${m.days[0]}号` : '')));
 }
 async function msgPostSmall(path, body) {
-  const r = await fetch(path, { method: 'POST', cache: 'no-store',
-    headers: { 'Content-Type': 'application/json', 'X-Intercom-Msg': '1' }, body: JSON.stringify(body) });
-  const j = await r.json().catch(() => null);
-  if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || '没有成功，请稍后再试');
-  return j;
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 10000);
+  try {
+    const r = await fetch(path, { method: 'POST', cache: 'no-store', signal: ctl.signal,
+      headers: { 'Content-Type': 'application/json', 'X-Intercom-Msg': '1' }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || '没有成功，请稍后再试');
+    return j;
+  } catch (err) {
+    if (ctl.signal.aborted) throw new Error('请求超时，请刷新后确认结果');
+    throw err;
+  } finally { clearTimeout(timer); }
 }
 async function recallMsg(id) {
   try { await msgPostSmall('api/message/recall', { id }); toast('已撤回'); }
@@ -2447,29 +2510,76 @@ async function deleteMsg(btn) {
   catch (e) { toast(e.message); btn.disabled = false; }
   msgEtag = ''; msgSig = ''; loadMsgs();
 }
+const familyField = $('familyEdit'), familyButton = $('familySave');
+let familyBefore = null;
+function showFamily(names) {
+  if (!Array.isArray(names) || !names.length || !names.every(n => typeof n === 'string' && n)) return;
+  if (JSON.stringify(names) !== JSON.stringify(msgFamily)) {
+    msgFamily = names.slice();
+    if (!msgFamily.includes(msgWhoSel)) {
+      msgWhoSel = '';
+      try { localStorage.removeItem('msg.who'); } catch (e) {}
+    }
+    renderWho(false);
+  }
+  if (!familyField.dataset.dirty) {
+    familyBefore = msgFamily.slice();
+    const value = names.join('\n');
+    if (value !== familyField.value) familyField.value = value;
+    familyField.disabled = familyButton.disabled = false;
+  }
+}
+familyField.oninput = () => { familyField.dataset.dirty = '1'; };
+$('familyReset').onclick = () => {
+  familyField.dataset.dirty = '';
+  showFamily(msgFamily);
+  msgEtag = ''; loadMsgs();
+};
+familyButton.onclick = async () => {
+  if (!familyBefore || familyButton.disabled) return;
+  if (vRecStream || vRecStarting) return toast('请先发送或取消录音');
+  const family = familyField.value.split('\n').map(n => n.trim()).filter(Boolean);
+  familyField.dataset.dirty = '1';
+  familyField.disabled = familyButton.disabled = $('familyReset').disabled = true;
+  try {
+    const j = await msgPostSmall('api/message/family', {family, previous:familyBefore});
+    ++msgReqSeq; msgEtag = '';
+    familyField.dataset.dirty = '';
+    showFamily(j.family);
+    $('msgFamilyBox').open = false;
+    toast('家庭成员已保存');
+  } catch (err) { toast(err.message); msgEtag = ''; loadMsgs(); }
+  finally { familyField.disabled = familyButton.disabled = $('familyReset').disabled = false; }
+};
 function fillQuick(list) {
   if (!Array.isArray(list)) return;
   msgQuick = list;
   const ta = $('quickEdit');
   if (document.activeElement !== ta && !ta.dataset.dirty) ta.value = list.join('\n');
 }
+let quickSaving = false;
 async function saveQuick() {
-  const ta = $('quickEdit');
+  if (quickSaving) return;
+  const ta = $('quickEdit'), btn = $('quickSaveBtn');
   const quick = ta.value.split('\n').map(x => x.trim()).filter(Boolean);
+  quickSaving = true;
+  if (btn) btn.disabled = true;
   try {
-    const r = await fetch('api/message/quick', { method: 'POST', cache: 'no-store',
-      headers: { 'Content-Type': 'application/json', 'X-Intercom-Msg': '1' }, body: JSON.stringify({ quick }) });
-    const j = await r.json().catch(() => null);
-    if (r.ok && j && j.ok) { ta.dataset.dirty = ''; fillQuick(j.quick); toast('屏幕快捷回复已更新'); msgEtag = ''; }
-    else toast((j && j.error) || '保存失败');
-  } catch (e) { toast('保存失败，请检查网络'); }
+    const j = await msgPostSmall('api/message/quick', { quick });
+    ta.dataset.dirty = ''; fillQuick(j.quick); toast('屏幕快捷回复已更新'); msgEtag = '';
+  } catch (e) { toast(e.message || '保存失败，请检查网络'); }
+  finally { quickSaving = false; if (btn) btn.disabled = false; }
 }
-async function cancelRemind(id) {
+async function cancelRemind(id, btn) {
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
   try {
-    const r = await fetch('api/message/cancel', { method: 'POST', cache: 'no-store',
-      headers: { 'Content-Type': 'application/json', 'X-Intercom-Msg': '1' }, body: JSON.stringify({ id }) });
-    if (r.ok) { toast('已取消这条提醒'); msgEtag = ''; msgSig = ''; loadMsgs(); } else toast('取消失败（可能已经提醒过了）');
-  } catch (e) { toast('取消失败，请检查网络'); }
+    await msgPostSmall('api/message/cancel', { id });
+    toast('已取消这条提醒'); msgEtag = ''; msgSig = ''; loadMsgs();
+  } catch (e) {
+    if (btn && btn.isConnected) btn.disabled = false;
+    toast(e.message || '取消失败（可能已经提醒过了）');
+  }
 }
 function syncMsgBtns() {
   $('msgSend').disabled = msgInFlight > 0 || !!vRecStream || vRecStarting;
@@ -2479,7 +2589,7 @@ let playingMsgId = '', msgAudioEl = null, msgBlobUrl = '', voicePlaySeq = 0, voi
 function stopPhoneVoicePlay(rerender = false) {
   ++voicePlaySeq;
   if (voicePlayAc) { try { voicePlayAc.abort(); } catch (e) {} voicePlayAc = null; }
-  if (msgAudioEl) { try { msgAudioEl.onended = msgAudioEl.onerror = null; msgAudioEl.pause(); } catch (e) {} msgAudioEl = null; }
+  if (msgAudioEl) { try { msgAudioEl.onended = msgAudioEl.onerror = null; msgAudioEl.pause(); msgAudioEl.removeAttribute('src'); msgAudioEl.load(); } catch (e) {} msgAudioEl = null; }
   if (msgBlobUrl) { try { URL.revokeObjectURL(msgBlobUrl); } catch (e) {} msgBlobUrl = ''; }
   const had = !!playingMsgId;
   playingMsgId = '';
@@ -2510,11 +2620,15 @@ function msgTime(ts) {
   return sameDay ? '今天 ' + hm : (d.mo + 1) + '/' + d.d + ' ' + hm;
 }
 function msgEsc(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+// 先是最近 6 条留言，再是还没到点的提醒（按时间）：提醒多了也不会把屏幕发来的话挤掉
+function msgShown() {
+  const isPend = m => m.due && !m.fired, said = msgListCache.filter(m => !isPend(m)), pend = msgListCache.filter(isPend).sort((a, b) => a.due - b.due);
+  return msgManage ? said.concat(pend) : said.slice(0, 6).concat(pend.slice(0, 6));
+}
 function maybeAckVisibleReplies() {
   const _emAck = document.documentElement.dataset.embed || '';
   if (!document.hidden && (!_emAck || _emAck === 'msg') && $('msgBox').offsetParent !== null && window.innerWidth > 0) {
-    const shown = msgManage ? msgListCache : msgListCache.slice(0, 6);
-    shown.forEach(m => {
+    msgShown().forEach(m => {
       if (m.source === 'screen' && m.kind !== 'voice' && !m.read_at) ackPhoneMsg(m.id);
     });
   }
@@ -2537,7 +2651,7 @@ function renderMsgs(list, force = false) {
     return;
   }
   msgSig = sig;
-  const shown = msgManage ? msgListCache : msgListCache.slice(0, 6);
+  const shown = msgShown(), pendMore = msgManage ? 0 : msgListCache.filter(m => m.due && !m.fired).length - 6;
   $('msgList').innerHTML = shown.map(m => {
     const fromScr = m.source === 'screen';
     const isVoice = m.kind === 'voice';
@@ -2545,7 +2659,7 @@ function renderMsgs(list, force = false) {
     const isPl = playingMsgId === m.id;
     const isRem = !!m.due, pending = isRem && !m.fired;
     const whoTxt = m.who || (fromScr ? '家里' : '');
-    const whoHtml = isRem ? `<span class="who"><svg class="i"><use href="#i-alarm"/></svg>${m.who ? '提醒' + msgEsc(m.who) : '提醒'}</span>` : (whoTxt ? `<span class="who">${msgEsc(whoTxt)}${fromScr ? '' : ''}</span>` : '');
+    const whoHtml = isRem ? `<span class="who"><svg class="i"><use href="#i-alarm"/></svg>${m.who ? '提醒' + msgEsc(m.who) : '提醒'}</span>` : (whoTxt ? `<span class="who">${msgEsc(whoTxt)}</span>` : '');
     const trHtml = isVoice && m.transcript ? `<span class="tr">“${msgEsc(m.transcript)}”</span>` : (isVoice && m.no_speech ? '<span class="tr dim">（没听清）</span>' : '');
     const bodyHtml = isVoice
       ? whoHtml + `<button type="button" class="v-pill${isPl ? ' playing' : ''}" data-vid="${msgEsc(m.id)}" data-unr="${fromScr && !m.read_at ? '1' : '0'}">${isPl ? '■ 正在播放' : '▶ 点击收听'} · ${sec}″</button>` + trHtml
@@ -2556,12 +2670,12 @@ function renderMsgs(list, force = false) {
     const stLbl = msgManage ? `<button type="button" class="rdel" data-did="${msgEsc(m.id)}">删除</button>`
       : (pending ? `<button type="button" class="rcancel" data-rid="${msgEsc(m.id)}">${rpl ? '不再提醒' : '取消'}</button>` : (m.read_at ? ('已读 · ' + msgTime(m.read_at).replace('今天 ', '')) : (fromScr ? '新回复' : (isRem ? '在屏幕上' : '未读'))))
       + (!msgManage && canRecall ? `<button type="button" class="rrecall" data-xid="${msgEsc(m.id)}">撤回</button>` : '');
-    return `<div class="msg-item${m.read_at ? ' read' : ''}${fromScr ? ' from-screen' : ''}${isRem ? ' remind' : ''}"><div class="mt">${bodyHtml}<span class="mtime">${timeLbl}</span></div><div class="ms">${stLbl}</div></div>`;
-  }).join('');
+    return `<div class="msg-item${m.read_at ? ' read' : ''}${fromScr ? ' from-screen' : ''}${isRem ? ' remind' : ''}"><div class="mt">${bodyHtml}<span class="mtime">${msgEsc(timeLbl)}</span></div><div class="ms">${stLbl}</div></div>`;
+  }).join('') + (pendMore > 0 ? `<div class="al-med">还有 ${pendMore} 条更晚的提醒，点「管理」看全部</div>` : '');
   $('msgList').querySelectorAll('.v-pill').forEach(b => {
     b.onclick = () => playPhoneVoice(b.dataset.vid, b.dataset.unr === '1');
   });
-  $('msgList').querySelectorAll('.rcancel').forEach(b => { b.onclick = () => cancelRemind(b.dataset.rid); });
+  $('msgList').querySelectorAll('.rcancel').forEach(b => { b.onclick = () => cancelRemind(b.dataset.rid, b); });
   $('msgList').querySelectorAll('.rrecall').forEach(b => { b.onclick = () => { b.disabled = true; recallMsg(b.dataset.xid); }; });
   clearTimeout(msgRecallT); msgRecallT = 0;   // 「撤回」 disappears when its 2 minutes are up
   const recallLeft = shown.filter(m => m.source !== 'screen' && !m.due).map(m => (Number(m.at) || 0) + MSG_RECALL_SEC - Date.now() / 1000).filter(x => x > 0);
@@ -2614,7 +2728,7 @@ async function playPhoneVoice(id, markRead) {
   }
 }
 
-let vRecStream = null, vRecStarting = false, vRecSeq = 0, vRecCtx = null, vRecSrc = null, vRecProc = null, vRecChunks = [], vRecSamples = 0, vRecTimer = 0, vRecStart = 0;
+let vRecWho = '', vRecStream = null, vRecStarting = false, vRecSeq = 0, vRecCtx = null, vRecSrc = null, vRecProc = null, vRecChunks = [], vRecSamples = 0, vRecTimer = 0, vRecStart = 0;
 function buildWav16k(chunks, totalSamples) {
   const dataLen = totalSamples * 2;
   const buf = new ArrayBuffer(44 + dataLen);
@@ -2638,6 +2752,7 @@ async function togglePhoneVoiceRec() {
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast('当前浏览器不支持麦克风录音'); return; }
   stopPhoneVoicePlay(true);
+  vRecWho = msgWhoSel;
   const mySeq = ++vRecSeq;
   vRecStarting = true;
   syncMsgBtns();
@@ -2701,11 +2816,14 @@ async function togglePhoneVoiceRec() {
       }
       vPhase -= inp.length;
       if (!out.length) return;
-      const pcm = new Int16Array(out);
-      const n = pcm.length;
-      vRecChunks.push(pcm);
-      vRecSamples += n;
-      if (vRecSamples >= 16000 * 60) {
+      const maxSamples = 16000 * 60;
+      const take = Math.min(out.length, Math.max(0, maxSamples - vRecSamples));
+      if (take > 0) {
+        const pcm = new Int16Array(take === out.length ? out : out.slice(0, take));
+        vRecChunks.push(pcm);
+        vRecSamples += take;
+      }
+      if (vRecSamples >= maxSamples) {
         if (vRecProc) vRecProc.onaudioprocess = null;
         setTimeout(() => { if (vRecStream) stopPhoneVoiceRec(true); }, 0);
       }
@@ -2741,7 +2859,8 @@ async function stopPhoneVoiceRec(commit) {
   if (vRecStream) { try { vRecStream.getTracks().forEach(t => t.stop()); } catch (e) {} vRecStream = null; }
   if (vRecCtx) { try { vRecCtx.close(); } catch (e) {} vRecCtx = null; }
   syncMsgBtns();
-  const chunks = vRecChunks, total = vRecSamples;
+  const chunks = vRecChunks, total = vRecSamples, who = vRecWho;
+  vRecWho = '';
   vRecChunks = []; vRecSamples = 0;
   if (!commit) return;
   if (total < 16000) { toast('说话时间太短啦（至少 1 秒）'); return; }
@@ -2749,7 +2868,7 @@ async function stopPhoneVoiceRec(commit) {
   const ctl = new AbortController(), tid = setTimeout(() => ctl.abort(), 30000);
   try {
     const wavBlob = buildWav16k(chunks, total);
-    const r = await fetch('api/message/voice?who=' + encodeURIComponent(msgWhoSel || ''), {
+    const r = await fetch('api/message/voice?who=' + encodeURIComponent(who), {
       method: 'POST', cache: 'no-store', signal: ctl.signal,
       headers: { 'Content-Type': 'audio/wav', 'X-Intercom-Msg': '1' }, body: wavBlob
     });
@@ -2758,11 +2877,25 @@ async function stopPhoneVoiceRec(commit) {
       toast('语音留言已发到家里的屏幕');
       ++msgReqSeq; msgEtag = '';
       if (j.message && j.message.id) {
-        renderMsgs([j.message, ...msgListCache.filter(x => x.id !== j.message.id)].slice(0, 20), true);
+        renderMsgs([j.message, ...msgListCache.filter(x => x.id !== j.message.id)].slice(0, 40), true);
       } else { msgSig = ''; loadMsgs(); }
-    } else toast((j && j.error) || '语音发送失败，请稍后重试');
+    } else {
+      if (r.status === 409) memberChanged(who);
+      toast((j && j.error) || '语音发送失败，请稍后重试');
+    }
   } catch (e) { toast('语音发送失败，请检查网络'); }
   finally { clearTimeout(tid); msgInFlight = Math.max(0, msgInFlight - 1); syncMsgBtns(); }
+}
+let msgReloadWanted = false;
+function memberChanged(who) {
+  if (who === msgWhoSel) {
+    msgWhoSel = '';
+    try { localStorage.removeItem('msg.who'); } catch (e) {}
+    renderWho(true);
+  }
+  ++msgReqSeq; msgEtag = '';
+  if (msgLoading) msgReloadWanted = true;
+  else loadMsgs();
 }
 async function loadMsgs() {
   if (document.hidden || _embedHidden() || msgLoading) return;
@@ -2784,12 +2917,13 @@ async function loadMsgs() {
       devTz = { name: typeof j.tz.name === 'string' ? j.tz.name : '', offset: j.tz.offset };
       syncMsgTzHint();
     }
-    if (j && Array.isArray(j.family) && j.family.length) { const fam = j.family.filter(x => typeof x === 'string'); if (fam.join() !== msgFamily.join()) { msgFamily = fam; renderWho(false); } }
+    if (j) showFamily(j.family);
     if (j) fillQuick(j.quick);
     if (j && Array.isArray(j.messages)) renderMsgs(j.messages);
   } catch (e) { if (seq === msgReqSeq) msgLoadFailed(); } finally {
     clearTimeout(tid);
     msgLoading = false;
+    if (msgReloadWanted) { msgReloadWanted = false; loadMsgs(); }
   }
 }
 // 2026-11-18 Claude: when nothing could be loaded, say so (an empty board looked like there were no messages)
@@ -2809,7 +2943,7 @@ async function sendMsg() {
   if (due !== null) payload.due = due;
   const rp = due !== null ? msgRepeatPick() : null;
   if (rp) Object.assign(payload, rp);
-  if (due !== null) { payload.clock = ($('msgClock').value || '').slice(0, 5); payload.day = rp ? 0 : Number($('msgDay').value || 0); }
+  if (due !== null) { payload.clock = ($('msgClock').value || '').slice(0, 5); payload.day = rp && rp.repeat !== 'monthly' ? 0 : msgDayOff(); }
   msgInFlight++; syncMsgBtns();
   const ctl = new AbortController(), tid = setTimeout(() => ctl.abort(), 10000);
   try {
@@ -2817,17 +2951,20 @@ async function sendMsg() {
       headers: { 'Content-Type': 'application/json', 'X-Intercom-Msg': '1' }, body: JSON.stringify(payload) });
     const j = await r.json().catch(() => null);
     if (r.ok && j && j.ok) {
-      inp.value = ''; inp.blur(); toast(due !== null ? (rp ? `${msgRepeatLbl(rp)} ${$('msgClock').value} 的提醒已设好` : '定时提醒已设好') : '已发送到家里的屏幕');
+      inp.value = ''; inp.blur(); toast(j.message && j.message.existing ? '这个提醒本来就有，没有重复添加' : due !== null ? (rp ? `${msgRepeatLbl(rp)} ${$('msgClock').value} 的提醒已设好` : '定时提醒已设好') : '已发送到家里的屏幕');
       if (due !== null) toggleMsgWhen();
       ++msgReqSeq;
       msgEtag = '';
       if (j.message && j.message.id && typeof j.message.text === 'string' && typeof j.message.at === 'number') {
-        renderMsgs([j.message, ...msgListCache.filter(x => x.id !== j.message.id)].slice(0, 20));
+        renderMsgs([j.message, ...msgListCache.filter(x => x.id !== j.message.id)].slice(0, 40));
       } else {
         msgSig = ''; loadMsgs();
       }
     }
-    else toast((j && j.error) || '发送失败，请稍后再试');
+    else {
+      if (r.status === 409) memberChanged(payload.who);
+      toast((j && j.error) || '发送失败，请稍后再试');
+    }
   } catch (e) { toast(e && e.name === 'AbortError' ? '发送超时，请检查网络' : '发送失败，请检查网络'); }
   finally { clearTimeout(tid); msgInFlight = Math.max(0, msgInFlight - 1); syncMsgBtns(); }
 }
@@ -2839,6 +2976,7 @@ function syncMsgPollTimer() {
 renderWho(false);
 $('quickEdit').addEventListener('input', () => { $('quickEdit').dataset.dirty = '1'; });
 /* ---- 2026-11-25: 闹钟与提醒管理（与留言板同在 闹钟留言 页，闹钟在前） ---- */
+let alEditId = '', alEditRep = '';
 let alData = null, alEtag = '', alSeq = 0, alBusy = false, alDelId = '', alDelT = 0, alPollTimer = 0;
 function toggleAlarmForm(forceOpen) {
   const f = $('alarmForm'), btn = $('alarmAddBtn');
@@ -2847,6 +2985,28 @@ function toggleAlarmForm(forceOpen) {
   f.classList.toggle('open', open);
   btn.classList.toggle('open', open);
   btn.textContent = open ? '收起' : '＋ 新建';
+  if (!open && alEditId) {   // 改完或取消：表单回到新建的样子
+    alEditId = '';
+    $('alarmRepeatSel').querySelector('option[value="keep"]')?.remove();
+    $('alarmRepeatSel').value = ''; $('alarmLabelInp').value = ''; $('alarmSaveBtn').textContent = '保存闹钟';
+    renderAlarms();
+  }
+}
+function editPhoneAlarm(id) {
+  const it = ((alData && alData.items) || []).find(x => String(x.id) === id), sel = $('alarmRepeatSel');
+  if (!it || !it.time) return;
+  sel.querySelector('option[value="keep"]')?.remove();
+  const r = it.rule, days = (r && r.days) || [];
+  let v = !r ? '' : r.type === 'weekly' && days.length === 1 ? 'w' + days[0] : r.type === 'weekly' && String(days) === '6,7' ? 'weekends' : r.type;
+  if (![...sel.options].some(o => o.value === v)) {   // 每周一三五、每月几号：表单里没有，照旧保留
+    const o = new Option(`不变：${it.repeat || '现在的重复'}`, 'keep');
+    sel.insertBefore(o, sel.firstChild); v = 'keep';
+  }
+  alEditId = id; alEditRep = v; alDelId = '';
+  $('alarmClockInp').value = it.time; sel.value = v; $('alarmLabelInp').value = it.label || '';
+  $('alarmSaveBtn').textContent = '保存修改';
+  toggleAlarmForm(true); renderAlarms();
+  try { $('alarmBox').scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (e) {}
 }
 function pickAlarmPreset(tm, lbl) {
   if ($('alarmClockInp')) $('alarmClockInp').value = tm;
@@ -2891,9 +3051,12 @@ function renderAlarms() {
     }
     if (alData.tone && tones[alData.tone] && toneSel.value !== alData.tone) toneSel.value = alData.tone;
   }
-  const items = Array.isArray(alData.items) ? alData.items : [];
+  // 吃药提醒的铃由大屏上的「吃药提醒」管（在这里删掉，它一会儿又会补上），收成一行
+  const every = Array.isArray(alData.items) ? alData.items : [];
+  const items = every.filter(it => !isMedAl(it)), med = every.filter(isMedAl).sort((x, y) => x.at - y.at);
+  const medHtml = med.length ? `<div class="al-med">吃药提醒 ${med.length} 个铃，最近 ${escHtml(med[0].when || msgTime(med[0].at))}。在大屏的「吃药提醒」里改</div>` : '';
   if (!items.length) {
-    box.innerHTML = '';
+    box.innerHTML = medHtml;
     emp.textContent = '还没有设置闹钟。点右上角「＋ 新建」设置，大屏到点自动响铃。';
     emp.style.display = 'block';
     if (hint) hint.textContent = '到点响铃唤醒屏幕';
@@ -2910,9 +3073,10 @@ function renderAlarms() {
     const rTxt = rptLbl[it.repeat] || it.repeat || '';
     const inStr = it.in ? (String(it.in).endsWith('后') ? '约 ' + it.in : '约 ' + it.in + ' 后') : '';
     const subParts = [it.label || kTxt, inStr, it.snoozed ? '贪睡中' : ''].filter(Boolean);
-    return `<div class="al-item"><div class="al-item-l"><div class="al-item-t"><span class="al-time">${escHtml(tmStr)}</span><span class="al-tag">${escHtml(rTxt || kTxt)}</span></div><div class="al-item-sub">${escHtml(subParts.join(' · ') || '闹钟提醒')}</div></div><button type="button" class="cd-ibtn del${sure ? ' sure' : ''}" onclick="deletePhoneAlarm(${jsAttr(idStr)})">${sure ? '确定删除' : '删除'}</button></div>`;
-  }).join('');
+    return `<div class="al-item${alEditId === idStr ? ' on' : ''}"><div class="al-item-l"><div class="al-item-t"><span class="al-time">${escHtml(tmStr)}</span><span class="al-tag">${escHtml(rTxt || kTxt)}</span></div><div class="al-item-sub">${escHtml(subParts.join(' · ') || '闹钟提醒')}</div></div>${it.kind !== 'timer' && it.time ? `<button type="button" class="cd-ibtn" onclick="editPhoneAlarm(${jsAttr(idStr)})">编辑</button>` : ''}<button type="button" class="cd-ibtn del${sure ? ' sure' : ''}" onclick="deletePhoneAlarm(${jsAttr(idStr)})">${sure ? '确定删除' : '删除'}</button></div>`;
+  }).join('') + medHtml;
 }
+const isMedAl = it => String((it && it.label) || '').startsWith('吃药提醒 · ');
 function alarmLoadFailed() {
   if (alData) return;
   if ($('alarmEmpty')) {
@@ -2975,6 +3139,10 @@ async function savePhoneAlarm() {
   } else if (rVal) {
     payload.repeat = rVal;
   }
+  if (alEditId) {   // 只交改动：重复没动就不带，单次的日期也就不变
+    payload.action = 'update'; payload.id = Number(alEditId); delete payload.kind;
+    if (rVal === alEditRep) { delete payload.repeat; delete payload.weekdays; } else if (!rVal) payload.repeat = '';
+  }
   alBusy = true;
   const ctl = new AbortController(), tid = setTimeout(() => ctl.abort(), 10000);
   try {
@@ -2985,7 +3153,7 @@ async function savePhoneAlarm() {
     });
     const j = await r.json().catch(() => null);
     if (r.ok && j && j.ok) {
-      toast('闹钟已同步到大屏');
+      toast(alEditId ? '改好了' : j.item && j.item.existing ? '本来就有这个闹钟，没有重复添加' : '闹钟已同步到大屏');
       if ($('alarmLabelInp')) $('alarmLabelInp').value = '';
       toggleAlarmForm(false);
       alEtag = '';
@@ -3004,6 +3172,7 @@ async function deletePhoneAlarm(id) {
   }
   alDelId = '';
   clearTimeout(alDelT);
+  if (alEditId === id) toggleAlarmForm(false);
   await alarmAct('delete', { id: Number(id) });
 }
 function syncAlarmPollTimer() {
@@ -3015,7 +3184,6 @@ if (_msgVisibleInEmbed()) { loadMsgs(); syncMsgPollTimer(); loadAlarms(); syncAl
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && _msgVisibleInEmbed()) {
     if (msgPollTimer) { clearInterval(msgPollTimer); msgPollTimer = 0; }
-  if (alPollTimer) { clearInterval(alPollTimer); alPollTimer = 0; }
     if (alPollTimer) { clearInterval(alPollTimer); alPollTimer = 0; }
     loadMsgs(); loadAlarms();
   }
@@ -3025,7 +3193,7 @@ document.addEventListener('visibilitychange', () => {
 const PH_LM = ['','正月','二月','三月','四月','五月','六月','七月','八月','九月','十月','冬月','腊月'];
 const PH_LD = ['','初一','初二','初三','初四','初五','初六','初七','初八','初九','初十','十一','十二','十三','十四','十五','十六','十七','十八','十九','二十','廿一','廿二','廿三','廿四','廿五','廿六','廿七','廿八','廿九','三十'];
 let phCds = [], phCdEtag = '', phCdMode = 'once', phCdCal = 'solar', phCdEditId = '', phCdBusy = false, phCdDelId = '', phCdDelT = 0;
-let phCdOpenId = '', phCdFam = ['爸爸', '妈妈', '萌萌', '朵朵'], phCdAll = false;
+let phCdOpenId = '', phCdFam = ['爸爸', '妈妈', '姐姐', '弟弟'], phCdAll = false;
 function togglePhoneCdAll() { phCdAll = !phCdAll; phCdOpenId = ''; phCdDelId = ''; renderPhoneCds(); }
 // 2027-06-20 -> 「2027年6月20日 周日」; this year's dates leave the year out (the same wording as the screen at home)
 function phCdDate(iso, long, noYear) {
@@ -3343,7 +3511,7 @@ async function savePhoneCd() {
     });
     const j = await r.json().catch(() => null);
     if (r.ok && j && j.ok) {
-      toast(phCdEditId ? '倒数日已更新' : '已同步到家里的屏幕');
+      toast(phCdEditId ? '倒数日已更新' : (j.item && j.item.existing ? '这一条本来就有，没有重复添加' : '已同步到家里的屏幕'));
       toggleCdForm(false);
       phCdEtag = '';
       await loadCds(true);
@@ -3409,6 +3577,7 @@ window.tsEmbedSetActive = (active) => {
     if (typeof stopPhoneVoiceRec === 'function' && (vRecStream || vRecStarting)) stopPhoneVoiceRec(false);
     if (typeof stopPhoneVoicePlay === 'function') stopPhoneVoicePlay(false);
     if (wsReconnectTimer && !inCall && !listenOnly) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+    if (msgRecallT) { clearTimeout(msgRecallT); msgRecallT = 0; }
     syncVideoRx();
     syncCdPollTimer();
     syncMsgPollTimer();
@@ -3726,6 +3895,7 @@ class IntercomServer:
             eff_hold = bool(hold or (preserve_hold and data.get("hold") is True))
             data["seq"] = time.time_ns()
             data["hold"] = eff_hold
+            data["why"] = "call"
             idle_val = data.get("idle")
             if not eff_hold and type(idle_val) is int and idle_val > 0:
                 data["after"] = idle_val
@@ -5003,6 +5173,10 @@ class IntercomServer:
                     await asyncio.sleep(5.0)
                     if ws.closed:
                         break
+                    if not _plugin_enabled("intercom"):
+                        with contextlib.suppress(Exception):
+                            await ws.close(code=1008, message=b"Intercom plugin disabled")
+                        break
                     now_g = time.monotonic()
                     if not is_priv_ws and (now_g - last_wan_chk) >= 8.0:
                         last_wan_chk = now_g
@@ -5468,10 +5642,13 @@ def _pub_msg(m):
     if isinstance(m.get("due"), (int, float)) and not isinstance(m.get("due"), bool) and math.isfinite(m["due"]) and m["due"]:
         d["due"] = m["due"]
         d["fired"] = bool(m.get("fired"))
-        if m.get("repeat") in ("daily", "workdays", "weekly"):
+        if m.get("repeat") in ("daily", "workdays", "weekly", "monthly"):
             d["repeat"] = m["repeat"]
             if isinstance(m.get("days"), list):
-                d["days"] = [x for x in m["days"] if type(x) is int and 1 <= x <= 7][:7]
+                top = 31 if m["repeat"] == "monthly" else 7
+                d["days"] = [x for x in m["days"] if type(x) is int and 1 <= x <= top][:7]
+        if m.get("existing") is True:
+            d["existing"] = True
     if m.get("no_speech") is True:
         d["no_speech"] = True
     return d
@@ -5479,6 +5656,8 @@ def _pub_msg(m):
 
 async def handle_messages(request):
     global _MSG_RELAY_EPOCH
+    if not _plugin_enabled("messages"):
+        return _plugin_disabled_resp(request, "家庭留言板")
     hdr_l = {k.lower(): v for k, v in request.headers.items()}
     if hdr_l.get("x-intercom-msg") != "1" or not _msg_origin_ok(hdr_l, request.remote, allow_wan_dir=_req_allow_wan_dir(request)):
         raise web.HTTPForbidden()
@@ -5498,8 +5677,10 @@ async def handle_messages(request):
         if not isinstance(data, dict) or not isinstance(data.get("text"), str):
             raise web.HTTPBadRequest()
         body = {"text": data["text"][:400]}
-        if isinstance(data.get("who"), str) and 0 < len(data["who"]) <= 8:   # 2026-11-12: 署名, reminders
-            body["who"] = data["who"]
+        if isinstance(data.get("who"), str):
+            who_s = data["who"].strip()
+            if 0 < len(who_s) <= 8:   # 2026-11-12: 署名, reminders
+                body["who"] = who_s
         if data.get("due") is not None:
             if isinstance(data["due"], bool) or not isinstance(data["due"], (int, float)) or not math.isfinite(data["due"]):
                 raise web.HTTPBadRequest()
@@ -5511,7 +5692,9 @@ async def handle_messages(request):
             # 2026-12-12: the picked day and clock time; the home service works the time out on the device's clock
             if isinstance(data.get("clock"), str) and re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", data["clock"]):
                 body["clock"] = data["clock"]
-                body["day"] = data["day"] if (type(data.get("day")) is int and 0 <= data["day"] <= 7) else 0
+                if data.get("day") is not None and not (type(data["day"]) is int and 0 <= data["day"] <= 366):
+                    raise web.HTTPBadRequest()
+                body["day"] = data.get("day") or 0
     sess = _app_item(request, STUDY_SESSION_KEY, "study_session")
     if sess is None:
         raise web.HTTPServiceUnavailable()
@@ -5577,7 +5760,7 @@ async def handle_messages(request):
                 out = {"ok": bool(payload.get("ok")), "error": payload.get("error")}
                 if isinstance(m, dict):
                     out["message"] = _pub_msg(m)
-            resp = web.json_response(out, status=r_status if r_status in (200, 400, 413, 429, 503) else 502)
+            resp = web.json_response(out, status=r_status if r_status in (200, 400, 409, 413, 429, 503) else 502)
             resp.headers["Cache-Control"] = "no-store"
             return resp
     except (aiohttp.ClientError, asyncio.TimeoutError):
@@ -5586,6 +5769,8 @@ async def handle_messages(request):
 
 async def handle_message_voice(request):
     global _MSG_RELAY_EPOCH
+    if not _plugin_enabled("messages"):
+        return _plugin_disabled_resp(request, "家庭留言板")
     hdr_l = {k.lower(): v for k, v in request.headers.items()}
     if hdr_l.get("x-intercom-msg") != "1" or not _msg_origin_ok(hdr_l, request.remote, allow_wan_dir=_req_allow_wan_dir(request)):
         raise web.HTTPForbidden()
@@ -5602,7 +5787,7 @@ async def handle_message_voice(request):
     _MSG_RELAY_EPOCH += 1
     _MSG_RELAY_CACHE.update(up_etag="", etag="", body=b"")
     try:
-        who = request.query.get("who") or ""
+        who = (request.query.get("who") or "").strip()
         async with sess.post(
             f"{HOME_API}/api/home/messages/voice",
             params={"who": who} if 0 < len(who) <= 8 else None,
@@ -5619,13 +5804,15 @@ async def handle_message_voice(request):
                    "error": payload.get("error") if isinstance(payload, dict) else None}
             if isinstance(m, dict):
                 out["message"] = _pub_msg(m)
-            return web.json_response(out, status=r.status if r.status in (200, 400, 413, 429, 503) else 502,
+            return web.json_response(out, status=r.status if r.status in (200, 400, 409, 413, 429, 503) else 502,
                                      headers={"Cache-Control": "no-store"})
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         return web.json_response({"ok": False, "error": "家里的屏幕暂时连不上"}, status=502)
 
 
 async def handle_message_audio(request):
+    if not _plugin_enabled("messages"):
+        return _plugin_disabled_resp(request, "家庭留言板")
     hdr_l = {k.lower(): v for k, v in request.headers.items()}
     if hdr_l.get("x-intercom-msg") != "1" or not _msg_origin_ok(hdr_l, request.remote, allow_wan_dir=_req_allow_wan_dir(request)):
         raise web.HTTPForbidden()
@@ -5660,6 +5847,8 @@ async def handle_message_audio(request):
 
 async def handle_message_ack(request):
     global _MSG_RELAY_EPOCH
+    if not _plugin_enabled("messages"):
+        return _plugin_disabled_resp(request, "家庭留言板")
     hdr_l = {k.lower(): v for k, v in request.headers.items()}
     if hdr_l.get("x-intercom-msg") != "1" or not _msg_origin_ok(hdr_l, request.remote, allow_wan_dir=_req_allow_wan_dir(request)):
         raise web.HTTPForbidden()
@@ -5691,6 +5880,8 @@ async def handle_message_ack(request):
 async def _relay_small_post(request, home_path, limit=4096):
     """2026-11-12: quick replies and reminder cancel, same checks as the other message routes."""
     global _MSG_RELAY_EPOCH
+    if not _plugin_enabled("messages"):
+        return _plugin_disabled_resp(request, "家庭留言板")
     hdr_l = {k.lower(): v for k, v in request.headers.items()}
     if hdr_l.get("x-intercom-msg") != "1" or not _msg_origin_ok(hdr_l, request.remote, allow_wan_dir=_req_allow_wan_dir(request)):
         raise web.HTTPForbidden()
@@ -5721,6 +5912,10 @@ async def _relay_small_post(request, home_path, limit=4096):
                                      status=r.status if r.status in (200, 400, 404, 409, 413, 429, 503) else 502, headers={"Cache-Control": "no-store"})
     except (aiohttp.ClientError, asyncio.TimeoutError):
         return web.json_response({"ok": False, "error": "家里的屏幕暂时连不上"}, status=502)
+
+
+async def handle_message_family(request):
+    return await _relay_small_post(request, "/api/home/messages/family")
 
 
 async def handle_message_quick(request):
@@ -5792,6 +5987,10 @@ async def handle_alarms_post(request):
             for k in ("kind", "label", "say", "repeat", "weekdays", "month_day", "time", "date", "days_from_today", "hours", "minutes", "seconds")
             if k in data and data[k] is not None
         }
+    elif act == "update":
+        up_path = "/api/alarms/update"
+        up_body = {k: data[k] for k in ("id", "label", "repeat", "weekdays", "month_day", "time", "date", "days_from_today")
+                   if k in data and data[k] is not None}
     elif act == "delete":
         up_path = "/api/alarms/delete"
         up_body = {"id": data.get("id")}
@@ -6899,6 +7098,7 @@ async def main():
     app.router.add_post("/api/message/voice", handle_message_voice)
     app.router.add_get("/api/message/audio", handle_message_audio)
     app.router.add_post("/api/message/ack", handle_message_ack)
+    app.router.add_post("/api/message/family", handle_message_family)
     app.router.add_post("/api/message/quick", handle_message_quick)
     app.router.add_post("/api/message/cancel", handle_message_cancel)
     app.router.add_post("/api/message/recall", handle_message_recall)

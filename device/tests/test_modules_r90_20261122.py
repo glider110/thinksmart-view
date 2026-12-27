@@ -145,10 +145,10 @@ class TestR90Streamlining(unittest.TestCase):
             links = mon.probe_local_links(cgroup_dir=cg, proc_dir=pr, run_dir=rn)
             self.assertEqual([x['id'] for x in links], ['tun_jp'])
 
-    def test_05_study_merged_into_focus_and_messages_hidden_from_dock(self):
+    def test_05_study_merged_into_focus_and_messages_visible_in_dock(self):
         apps_j = json.loads(_p('/usr/local/share/thinksmart-home/apps.json').read_text('utf-8'))
         apps = apps_j['apps']
-        self.assertEqual(len(apps), 11)   # 包含工具箱与 Muse 入口
+        self.assertEqual(len(apps), 13)   # 含相框、工具箱、Muse 和行情
         by_id = {a['id']: a for a in apps}
         self.assertEqual(by_id['tools']['title'], '工具箱')
         self.assertEqual(by_id['focus']['title'], '专注睡眠')
@@ -156,10 +156,12 @@ class TestR90Streamlining(unittest.TestCase):
         self.assertFalse(by_id['messages'].get('hidden', False))
         self.assertEqual(by_id['messages']['title'], '闹钟留言')
         ids = [a['id'] for a in apps]
-        self.assertEqual(ids.index('tutor'), ids.index('server') + 1)
+        self.assertEqual([i for i in ids if i in ('server', 'market', 'tutor')], ['server', 'market', 'tutor'])
 
         home_h = _p('/usr/local/share/thinksmart-home/index.html').read_text('utf-8')
-        self.assertIn('if (!a.hidden)', home_h)
+        self.assertEqual(by_id['photos']['icon'], 'photos')
+        self.assertIn('if (a.hidden) return;', home_h)
+        self.assertIn('if (userHidden.has(a.id))', home_h)
         self.assertIn('dock-5x2', home_h)
         self.assertIn('id="tpStudyLiveBar"', home_h)
         self.assertIn('id="tpStudyLiveBtn"', home_h)

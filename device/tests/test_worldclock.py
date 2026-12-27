@@ -15,8 +15,8 @@ REPO_DEVICE = pathlib.Path(__file__).resolve().parent.parent
 
 
 def _asset(live: str, repo_rel: str) -> pathlib.Path:
-    p = pathlib.Path(live)
-    return p if p.exists() else (REPO_DEVICE / repo_rel)
+    # GitHub 的测试机有一个不让进的 /home/ubuntu：Path.exists() 会直接报错，os.path.exists() 只回 False。
+    return pathlib.Path(live) if os.path.exists(live) else (REPO_DEVICE / repo_rel)
 
 
 HOME_HTML = pathlib.Path(os.environ.get('HOME_HTML', str(_asset('/usr/local/share/thinksmart-home/index.html', 'home/web/index.html'))))
@@ -121,8 +121,10 @@ class WorldClockStaticAndPluginTests(unittest.TestCase):
             ft = _load_mod('ts_fast_time_wc_test', FAST_TIME_PY)
             from datetime import datetime
             sample_now = datetime.now().astimezone()
-            for phrase in ('打开世界时钟', '查一下东京时间', '纽约现在几点', '打开全球时钟', '查时差'):
+            for phrase in ('打开世界时钟', '打开全球时钟', '查时差'):
                 self.assertIsNone(ft.classify(phrase, now=sample_now), phrase)
+            for phrase in ('查一下东京时间', '纽约现在几点'):   # r108: answered on the device, and never with the local time
+                self.assertTrue(str(ft.classify(phrase, now=sample_now)).startswith('world_time:'), phrase)
 
     def test_03_js_worldclock_logic(self):
         node_bin = shutil.which('node')
@@ -138,7 +140,8 @@ const i1 = src.indexOf('\n  async function ensureWorldClock(');
 assert(i0 > 0 && i1 > i0, 'worldclock helpers slice not found');
 const code = 'const WC_MAP = new Map();\n' + src.slice(i0, i1) + '\nmodule.exports = { wcCompute, wcIsDst, wcFmtHours, wcParts };';
 const m = { exports: {} };
-new Function('module', 'exports', code)(m, m.exports);
+const stTool = {wcServerLocalTz: 'America/New_York'};
+new Function('module', 'exports', 'stTool', code)(m, m.exports, stTool);
 const { wcCompute, wcIsDst, wcFmtHours, wcParts } = m.exports;
 
 assert.strictEqual(wcFmtHours(45), '45 分钟');
@@ -155,6 +158,11 @@ const pNy = wcParts(summerNy, 'America/New_York');
 const rP2 = wcCompute(summerNy, 'America/New_York', false, pNy.dayNum - 2, -240, true);
 assert(rP2.dateStr.startsWith('后天 · '), rP2.dateStr);
 assert.strictEqual(rP2.dst, true);
+assert.strictEqual(rP2.diffStr, '本地时间');
+stTool.wcServerLocalTz = 'Asia/Kathmandu';
+const inNepal = wcCompute(summerNy, 'America/New_York', false, pNy.dayNum, 345);
+assert.strictEqual(inNepal.isLocal, false);
+assert.strictEqual(inNepal.diffStr, '慢 ' + wcFmtHours(585));
 const rM2 = wcCompute(summerNy, 'America/New_York', false, pNy.dayNum + 2, -240, true);
 assert(rM2.dateStr.startsWith('前天 · '), rM2.dateStr);
 const rM3 = wcCompute(summerNy, 'America/New_York', false, pNy.dayNum + 3, -240, true);

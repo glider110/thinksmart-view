@@ -49,7 +49,7 @@ TRUSTED_DOWNLOAD_HOSTS = frozenset({
 })
 
 MIHOMO_RELEASES_API = 'https://api.github.com/repos/MetaCubeX/mihomo/releases/latest'
-MUSE_SDK_COMMIT_API = 'https://api.github.com/repos/facebookincubator/muse-gadget-sdk/commits/main'
+MUSE_SDK_COMMIT_API = 'https://api.github.com/repos/meta/muse-gadget-sdk/commits/main'
 STUDY_LOCAL_RELEASES_API = 'https://api.github.com/repos/fubin0478/thinksmart-view/releases?per_page=50'
 STUDY_LOCAL_DIR = '/opt/thinksmart-study-local'
 STUDY_LOCAL_ASSET_RE = re.compile(r'^thinksmart-study-local-arm64-(v[0-9A-Za-z._-]+)\.tar\.gz$')
@@ -504,7 +504,7 @@ def download_trusted_https(
             with contextlib.suppress(Exception):
                 exc.close()
             if code in (403, 429) and (rem == '0' or 'github.com' in url):
-                last_exc = RuntimeError('GitHub API 请求频率受限，请在上方填写代理地址或稍后再试')
+                last_exc = RuntimeError('GitHub 嫌查得太勤，过一会儿再试，或在「安装时走代理」里填个代理')
             else:
                 last_exc = exc
             if dest_file is not None and dest_file.exists():
@@ -836,7 +836,7 @@ def collect_deps_check(
         'desc': (
             '本地高精度二次校验已就绪（79 MB，大幅降低误唤醒并增强远场识别）'
             if wake_asr_ok
-            else '未安装（约 74 MB，点上方「一键补齐」可从官方 GitHub Release 自动下载并校验）'
+            else '还没装（约 74 MB），点「补齐」就会下载'
         ),
         'ok': wake_asr_ok,
         'repairable': bool(wake_asr_code_ok and not wake_asr_ok),
@@ -876,7 +876,7 @@ def collect_deps_check(
     opt_items.append({
         'id': 'opt:clash',
         'name': 'Clash / Mihomo 科学代理',
-        'desc': '已安装内核与 MetaCubeXD 面板' if (clash_bin_ok and clash_ui_ok) else '尚未安装，可在「维护与更新」一键安装',
+        'desc': '已安装内核与 MetaCubeXD 面板' if (clash_bin_ok and clash_ui_ok) else '还没装，要用就在下面点「安装」',
         'ok': clash_bin_ok and clash_ui_ok,
         'repairable': False,
         'optional': True,
@@ -886,7 +886,7 @@ def collect_deps_check(
     opt_items.append({
         'id': 'opt:muse',
         'name': 'Meta Muse SDK 环境',
-        'desc': '已安装到 /opt/musegadget/venv' if muse_ok else '尚未安装（启用 Muse 插件后可一键安装）',
+        'desc': '已安装到 /opt/musegadget/venv' if muse_ok else '还没装，要用就在下面点「安装」',
         'ok': muse_ok,
         'repairable': False,
         'optional': True,
@@ -2111,7 +2111,7 @@ def run_clash_install(
         msg = (
             'Clash / Mihomo 安装与启动完成！可在面板中导入订阅或切换节点。'
             if plg_on
-            else 'Clash / Mihomo 已安装完成（当前插件开关为关闭状态，请在「功能插件」中开启后使用）。'
+            else 'Clash 装好了。它的开关还关着，到「功能开关」里打开「网络代理」就能用。'
         )
         write_task_state(
             st_path,
@@ -2185,11 +2185,24 @@ def _is_version_newer(latest: str, current: str) -> bool:
     return lat.lstrip('vV') != cur.lstrip('vV')
 
 
-def read_muse_sdk_meta(root_prefix: str = '') -> tuple[str, str]:
+def latest_muse_sdk_commit(proxy_url: str = '') -> str:
+    """Resolve main once so Git and archive retries install exactly the same tree."""
+    raw = download_trusted_https(
+        MUSE_SDK_COMMIT_API, max_bytes=1024 * 1024, proxy_routes=resolve_proxy_routes(proxy_url),
+        headers={'Accept': 'application/vnd.github+json'}, timeout=8, total_timeout=22,
+    )
+    sha = str(json.loads(raw).get('sha') or '').lower()
+    if not re.fullmatch(r'[0-9a-f]{40}', sha):
+        raise ValueError('无法确认 Meta 官方 Muse SDK 提交版本')
+    return sha
+
+
+def read_muse_sdk_meta(root_prefix: str = '', *, venv: Path | None = None) -> tuple[str, str]:
     """Read installed Muse SDK version and git commit SHA from /opt/musegadget/venv dist-info."""
     ver = ''
     commit = ''
-    lib_dir = _resolve_path('/opt/musegadget/venv/lib', root_prefix)
+    venv = venv or _resolve_path('/opt/musegadget/venv', root_prefix)
+    lib_dir = venv / 'lib'
     if not lib_dir.is_dir():
         return ver, commit
     try:
@@ -2213,6 +2226,17 @@ def read_muse_sdk_meta(root_prefix: str = '') -> tuple[str, str]:
                 break
     except OSError:
         pass
+    # A GitHub archive or a prebuilt wheel has no VCS entry in direct_url.json.
+    receipt = venv / '.thinksmart-sdk.json'
+    if ver and not commit:
+        try:
+            if receipt.is_file() and not receipt.is_symlink():
+                data = json.loads(receipt.read_text(encoding='utf-8'))
+                sha = data.get('commit') if isinstance(data, dict) else None
+                if isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{40}', sha):
+                    commit = sha
+        except (ValueError, OSError):
+            pass
     return ver, commit
 
 
@@ -2373,7 +2397,7 @@ def check_components_updates(
 
     clash_info = clash_slot[0] if clash_slot else {**clash_base, 'error': '检查 Clash 版本超时，请稍后重试'}
     muse_info = muse_slot[0] if muse_slot else {**muse_base, 'error': '检查 Muse SDK 版本超时，请稍后重试'}
-    sl_info = sl_slot[0] if sl_slot else {**sl_base, 'error': '检查本机视觉引擎版本超时，请稍后重试'}
+    sl_info = sl_slot[0] if sl_slot else {**sl_base, 'error': '查离线看图的版本超时了，过一会儿再试'}
 
     any_ok = bool(clash_info['ok'] or muse_info['ok'] or sl_info['ok'])
     updates_cnt = (
@@ -3202,7 +3226,7 @@ def import_clash_subscription(
 
             if not root_prefix:
                 if not _resolve_path('/usr/bin/mihomo', root_prefix).is_file() or _find_mihomo_unit(root_prefix) is None:
-                    return {'ok': False, 'error': 'Clash / Mihomo 尚未安装，请先在「维护与更新」中一键安装后再导入订阅'}
+                    return {'ok': False, 'error': 'Clash 还没装，先到「系统更新」里安装，再导入订阅'}
 
             plg_on = bool(plugin_enabled_fn())
 
@@ -3365,7 +3389,7 @@ def rollback_clash_subscription(
             rb_msg = (
                 '已恢复上一版 Clash 配置并重启生效'
                 if plg_on
-                else '已恢复上一版 Clash 配置（当前 Clash 插件未开启，开启后生效）'
+                else '已恢复上一版 Clash 配置（「网络代理」还关着，打开后生效）'
             )
             return {'ok': True, 'message': rb_msg, 'status': st}
         except Exception as exc:
@@ -3821,7 +3845,7 @@ def _verify_study_local_worker(base_dir: Path, *, root_prefix: str = '') -> tupl
             with contextlib.suppress(OSError):
                 proc.kill()
                 proc.wait(timeout=2.0)
-        return False, '离线视觉引擎自检超时（30秒）', {}
+        return False, '离线看图自检超时（30 秒）', {}
     except Exception as exc:
         if proc is not None and proc.poll() is None:
             with contextlib.suppress(OSError):
@@ -3881,8 +3905,8 @@ def run_study_local_install(
                     st_path,
                     active=False, state='failed', step='prepare', progress=0,
                     started_at=started_at, finished_at=int(time.time()),
-                    message='已有正在进行的本机学习视觉引擎安装或卸载任务',
-                    error='已有正在进行的本机学习视觉引擎安装或卸载任务',
+                    message='离线看图正在安装或卸载，等它做完',
+                    error='离线看图正在安装或卸载，等它做完',
                 )
                 return 1
 
@@ -3893,7 +3917,7 @@ def run_study_local_install(
             message='正在检查磁盘可用空间与下载通道…', error='',
         )
         if base_dir.is_symlink():
-            raise RuntimeError('拒绝向符号链接目录安装本机学习视觉引擎')
+            raise RuntimeError('离线看图的文件夹是个链接，不往里装')
         opt_parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         _prune_study_local_temps(opt_parent)
 
@@ -3957,7 +3981,7 @@ def run_study_local_install(
                 rels = json.loads(raw_rels.decode('utf-8'))
                 picked = _select_study_local_asset(rels if isinstance(rels, list) else [])
                 if picked is None:
-                    raise RuntimeError('GitHub Release 中尚未找到 ARM64 本机学习视觉离线包（thinksmart-study-local-arm64-*.tar.gz）')
+                    raise RuntimeError('GitHub 上没找到离线看图的安装包（thinksmart-study-local-arm64-*.tar.gz）')
                 release_tag, asset_name, asset_url, asset_size, want_sha, sha_url, asset_ver = picked
                 if not want_sha and sha_url:
                     raw_sha = download_fn(
@@ -3989,7 +4013,7 @@ def run_study_local_install(
                         st_path,
                         active=False, state='done', step='done', progress=100,
                         finished_at=int(time.time()),
-                        message=f'本机学习视觉引擎 v{ver_lbl} 已是最新版本，无需重复下载。',
+                        message=f'离线看图 v{ver_lbl} 已经是最新的，不用再下载',
                         error='',
                     )
                     return 0
@@ -4074,7 +4098,7 @@ def run_study_local_install(
                 )
                 ok_st, st_msg, _st_models = selftest_fn(stage_dir, root_prefix=root_prefix)
                 if not ok_st:
-                    raise RuntimeError(st_msg or '本机离线视觉引擎自检未通过')
+                    raise RuntimeError(st_msg or '离线看图自检没通过')
 
                 write_task_state(
                     st_path,
@@ -4110,7 +4134,7 @@ def run_study_local_install(
             step='done',
             progress=100,
             finished_at=int(time.time()),
-            message=f'本机学习视觉引擎 v{ver_lbl} 安装与自检完成（占 {disk_mb:.0f} MB），可在「学习视觉」随时启用。',
+            message=f'离线看图 v{ver_lbl} 装好了（占 {disk_mb:.0f} MB），到「设置 → 学习陪伴」里就能用',
             error='',
         )
         return 0
@@ -4121,7 +4145,7 @@ def run_study_local_install(
             active=False,
             state='failed',
             finished_at=int(time.time()),
-            message=f'本机视觉引擎安装失败：{err_s}',
+            message=f'离线看图没装成：{err_s}',
             error=err_s,
         )
         return 1
@@ -4145,7 +4169,7 @@ def run_study_local_uninstall(
     st_dir = state_dir or _default_state_dir()
     st_path = st_dir / STUDY_LOCAL_STATE_FILE
     if not root_prefix and job_active_fn(STUDY_LOCAL_JOB_UNIT):
-        return {'ok': False, 'error': '本机视觉引擎正在安装中，请完成后再卸载'}
+        return {'ok': False, 'error': '离线看图正在安装，装完再卸载'}
 
     base_dir = _resolve_path(STUDY_LOCAL_DIR, root_prefix)
     if base_dir.is_symlink():
@@ -4158,7 +4182,7 @@ def run_study_local_uninstall(
             try:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
-                return {'ok': False, 'error': '本机视觉引擎正在安装或卸载中，请完成后再试'}
+                return {'ok': False, 'error': '离线看图正在安装或卸载，等它做完再试'}
 
         _stop_study_local_worker(root_prefix=root_prefix, run_cmd_fn=run_cmd_fn)
         freed_bytes = _dir_tree_bytes(base_dir) if base_dir.is_dir() else 0
@@ -4181,9 +4205,9 @@ def run_study_local_uninstall(
 
         freed_mb = freed_bytes / (1024 * 1024)
         msg = (
-            f'已卸载本机学习视觉引擎，共释放约 {freed_mb:.1f} MB 空间（历史学习记录与坐姿基线已保留）。'
+            f'离线看图卸载好了，腾出约 {freed_mb:.1f} MB。学习记录和坐姿校准都还在'
             if freed_bytes > 0
-            else '本机学习视觉引擎目录已清理完成。'
+            else '离线看图已经清理干净'
         )
         write_task_state(
             st_path,

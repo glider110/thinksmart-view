@@ -68,7 +68,10 @@ def harness():
         ("class AbortController { constructor() { this.signal = {}; } abort() {} }",
          "class AbortController { constructor() { this.signal = { on: [] }; } abort() { this.signal.on.forEach(f => f()); } }"),
         ("return Promise.resolve({ ok: true }); };",
-         "if (!o.reply || u !== '/api/screensaver/hold') return Promise.resolve({ ok: true });\n"
+         "if (u === '/api/screensaver' && o.swipes) { const answer = o.swipes.shift();\n"
+         "      if (answer === 'later') return new Promise(yes => late.push(() => yes({ok:true})));\n"
+         "      return Promise.resolve({ok:answer === 'ok'}); }\n"
+         "    if (!o.reply || u !== '/api/screensaver/hold') return Promise.resolve({ ok: true });\n"
          "    sentAt.push(T - T0); const want = o.reply.length > 1 ? o.reply.shift() : o.reply[0];\n"
          "    if (want === 'none') return new Promise((_, no) => q.signal.on.push(() => no(new Error('aborted'))));\n"
          "    if (want === 'down') return Promise.reject(new Error('connection refused'));\n"
@@ -90,6 +93,13 @@ const focus = (s, on) => s.window.__tsSaverHold({ focus: on });
 var __out = '';
 (async () => {
   const out = {};
+  {
+    const s = make({cfg:{scheduled:false}});
+    s.window.__tsSaverHold({photo:true}); await tick();
+    s.window.__tsSaverHold({photo:true}); await tick();
+    s.window.__tsSaverHold({photo:false}); await tick();
+    out.photo = s.posts.map(p => p[1]);
+  }
   { // 正常：开始、结束各一次，中间别的事不重复发
     const s = make({ reply: ['ok'] }); focus(s, true); await tick(); s.phase('awake', 'ui'); s.data(); await go(s, 5000);
     const r = out.once = [s.holds()]; focus(s, false); await go(s, 5000); r.push(s.holds());
@@ -136,6 +146,28 @@ var __out = '';
       awake: st('awake', 'flip', false, { style: 'flip' }),
     };
   }
+  {
+    const right = s => { s.down(200,300); s.move(300,300); s.up(330,300); };
+    const saved = s => s.posts.filter(r => r[0] === '/api/screensaver').map(r => r[1].style);
+    const a = make({ swipes:['error'] }); a.phase('saver');
+    right(a); await tick();
+    out.failed = [a.look().style, a.look().shown, a.els.tsSvPill.textContent];
+    const b = make({ swipes:['later','ok'] }); b.phase('saver');
+    right(b); right(b); right(b);
+    out.pending = [saved(b), b.look().style];
+    b.late.shift()(); await tick();
+    out.settled = [saved(b), b.look().style];
+    const c = make({ swipes:['later','error'] }); c.phase('saver');
+    right(c); right(c); c.late.shift()(); await tick();
+    out.rollback = c.look().style;
+    const d = make({ swipes:['error'] }); d.phase('saver');
+    right(d); d.phase('blank'); await tick();
+    out.late = d.look().shown && !d.look().dim;
+    const e = make({ swipes:['ok','ok','ok','ok','ok'] }); e.phase('saver');
+    for (let i = 0; i < 4; ++i) { right(e); await tick(); }
+    e.down(330,300); e.up(200,300); await tick();
+    out.separate = [saved(e), e.posts.filter(p => p[0] === '/api/screensaver/keep').length];
+  }
   __out = JSON.stringify(out);
 })().catch(e => { __out = 'JSERROR ' + e + '\n' + (e && e.stack); });
 """
@@ -154,6 +186,18 @@ class HoldPage(unittest.TestCase):
 
     def test_01_once_each(self):
         self.assertEqual(self.r['once'], [[True], [True, False], [True, False, True]])
+
+    def test_swipes_keep_the_last_choice_and_rollback_failed_saves(self):
+        self.assertEqual(self.r['failed'][:2], ['classic', True])
+        self.assertIn('未保存', self.r['failed'][2])
+        self.assertEqual(self.r['pending'], [['flip'], 'black'])
+        self.assertEqual(self.r['settled'], [['flip', 'black'], 'black'])
+        self.assertEqual(self.r['rollback'], 'flip')
+        self.assertFalse(self.r['late'])
+        self.assertEqual(self.r['separate'], [['flip', 'photo', 'black', 'classic', 'black'], 5])
+
+    def test_photo_only_pauses_the_saver(self):
+        self.assertEqual(self.r['photo'], [{'hold': False, 'why': 'photo'}, {'hold': False}])
 
     def test_02_failures_are_repeated_calmly(self):
         self.assertEqual(self.r['retry'], {'holds': [True, True, True], 'at': [0, 1500, 3000]})
@@ -218,6 +262,56 @@ class HintFile(unittest.TestCase):
         self.assertEqual(h['saver_preview_style'], 'black')
         self.assertEqual([p.name for p in self.dev.HINT_PATH.parent.iterdir()], ['thinksmart-screen.json'])   # 没有留下半个文件
 
+    def test_a_failed_one_shot_cannot_fire_during_a_passive_update(self):
+        s = self.s
+        s.poke()
+        before = self.hint()
+        with mock.patch.object(pathlib.Path, 'replace', side_effect=OSError('disk full')), self.assertLogs(self.dev.log, 'WARNING'):
+            s.blank_now()
+            s.poke()
+            s.keep_screensaver()
+        s.brightness(52)
+        hint = self.hint()
+        self.assertNotIn('blank_seq', hint)
+        self.assertNotIn('saver_keep_seq', hint)
+        self.assertEqual(hint['seq'], before['seq'])
+
+    def test_release_failure_retries_only_the_current_hold_state(self):
+        s = self.s
+        for start, stop in ((s.hold, s.release), (lambda: s.alarm(True), lambda: s.alarm(False)),
+                            (s.hold, s.blank_now)):
+            start()
+            old = self.hint()
+            self.assertTrue(old['client_hold'])
+            loop = mock.Mock()
+            with mock.patch.object(asyncio, 'get_running_loop', return_value=loop), \
+                    mock.patch.object(pathlib.Path, 'replace', side_effect=OSError('tmpfs busy')), \
+                    self.assertLogs(self.dev.log, 'WARNING'):
+                stop()
+            self.assertTrue(s.sync_pending)
+            loop.call_later.assert_called_once()
+            loop.call_later.call_args.args[1]()
+            current = self.hint()
+            self.assertFalse(s.sync_pending)
+            self.assertFalse(current['client_hold'])
+            self.assertEqual(current['seq'], old['seq'])
+            self.assertNotIn('blank_seq', current)
+
+    def test_actions_are_ordered_across_clock_changes_and_restart(self):
+        with mock.patch.object(self.dev.time, 'time_ns', side_effect=[100, 100, 33, 22]):
+            self.s.blank_now()
+            a = self.hint()['blank_seq']
+            self.s.poke('page')
+            b = self.hint()['seq']
+            fresh = self.dev.Screen()
+            fresh.preview_screensaver('classic')
+            c = self.hint()['saver_preview_seq']
+            fresh.blank_now()
+            d = self.hint()['blank_seq']
+        self.assertTrue(a < b < c < d, (a, b, c, d))
+        fresh.brightness(80)
+        self.assertEqual((self.hint()['seq'], self.hint()['blank_seq'], self.hint()['saver_preview_seq']), (b, d, c))
+
     def test_02_a_failed_hold_can_be_sent_again(self):
         s = self.s
         with mock.patch.object(pathlib.Path, 'replace', side_effect=OSError('disk full')), self.assertLogs(self.dev.log, 'WARNING'):
@@ -269,6 +363,7 @@ class AlarmsByDay(unittest.TestCase):
         """三个日期各取一次：{网址: JSON}，状态码另外给。"""
         async def run():
             client = mock.MagicMock()
+            client.muse_voice = None  # no active call to shut down in this fixture
             client.cfg = {'port': 8090}
             client.alarms, client.clock_ok = store, clock_ok
             app = self.web.make_app(client, display_ctl=types.SimpleNamespace(snapshot=lambda: {}, close=lambda: asyncio.sleep(0)))

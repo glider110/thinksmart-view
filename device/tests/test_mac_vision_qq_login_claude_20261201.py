@@ -314,7 +314,7 @@ class TestStudyNeedsMac(unittest.TestCase):
     def _companion(self, vision_url):
         st = self.st
         cfg = st.load_config()
-        cfg.update(vision_url=vision_url, enabled=False, enabled_at=0)
+        cfg.update(engine='mac', vision_url=vision_url, enabled=False, enabled_at=0)
         st.save_config(cfg)
         c = st.Companion()
         said = []
@@ -448,7 +448,8 @@ class TestQqLoginReminder(unittest.TestCase):
         self.assertEqual(qq.login_health(self._at(2027, 1, 12))['state'], 'expired')
         qq._login_probe_record('expired')
         self._login(self._at(2027, 3, 1), key='mk-2')                    # re-scan: old verdict dropped
-        self.assertEqual(qq.login_health(self._at(2027, 1, 12))['state'], 'ok')
+        h = qq.login_health(self._at(2027, 1, 12))
+        self.assertEqual((h['state'], h['probe'], h['checked']), ('ok', 'unknown', None))
         _write_private(str(self.cfg_path), json.dumps({'uin': '', 'qm_keyst': ''}))
         self.assertEqual(qq.login_health()['state'], 'none')
 
@@ -504,13 +505,50 @@ class TestQqLoginReminder(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_paused_status_revalidates_login_health(self):
+        qq = self.qq
+        health = dict(state='soon', probe='ok', checked=100, days_left=2,
+                      deadline=1900000000, deadline_text='3月17日', logged_in=True)
+        qq.engine.status = mock.Mock(side_effect=lambda **kw: {'playing': False})
+
+        async def go():
+            # Resolve the real route without starting playback, a listener or the login watcher.
+            app = qq.make_app()
+            status, = [r.handler for r in app.router.routes() if r.method == 'GET'
+                       and r.resource.canonical == '/api/music/status']
+            req = types.SimpleNamespace(query={'omit_heavy': '1'}, headers={})
+            try:
+                for update in ({}, {'checked': 200}, {'deadline': 1900000100}):
+                    health.update(update)
+                    resp = await status(req)
+                    self.assertEqual(resp.status, 200, update)
+                    self.assertEqual(json.loads(resp.body)['login_health'], health)
+                    req.headers['If-None-Match'] = resp.headers['ETag']
+                    self.assertEqual((await status(req)).status, 304)
+            finally:
+                app.freeze()
+                await app.cleanup()
+
+        with mock.patch.object(qq, 'login_health', side_effect=health.copy):
+            _run(go())
+
     def test_page_and_routes(self):
         src = QQ.read_text('utf-8')
-        self.assertIn("payload['login_health'] = login_health()", src)
         self.assertIn("app.router.add_get('/api/music/login_health', login_health_ep)", src)
         self.assertIn('bg_tasks.append(asyncio.create_task(login_watcher()))', src)
         html = QQ_HTML.read_text('utf-8')
         self.assertIn('try { updateLoginWarn(st.login_health); } catch (e) {}', html)
+        # The device can retain a profile after authorization expires. A cold
+        # shortcut must not request a code before the first status response.
+        view = html[html.index('function updateAccountUi('):html.index('function updateLoginWarn(')]
+        self.assertLess(view.index('if (!accountStatusReady)'), view.index('startQr()'))
+        self.assertIn("state.login_health?.state === 'expired'", view)
+        self.assertIn('expired && dismissedExpiredAccount !== accSig', view)
+        self.assertIn('!logged || forceShowLogin || renew', view)
+        self.assertIn("expired ? '登录已过期'", view)
+        self.assertIn("currentTab === 'account' && isPageActive()", view)
+        cancel = html[html.index('function cancelSwitchAccount('):html.index('async function syncAccountPlaylists(')]
+        self.assertIn('dismissedExpiredAccount = accSigOf(state.user_profile)', cancel)
         i = html.index('2026-12-01 Claude：QQ 登录快到期')
         block = html[i:html.index('</style>', i)]
         import re

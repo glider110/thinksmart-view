@@ -59,6 +59,7 @@ _HOOK_ROUTES = {
     "/api/muse/hook/home/schedule": "/home/schedule",
     "/api/muse/hook/home/checkin": "/home/checkin",
     "/api/muse/hook/home/brief": "/home/brief",
+    "/api/muse/hook/family": "/family",
     "/api/muse/hook/broadcast": "/broadcast",
     "/api/muse/hook/ops/ssh": "/ops/ssh",
     "/api/muse/hook/ops/lan": "/ops/lan",
@@ -75,6 +76,7 @@ _HOOK_ROUTES = {
     "/api/muse/hook/proxy/clash": "/proxy/clash",
     "/api/muse/hook/music/library": "/music/library",
     "/api/muse/hook/device/sensors": "/device/sensors",
+    "/api/muse/hook/storage": "/storage",
 }
 MAX_INBOX_ITEMS = 50
 MAX_STDIN_BYTES = 65536
@@ -344,6 +346,9 @@ def _post_hook_endpoint(loopback_path: str, payload: dict, timeout: float = 10.0
         "available_hosts", "allowed_containers", "allowed_scripts", "available_rules",
         "allowed_services", "available_groups", "shutter_closed", "hw_mic_muted", "mic_on",
         "day_schedule", "returncode", "stdout", "stderr", "output", "status", "json", "text", "retryable",
+        # r104: what exactly was refused, and on which host / service / switch
+        "action", "message", "reason", "name", "host", "target", "service", "feature_disabled", "probe",
+        "days_parsed", "in_call",
     ):
         if k in data:
             out[k] = data[k]
@@ -365,13 +370,16 @@ def _cmd_notify(params: dict) -> tuple[int, dict]:
         return 0, {"ok": True, "queued": False, "logged": False}
     display_spoken = f"{title_s}：{body_s}" if (title_s and body_s) else (body_s or title_s)
     tts_text = _clean_for_tts(display_spoken, max_chars=MAX_SPEAK_CHARS) or display_spoken[:MAX_SPEAK_CHARS]
-    say_body: dict[str, object] = {"text": tts_text, "tag": "muse-notify"}
+    say_body: dict[str, object] = {"text": tts_text, "display_text": display_spoken, "tag": "muse-notify"}
     if urgent:
         say_body["urgent"] = True
     st, data = _post_local_json("/api/voice/say", say_body)
     if 200 <= st < 300 and data.get("ok"):
         is_silent = bool(data.get("silent", False))
-        logged = _append_inbox("muse", display_spoken, "notify", source="cloud", silent=is_silent, urgent=urgent)
+        if "logged" in data:
+            logged = bool(data.get("logged"))
+        else:
+            logged = _append_inbox("muse", display_spoken, "notify", source="cloud", silent=is_silent, urgent=urgent)
         out: dict[str, object] = {
             "ok": True,
             "queued": bool(data.get("queued", False)),
@@ -397,6 +405,14 @@ def _cmd_card(params: dict) -> tuple[int, dict]:
         return 1, {"ok": False, "error": "title is required"}
     if not isinstance(body, str) or not body.strip():
         return 1, {"ok": False, "error": "body is required"}
+    if params.get("inbox") is not None and type(params["inbox"]) is not bool:
+        return 1, {"ok":False,"error":"inbox must be boolean"}
+    if params.get("inbox"):
+        if params.get("actions") or params.get("url") or params.get("urgent") or params.get("speak"):
+            return 1, {"ok":False,"error":"收件箱使用本机确认按钮和静默展示"}
+        req={k:params[k] for k in ("attachment","attachment_url","attachment_bytes","attachment_sha256","location","revision") if params.get(k) is not None}
+        req.update(action="receive",title=_clean_for_display(title)[:60],body=body[:1200])
+        return _post_hook_endpoint("/api/muse/hook/family",req,timeout=68.0)
     payload: dict[str, object] = {"title": _clean_for_display(title)[:80], "body": _clean_for_display(body)[:1200]}
     for sk, cap in (("metric", 48), ("delta", 48), ("badge", 24), ("tone", 16), ("url", 900), ("url_label", 32)):
         val = params.get(sk)
@@ -413,7 +429,48 @@ def _cmd_card(params: dict) -> tuple[int, dict]:
         if not isinstance(params["actions"], list):
             return 1, {"ok": False, "error": "actions must be an array of button objects"}
         payload["actions"] = params["actions"][:3]
-    return _post_hook_endpoint("/api/muse/hook/card", payload, timeout=8.0)
+    if params.get("popup") is not None and not isinstance(params["popup"], bool):
+        return 1, {"ok": False, "error": "popup must be a boolean"}
+    has_att = params.get("attachment") is not None
+    fetch = params.get("attachment_url") is not None
+    if not fetch and any(params.get(k) is not None for k in ("attachment_bytes", "attachment_sha256")):
+        return 1, {"ok": False, "error": "attachment_url is required for file verification"}
+    if params.get("popup") or has_att or fetch:
+        payload["popup"] = True
+        payload.setdefault("speak", False)
+    if has_att or fetch:
+        request = {"action": "card_fetch" if fetch else "card_preview"}
+        if has_att:
+            path = params["attachment"]
+            if not isinstance(path, str) or not path.strip():
+                return 1, {"ok": False, "error": "attachment must be a workspace file path"}
+            request["path"] = path
+        if fetch:
+            # Never use the public QR field for a short-lived download URL.
+            link = params["attachment_url"]
+            if (not isinstance(link, str) or not link or "url" in payload
+                    or link in json.dumps(payload, ensure_ascii=False)):
+                return 1, {"ok": False, "error": "下载链接仅可放在 attachment_url"}
+            request["attachment_url"] = link
+            for param, key in (("attachment_bytes", "expected_size"), ("attachment_sha256", "sha256")):
+                if params.get(param) is not None:
+                    request[key] = params[param]
+        for key in ("location", "revision"):
+            if params.get(key) is not None:
+                request[key] = params[key]
+        rc, preview = _cmd_storage(request)
+        if rc:
+            return rc, preview
+        if (not preview.get("path") or ("path" in request and preview["path"] != request["path"])
+                or type(preview.get("size")) is not int):
+            return 1, {"ok": False, "error": "未能核实工作区文件"}
+        payload["attachment"] = {k: preview[k] for k in ("path", "location", "size", "excerpt") if k in preview}
+        if preview.get("jpeg"):
+            payload["preview_jpeg"] = preview["jpeg"]
+    rc, result = _post_hook_endpoint("/api/muse/hook/card", payload, timeout=8.0)
+    if fetch and rc:
+        result.update(saved=True, attachment=payload["attachment"])
+    return rc, result
 
 
 def _cmd_device_status(_params: dict) -> tuple[int, dict]:
@@ -451,7 +508,7 @@ def _cmd_device_music(params: dict) -> tuple[int, dict]:
     else:
         return 1, {"ok": False, "error": "action must be a string"}
     payload: dict[str, object] = {"action": act_s}
-    for k in ("query", "preset", "layer", "layer_gain", "minutes", "sleep_minutes", "tracks", "until", "sleep_until", "all_night", "extend", "stop_sleep", "cancel"):
+    for k in ("query", "preset", "layer", "layer_gain", "minutes", "sleep_minutes", "tracks", "until", "sleep_until", "all_night", "extend", "stop_sleep", "cancel", "seconds"):
         if k in params and params[k] is not None and params[k] != "":
             payload[k] = params[k]
     return _post_hook_endpoint("/api/muse/hook/device/music", payload, timeout=16.0)
@@ -665,19 +722,20 @@ def _cmd_alarm(params: dict) -> tuple[int, dict]:
     st, data = _post_local_json("/api/alarms/create", payload)
     if 200 <= st < 300 and data.get("ok"):
         item = data.get("item") if isinstance(data.get("item"), dict) else {}
-        raw_when = item.get("when")
-        raw_at = item.get("at")
-        when_s = (
-            str(raw_when).strip()
-            if isinstance(raw_when, str) and raw_when.strip()
-            else (
-                str(raw_at).strip()
-                if isinstance(raw_at, str) and raw_at.strip()
-                else str(payload.get("time") or "")
+        if not data.get("logged"):
+            raw_when = item.get("when")
+            raw_at = item.get("at")
+            when_s = (
+                str(raw_when).strip()
+                if isinstance(raw_when, str) and raw_when.strip()
+                else (
+                    str(raw_at).strip()
+                    if isinstance(raw_at, str) and raw_at.strip()
+                    else str(payload.get("time") or "")
+                )
             )
-        )
-        kind_cn = _KIND_LABELS.get(kind, kind)
-        _append_inbox("muse", f"已设置{kind_cn}「{label}」{(' · ' + when_s) if when_s else ''}", "alarm", source="cloud")
+            kind_cn = _KIND_LABELS.get(kind, kind)
+            _append_inbox("muse", f"已设置{kind_cn}「{label}」{(' · ' + when_s) if when_s else ''}", "alarm", source="cloud")
         return 0, {"ok": True, "item": item}
     out_err = {"ok": False, "error": str(data.get("error") or f"HTTP {st}")}
     for k in ("disabled", "forbidden", "permission"):
@@ -861,7 +919,7 @@ def _cmd_ops_ssh(params: dict) -> tuple[int, dict]:
             if ierr:
                 return 1, {"ok": False, "error": ierr}
             payload[ik] = iv
-    return _post_hook_endpoint("/api/muse/hook/ops/ssh", payload, timeout=34.0)
+    return _post_hook_endpoint("/api/muse/hook/ops/ssh", payload, timeout=38.0)
 
 
 def _cmd_ops_lan(params: dict) -> tuple[int, dict]:
@@ -1104,7 +1162,11 @@ def _cmd_proxy_clash(params: dict) -> tuple[int, dict]:
         if val is not None and val != "":
             if not isinstance(val, str):
                 return 1, {"ok": False, "error": f"{sk} must be a string"}
-            payload[sk] = val.strip()[:cap]
+            if sk in ("group", "node"):
+                if val.strip():
+                    payload[sk] = val[:cap]
+            else:
+                payload[sk] = val.strip()[:cap]
     if params.get("timeout_ms") is not None and params.get("timeout_ms") != "":
         iv, ierr = _strict_hook_int(params["timeout_ms"], 1000, 6000, "timeout_ms")
         if ierr:
@@ -1139,7 +1201,37 @@ def _cmd_device_sensors(params: dict) -> tuple[int, dict]:
     return _post_hook_endpoint("/api/muse/hook/device/sensors", {}, timeout=8.0)
 
 
+def _cmd_family(params: dict) -> tuple[int, dict]:
+    rc, out = _post_hook_endpoint("/api/muse/hook/family", params, timeout=53.0)
+    if rc:
+        err = str(out.get("error", ""))
+        for token, hint in (("修改", "Refresh the task version before retrying."),
+                            ("授权", "Check library permissions and selected folder."),
+                            ("request_id", "Use a stable unique request_id per change."),
+                            ("权限", "Check family permissions on this display.")):
+            if token in err:
+                out["hint"] = hint
+                break
+        else:
+            out["hint"] = "Family action failed. Verify task id, version, inputs and storage status."
+    return rc, out
+
+
+def _cmd_storage(params: dict) -> tuple[int, dict]:
+    timeout = 42.0 if params.get("action") == "card_fetch" else 28.0
+    rc, result = _post_hook_endpoint("/api/muse/hook/storage", params, timeout=timeout)
+    if rc or result.get("location") != "local":
+        return rc, result
+    import thinksmart_muse_storage as storage
+    try:
+        return 0, storage.local(params, result)
+    except storage.StorageError as e:
+        return 1, {"ok": False, "error": str(e)}
+
+
 _SUBCMDS = {
+    "storage": _cmd_storage,
+    "family": _cmd_family,
     "notify": _cmd_notify,
     "broadcast": _cmd_broadcast,
     "alarm": _cmd_alarm,
@@ -1173,6 +1265,82 @@ _SUBCMDS = {
 }
 
 
+def _transfer_error(result: dict) -> str:
+    if result.get("saved"):
+        return "File saved but card failed. Locate it in storage and retry the card by path only."
+    if result.get("permission") or result.get("disabled"):
+        return "Check the display's Muse card and workspace permissions."
+    error = str(result.get("error", ""))
+    for key, hint in (
+        ("已存在", "File exists. Check size or use a new filename."),
+        ("过大", "Check file size and pixel limits."),
+        ("长度", "Check the original byte count. Do not substitute a compressed copy."),
+        ("校验", "Check the SHA-256 digest of the original."),
+        ("下载", "Check the temporary direct HTTPS link, access and expiry."),
+        ("图片", "Check image format and completeness."),
+        ("revision", "Run storage status and verify the destination."),
+        ("进行中", "Storage busy. Wait and check before retrying."),
+    ):
+        if key in error:
+            return hint
+    return "Check the workspace and card status. Do not silently change destination or retry."
+
+
+# The SDK (0.1.0) passes a command's stdout on to Muse only when it exits 0. With any other exit code Muse
+# gets "thinksmart.xxx exited with 1" and one stderr line: the reason, the candidates to choose from and the
+# confirmation request were all lost. So every JSON answer exits 0, a refusal says ok:false inside.
+MAX_ANSWER_BYTES = 96_000     # the SDK cuts at 96 KiB, and cut JSON reaches Muse as broken text
+
+
+def _answer_size(out: dict) -> int:
+    """Size as the SDK counts it: the printed text as one JSON string, every Chinese character as 6 bytes."""
+    return len(json.dumps(json.dumps(out, ensure_ascii=False)))
+
+
+def _heaviest(node: object, kind: type) -> tuple[int, object, object]:
+    """(weight, container, key) of the longest text or the heaviest list anywhere inside."""
+    best: tuple[int, object, object] = (0, None, None)
+    pairs = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+    for key, val in pairs:
+        if isinstance(val, kind) and len(val) > 1:
+            best = max(best, (len(json.dumps(val)), node, key), key=lambda x: x[0])
+        best = max(best, _heaviest(val, kind), key=lambda x: x[0])
+    return best
+
+
+def _fit_answer(out: dict) -> dict:
+    """Shorten an answer that is over the limit, so that it stays valid JSON, and say so."""
+    if _answer_size(out) <= MAX_ANSWER_BYTES:
+        return out
+    out = json.loads(json.dumps(out))
+    out["truncated"] = True
+    out["note"] = "回答太长，只保留了一部分。请缩小范围再问，或用 file.read 读取 path 指向的文件。"
+    for _ in range(64):
+        if _answer_size(out) <= MAX_ANSWER_BYTES:
+            return out
+        weight, box, key = _heaviest(out, str)
+        if weight < 4000:
+            l_weight, l_box, l_key = _heaviest(out, list)
+            if l_box is not None:
+                weight, box, key = l_weight, l_box, l_key
+            elif weight < 256:
+                box = None
+        if box is None:
+            return {"ok": bool(out.get("ok")), "truncated": True, "error": "回答太长，请缩小范围再问"}
+        if str(key).endswith("base64"):
+            del box[key]          # half a picture is no picture
+        else:
+            box[key] = box[key][:len(box[key]) // 2]
+    if _answer_size(out) > MAX_ANSWER_BYTES:
+        return {"ok": bool(out.get("ok")), "truncated": True, "error": "回答太长，请缩小范围再问"}
+    return out
+
+
+def _answer(out: dict) -> int:
+    print(json.dumps(_fit_answer(out), ensure_ascii=False), flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) != 1 or args[0] not in _SUBCMDS:
@@ -1182,19 +1350,17 @@ def main(argv: list[str] | None = None) -> int:
     subcmd = args[0]
     try:
         if not _plugin_enabled("muse"):
-            print(json.dumps({"ok": False, "disabled": True, "error": "muse plugin is disabled"}, ensure_ascii=False), flush=True)
-            return 1
+            return _answer({"ok": False, "disabled": True, "error": "muse plugin is disabled"})
         try:
             params = _read_stdin_json()
         except Exception as exc:
-            print(json.dumps({"ok": False, "error": f"invalid stdin JSON: {exc}"}, ensure_ascii=False), flush=True)
-            return 1
+            return _answer({"ok": False, "error": f"invalid stdin JSON: {exc}"})
         rc, out = _SUBCMDS[subcmd](params)
-        print(json.dumps(out, ensure_ascii=False), flush=True)
-        return rc
+        if rc and subcmd == "card" and "attachment_url" in params:
+            out["hint"] = _transfer_error(out)
+        return _answer(out)
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": f"hook error: {exc}"}, ensure_ascii=False), flush=True)
-        return 1
+        return _answer({"ok": False, "error": f"hook error: {exc}"})
 
 
 if __name__ == "__main__":
