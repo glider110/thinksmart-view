@@ -76,22 +76,37 @@ def normalize_local_verify_mode(val):
     return bool(val)
 
 
+def wake_levels() -> list:
+    """The three choices of 灵敏度: 防误醒, 默认, 高灵敏 (thinksmart_wakeword.WAKE_LEVELS)."""
+    return [dict(lv) for lv in getattr(_wake_mod(), 'WAKE_LEVELS', ())]
+
+
+def wake_level(cfg) -> str:
+    """The choice the sensitivity belongs to: 'strict', 'default' or 'high'."""
+    try:
+        thr = float((cfg or {}).get('kws_threshold'))
+    except (TypeError, ValueError):
+        return 'default'
+    of = getattr(_wake_mod(), 'wake_level', None)
+    return of(thr)['id'] if of else 'default'
+
+
+def wake_strictness(cfg) -> int:
+    """How sure the second look has to be before it wakes: 2 防误醒, 1 默认, 0 高灵敏."""
+    return {'strict': 2, 'high': 0}.get(wake_level(cfg), 1)
+
+
+LOCAL_CHECK_LABELS = ('你好小智', MUSE_DEFAULT_LABEL)   # the words this device can check itself (wake_asr.py)
+
+
 def local_verify_labels(cfg) -> frozenset[str]:
     """Wake-word labels guarded by the local offline zipformer second-pass check."""
     mode = normalize_local_verify_mode((cfg or {}).get('wake_local_verify', True))
     if mode is False:
         return frozenset()
-    # a custom Muse wake phrase (e.g. 缪斯缪斯) needs the same second-stage check as
-    # 你好缪斯: without it, music lyrics false-wake it (other apps' playback is not in
-    # the echo canceller's far reference)
-    muse_labels = {MUSE_DEFAULT_LABEL}
-    if cfg and cfg.get('muse_wake_enabled'):
-        custom = label_of(str(cfg.get('muse_wake_word') or '').strip())
-        if custom:
-            muse_labels.add(custom)
     if mode == 'muse':
-        return frozenset(muse_labels)
-    return frozenset({'你好小智'} | muse_labels)
+        return frozenset({MUSE_DEFAULT_LABEL})
+    return frozenset(LOCAL_CHECK_LABELS)
 
 
 def effective_wake_words(cfg, *, muse_allowed=True):
@@ -226,22 +241,6 @@ def kws_keyword_lines(cfg, *, muse_allowed=True, en_phones=False):
                     line = f'n ǐ h ǎo {toks} :{sc:g} #{th:g} @{MUSE_DEFAULT_LABEL}'
                     if line not in words:
                         words.append(line)
-        elif mw_lbl == '缪斯缪斯':
-            # Repeated Muse wake phrase ("Muse Muse"): same multi-variant
-            # acoustic tuning as the 你好缪斯 default, doubled for the repeated
-            # phrase. A single raw line is far less sensitive than the tuned
-            # default (device-verified 2026-12-15; lost in the v1.2.7 OTA
-            # because it only lived on-device, so it lives in the repo now).
-            # Music false wakes are guarded by the local verifier requiring
-            # two mu-si units (kws.py), so keep the loose variants.
-            m_delta = max(0.0, base_th - 0.16) * 0.3
-            for toks, d_sc, th0 in (('m iù s ī', 0.8, 0.13), ('m iū s ī', 0.6, 0.15), ('m iù s ǐ', 0.4, 0.15),
-                                    ('m iào s ī', 0.2, 0.17), ('m iù z ī', 0.6, 0.15), ('m éi y ǒu s ī', 0.4, 0.17)):
-                sc = min(3.2, round(base_sc + d_sc, 2))
-                th = min(0.40, max(th0, round(th0 + m_delta, 2)))
-                line = f'{toks} {toks} :{sc:g} #{th:g} @缪斯缪斯'
-                if line not in words:
-                    words.append(line)
         elif mw not in words:
             words.append(mw)
     return words
@@ -314,10 +313,13 @@ def view(cfg):
         'muse_wake_pinyin': _format_pinyin(muse_raw),
         'wake_verify': str(cfg.get('wake_verify') or '') == 'hub',
         'wake_local_verify': normalize_local_verify_mode(cfg.get('wake_local_verify', True)),
+        'wake_local_words': list(LOCAL_CHECK_LABELS),
         'wake_sound': cfg.get('wake_sound') if cfg.get('wake_sound') in WAKE_SOUNDS else 'zai',
         'max_active_wake_words': MAX_ACTIVE_WAKE_WORDS,
         'max_custom_wake_words': MAX_CUSTOM_WAKE_WORDS,
         'limits': {k: list(v[:2]) for k, v in LIMITS.items()},
+        'wake_level': wake_level(cfg),
+        'wake_levels': wake_levels(),
         **{k: _num(cfg, k) for k in LIMITS},
     }
 
